@@ -1,0 +1,19 @@
+# Binaries
+bin/
+/k666s
+*.exe
+*.out
+*.test
+
+# Logs & exports
+*.log
+k666s-logs-*.txt
+
+# Local kubeconfigs
+*kubeconfig*
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,259 @@
+package k8s
+
+import (
+	"errors"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+)
+
+// ErrReadOnly is returned when a mutating operation is attempted in read-only mode.
+var ErrReadOnly = errors.New("当前处于只读模式 (--readonly)，已禁止变更操作")
+
+// ResourceKind identifies a view or Kubernetes resource type in k666s.
+type ResourceKind string
+
+const (
+	KindOverview        ResourceKind = "overview"
+	KindHealth          ResourceKind = "health"
+	KindPods            ResourceKind = "pods"
+	KindDeployments     ResourceKind = "deployments"
+	KindStatefulSets    ResourceKind = "statefulsets"
+	KindDaemonSets      ResourceKind = "daemonsets"
+	KindJobs            ResourceKind = "jobs"
+	KindCronJobs        ResourceKind = "cronjobs"
+	KindServices        ResourceKind = "services"
+	KindIngresses       ResourceKind = "ingresses"
+	KindEndpoints       ResourceKind = "endpoints"
+	KindNetworkPolicies ResourceKind = "networkpolicies"
+	KindConfigMaps      ResourceKind = "configmaps"
+	KindSecrets         ResourceKind = "secrets"
+	KindPVCs            ResourceKind = "pvcs"
+	KindPVs             ResourceKind = "pvs"
+	KindStorageClasses  ResourceKind = "storageclasses"
+	KindNodes           ResourceKind = "nodes"
+	KindNamespaces      ResourceKind = "namespaces"
+	KindEvents          ResourceKind = "events"
+)
+
+// IsNamespaced returns true if the resource kind is scoped to a namespace.
+func (k ResourceKind) IsNamespaced() bool {
+	switch k {
+	case KindNodes, KindNamespaces, KindPVs, KindStorageClasses:
+		return false
+	default:
+		return true
+	}
+}
+
+// DisplayName returns a concise human-readable label for the resource kind.
+func (k ResourceKind) DisplayName() string {
+	switch k {
+	case KindOverview:
+		return "集群概览 Overview"
+	case KindHealth:
+		return "异常诊断 Health"
+	case KindPods:
+		return "Pods"
+	case KindDeployments:
+		return "Deployments"
+	case KindStatefulSets:
+		return "StatefulSets"
+	case KindDaemonSets:
+		return "DaemonSets"
+	case KindJobs:
+		return "Jobs"
+	case KindCronJobs:
+		return "CronJobs"
+	case KindServices:
+		return "Services"
+	case KindIngresses:
+		return "Ingresses"
+	case KindEndpoints:
+		return "Endpoints"
+	case KindNetworkPolicies:
+		return "NetworkPolicies"
+	case KindConfigMaps:
+		return "ConfigMaps"
+	case KindSecrets:
+		return "Secrets"
+	case KindPVCs:
+		return "PVCs"
+	case KindPVs:
+		return "PVs"
+	case KindStorageClasses:
+		return "StorageClasses"
+	case KindNodes:
+		return "Nodes"
+	case KindNamespaces:
+		return "Namespaces"
+	case KindEvents:
+		return "Events"
+	default:
+		return string(k)
+	}
+}
+
+// SupportsLogs returns true if logs can be streamed for this resource kind.
+func (k ResourceKind) SupportsLogs() bool {
+	switch k {
+	case KindPods, KindDeployments, KindStatefulSets, KindDaemonSets:
+		return true
+	default:
+		return false
+	}
+}
+
+// SupportsScale returns true if replicas can be scaled for this resource kind.
+func (k ResourceKind) SupportsScale() bool {
+	return k == KindDeployments || k == KindStatefulSets
+}
+
+// SupportsRestart returns true if rollout restart is supported.
+func (k ResourceKind) SupportsRestart() bool {
+	return k == KindDeployments || k == KindStatefulSets || k == KindDaemonSets
+}
+
+// SupportsPortForward returns true if port-forward can target this resource kind.
+func (k ResourceKind) SupportsPortForward() bool {
+	return k == KindPods || k == KindServices
+}
+
+// HealthLevel represents visual severity for statuses.
+type HealthLevel int
+
+const (
+	HealthOK HealthLevel = iota
+	HealthWarn
+	HealthError
+	HealthMuted
+)
+
+// TableColumn describes a column header and relative width weight.
+type TableColumn struct {
+	Title  string
+	Weight int
+	Min    int
+}
+
+// ResourceItem is a normalized row for any Kubernetes resource table.
+type ResourceItem struct {
+	Kind       ResourceKind
+	Namespace  string
+	Name       string
+	Status     string
+	Health     HealthLevel
+	Cells      []string
+	SearchText string
+	CreatedAt  time.Time
+	Extra      map[string]string
+}
+
+// ResourceList holds columns and rows for a resource view.
+type ResourceList struct {
+	Kind    ResourceKind
+	Columns []TableColumn
+	Items   []ResourceItem
+}
+
+// KeyValue is an ordered label/value pair for structured detail sections.
+type KeyValue struct {
+	Key   string
+	Value string
+	Level HealthLevel
+}
+
+// DetailSection groups related key-value metadata on the Summary tab.
+type DetailSection struct {
+	Title string
+	Items []KeyValue
+}
+
+// ContainerInfo summarizes a container's runtime state, resources, and last termination.
+type ContainerInfo struct {
+	Name            string
+	Image           string
+	IsInit          bool
+	Ready           bool
+	State           string
+	StateReason     string
+	StateMessage    string
+	Restarts        int32
+	LastReason      string
+	LastExitCode    int32
+	CPURequest      string
+	CPULimit        string
+	MemRequest      string
+	MemLimit        string
+	Ports           []int32
+	Health          HealthLevel
+}
+
+// ResourceRef points to a related Kubernetes object for one-click navigation.
+type ResourceRef struct {
+	Relation  string
+	Kind      ResourceKind
+	Namespace string
+	Name      string
+	Status    string
+	Health    HealthLevel
+}
+
+// ConfigEntry represents a single key-value pair in a ConfigMap or Secret.
+type ConfigEntry struct {
+	Key      string
+	RawBytes []byte
+	IsSecret bool
+	IsBinary bool
+}
+
+// ResourceDetail holds full structured inspection data for a single object.
+type ResourceDetail struct {
+	Kind          ResourceKind
+	Namespace     string
+	Name          string
+	Status        string
+	Health        HealthLevel
+	Sections      []DetailSection
+	Containers    []ContainerInfo
+	Events        []corev1.Event
+	Relations     []ResourceRef
+	ConfigEntries []ConfigEntry
+	RawObject     any
+	DefaultPorts  []int32
+}
+
+// NodeMetric summarizes optional node CPU/Memory usage.
+type NodeMetric struct {
+	CPUMilli    int64
+	CPUCapMilli int64
+	MemBytes    int64
+	MemCapBytes int64
+	Available   bool
+}
+
+// PodMetric summarizes optional pod CPU/Memory usage.
+type PodMetric struct {
+	CPUMilli  int64
+	MemBytes  int64
+	Available bool
+}
+
+// ClusterSnapshot captures core cluster state for both Overview and Diagnostics.
+type ClusterSnapshot struct {
+	FetchedAt     time.Time
+	ServerVersion string
+	Namespace     string
+	Nodes         []corev1.Node
+	Pods          []corev1.Pod
+	Deployments   []appsv1.Deployment
+	StatefulSets  []appsv1.StatefulSet
+	DaemonSets    []appsv1.DaemonSet
+	Services      []corev1.Service
+	Endpoints     []corev1.Endpoints
+	Events        []corev1.Event
+	NodeMetrics   map[string]NodeMetric
+	PodMetrics    map[string]PodMetric
+	HasMetrics    bool
+}
