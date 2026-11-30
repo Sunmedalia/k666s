@@ -171,9 +171,13 @@ func (qp *quickPane) render(width, height int, focused bool) string {
 		rightCount = len(qp.detail.Relations)
 		if len(qp.detail.Containers) > 0 {
 			leftTitle = fmt.Sprintf("Images & Command (%d)", len(qp.detail.Containers))
+		} else if qp.detail.Kind == k8s.KindIngresses {
+			leftTitle = "Ingress Config"
 		} else {
-			leftTitle = "Summary"
+			leftTitle = "Config & Summary"
 		}
+	} else if qp.targetKind == k8s.KindIngresses {
+		leftTitle = "Ingress Config"
 	}
 	rightTitle := fmt.Sprintf("Relations (%d)", rightCount)
 
@@ -373,9 +377,35 @@ func buildQuickLeftBody(d *k8s.ResourceDetail, width int) string {
 	}
 
 	if len(d.Sections) > 0 {
-		for _, kv := range d.Sections[0].Items {
-			for _, line := range wrapLabeledField(" "+padTrunc(kv.Key+":", 14)+" ", kv.Value, width, styleMuted, styleText) {
-				b.WriteString(line + "\n")
+		for sIdx, sec := range d.Sections {
+			if len(sec.Items) == 0 || sec.Title == "Labels" {
+				continue
+			}
+			if sIdx > 0 {
+				b.WriteString("\n")
+			}
+			b.WriteString(styleSubTitle.Render(" "+sec.Title) + "\n")
+			for _, kv := range sec.Items {
+				valStyle := styleText
+				if kv.Level != k8s.HealthOK {
+					valStyle = healthStyle(kv.Level)
+				}
+				if len(kv.Key)+4 > width/2 {
+					for _, kl := range wrapCellLines(kv.Key+":", maxInt(width-2, 16)) {
+						b.WriteString("  " + styleKeyHint.Render(kl) + "\n")
+					}
+					for _, line := range wrapLabeledField("    ", kv.Value, width, styleMuted, valStyle) {
+						b.WriteString(line + "\n")
+					}
+					continue
+				}
+				label := "  " + kv.Key + ": "
+				if len(label) < 16 {
+					label = "  " + padRightExact(kv.Key+":", 14) + " "
+				}
+				for _, line := range wrapLabeledField(label, kv.Value, width, styleKeyHint, valStyle) {
+					b.WriteString(line + "\n")
+				}
 			}
 		}
 		return strings.TrimRight(b.String(), "\n")

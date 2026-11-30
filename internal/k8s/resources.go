@@ -1421,36 +1421,121 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 			return nil, err
 		}
 		detail.RawObject = ing
+
+		ingClass := "-"
+		if ing.Spec.IngressClassName != nil && *ing.Spec.IngressClassName != "" {
+			ingClass = *ing.Spec.IngressClassName
+		} else if cls, ok := ing.Annotations["kubernetes.io/ingress.class"]; ok && cls != "" {
+			ingClass = cls + " (annotation)"
+		}
+
+		var lbAddrs []string
+		for _, lb := range ing.Status.LoadBalancer.Ingress {
+			if lb.IP != "" {
+				lbAddrs = append(lbAddrs, lb.IP)
+			} else if lb.Hostname != "" {
+				lbAddrs = append(lbAddrs, lb.Hostname)
+			}
+		}
+
+		defBackend := "-"
+		seenSvc := map[string]bool{}
+		if ing.Spec.DefaultBackend != nil && ing.Spec.DefaultBackend.Service != nil {
+			svc := ing.Spec.DefaultBackend.Service
+			defBackend = formatIngressBackend(svc)
+			seenSvc[svc.Name] = true
+			detail.Relations = append(detail.Relations, ResourceRef{
+				Relation:  "Default Backend",
+				Kind:      KindServices,
+				Namespace: ing.Namespace,
+				Name:      svc.Name,
+				Status:    defBackend,
+			})
+		}
+
 		var ruleItems []KeyValue
 		for _, r := range ing.Spec.Rules {
-			host := emptyDash(r.Host)
+			host := r.Host
+			if host == "" {
+				host = "*"
+			}
 			if r.HTTP != nil {
 				for _, p := range r.HTTP.Paths {
 					backend := "-"
 					if p.Backend.Service != nil {
-						backend = fmt.Sprintf("%s:%d", p.Backend.Service.Name, p.Backend.Service.Port.Number)
-						detail.Relations = append(detail.Relations, ResourceRef{
-							Relation:  "Backend Service",
-							Kind:      KindServices,
-							Namespace: ing.Namespace,
-							Name:      p.Backend.Service.Name,
-							Status:    backend,
-						})
+						backend = formatIngressBackend(p.Backend.Service)
+						if !seenSvc[p.Backend.Service.Name] {
+							seenSvc[p.Backend.Service.Name] = true
+							detail.Relations = append(detail.Relations, ResourceRef{
+								Relation:  "Backend Service",
+								Kind:      KindServices,
+								Namespace: ing.Namespace,
+								Name:      p.Backend.Service.Name,
+								Status:    backend,
+							})
+						}
 					}
-					ruleItems = append(ruleItems, KeyValue{Key: host + p.Path, Value: "→ " + backend})
+					pt := ""
+					if p.PathType != nil {
+						pt = fmt.Sprintf(" [%s]", *p.PathType)
+					}
+					pathStr := p.Path
+					if pathStr == "" {
+						pathStr = "/"
+					}
+					ruleItems = append(ruleItems, KeyValue{Key: host + pathStr, Value: "-> " + backend + pt})
 				}
 			}
 		}
+
+		var tlsItems []KeyValue
+		seenTLS := map[string]bool{}
+		for _, t := range ing.Spec.TLS {
+			secName := emptyDash(t.SecretName)
+			hosts := emptyDash(strings.Join(t.Hosts, ", "))
+			tlsItems = append(tlsItems, KeyValue{Key: secName, Value: hosts})
+			if t.SecretName != "" && !seenTLS[t.SecretName] {
+				seenTLS[t.SecretName] = true
+				detail.Relations = append(detail.Relations, ResourceRef{
+					Relation:  "TLS Secret",
+					Kind:      KindSecrets,
+					Namespace: ing.Namespace,
+					Name:      t.SecretName,
+					Status:    hosts,
+				})
+			}
+		}
+
+		// Clean Ingress annotations (critical for nginx/traefik/alb config troubleshooting)
+		cleanAnns := map[string]string{}
+		for k, v := range ing.Annotations {
+			if k == "kubectl.kubernetes.io/last-applied-configuration" {
+				continue
+			}
+			cleanAnns[k] = v
+		}
+
 		detail.Sections = []DetailSection{
 			{
-				Title: "General Info",
+				Title: "Ingress Config",
 				Items: []KeyValue{
-					{Key: "Name", Value: ing.Name},
-					{Key: "Namespace", Value: ing.Namespace},
+					{Key: "IngressClass", Value: ingClass},
+					{Key: "Address", Value: emptyDash(strings.Join(lbAddrs, ", "))},
+					{Key: "DefaultBackend", Value: defBackend},
 					{Key: "Created", Value: formatTimestamp(ing.CreationTimestamp.Time)},
 				},
 			},
-			{Title: "Routing Rules", Items: ruleItems},
+		}
+		if len(ruleItems) > 0 {
+			detail.Sections = append(detail.Sections, DetailSection{Title: "Routing Rules", Items: ruleItems})
+		} else {
+			detail.Sections = append(detail.Sections, DetailSection{Title: "Routing Rules", Items: []KeyValue{{Key: "-", Value: "No HTTP rules configured"}}})
+		}
+		if len(tlsItems) > 0 {
+			detail.Sections = append(detail.Sections, DetailSection{Title: "TLS", Items: tlsItems})
+		}
+		if len(cleanAnns) > 0 {
+			detail.Sections = append(detail.Sections, buildMapSection("Annotations", cleanAnns))
 		}
 		detail.Events = c.fetchObjectEvents(ctx, namespace, "Ingress", name)
 
@@ -2246,6 +2331,16 @@ func firstImages(containers []corev1.Container) string {
 		imgs = append(imgs, c.Image)
 	}
 	return emptyDash(strings.Join(imgs, ", "))
+}
+
+func formatIngressBackend(svc *networkingv1.IngressServiceBackend) string {
+	if svc == nil {
+		return "-"
+	}
+	if svc.Port.Name != "" {
+		return fmt.Sprintf("%s:%s", svc.Name, svc.Port.Name)
+	}
+	return fmt.Sprintf("%s:%d", svc.Name, svc.Port.Number)
 }
 
 func formatServicePorts(ports []corev1.ServicePort) string {

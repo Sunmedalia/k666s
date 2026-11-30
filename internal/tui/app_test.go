@@ -478,3 +478,82 @@ func TestTableWrapsLongNamesWithoutEllipsis(t *testing.T) {
 		t.Fatalf("expected full wrapped name pieces to appear in table output")
 	}
 }
+
+func TestSpaceQuickInspectIngressConfig(t *testing.T) {
+	app := NewApp(nil, "all", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	app.activeKind = k8s.KindIngresses
+	app.Update(listLoadedMsg{
+		kind: k8s.KindIngresses,
+		list: &k8s.ResourceList{
+			Kind: k8s.KindIngresses,
+			Columns: []k8s.TableColumn{
+				{Title: "NAMESPACE", Weight: 14, Min: 10},
+				{Title: "NAME", Weight: 24, Min: 14},
+				{Title: "HOSTS", Weight: 26, Min: 14},
+			},
+			Items: []k8s.ResourceItem{
+				{Kind: k8s.KindIngresses, Namespace: "prod", Name: "web-ing", Cells: []string{"prod", "web-ing", "app.example.com"}},
+			},
+		},
+	})
+
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	app.Update(detailLoadedMsg{
+		quickInspect: true,
+		detail: &k8s.ResourceDetail{
+			Kind:      k8s.KindIngresses,
+			Namespace: "prod",
+			Name:      "web-ing",
+			Status:    "Active",
+			Health:    k8s.HealthOK,
+			Sections: []k8s.DetailSection{
+				{
+					Title: "Ingress Config",
+					Items: []k8s.KeyValue{
+						{Key: "IngressClass", Value: "nginx"},
+						{Key: "Address", Value: "192.168.1.12"},
+					},
+				},
+				{
+					Title: "Routing Rules",
+					Items: []k8s.KeyValue{
+						{Key: "app.example.com/api", Value: "-> api-svc:8080 [Prefix]"},
+					},
+				},
+				{
+					Title: "TLS",
+					Items: []k8s.KeyValue{
+						{Key: "web-tls-cert", Value: "app.example.com"},
+					},
+				},
+				{
+					Title: "Annotations",
+					Items: []k8s.KeyValue{
+						{Key: "nginx.ingress.kubernetes.io/rewrite-target", Value: "/$1"},
+					},
+				},
+			},
+			Relations: []k8s.ResourceRef{
+				{Relation: "Backend Service", Kind: k8s.KindServices, Namespace: "prod", Name: "api-svc", Status: "api-svc:8080"},
+				{Relation: "TLS Secret", Kind: k8s.KindSecrets, Namespace: "prod", Name: "web-tls-cert", Status: "app.example.com"},
+			},
+		},
+	})
+
+	out := app.View()
+	assertNoCJK(t, out)
+	for _, want := range []string{"Ingress Config", "nginx", "Routing Rules", "api-svc:8080", "TLS", "web-tls-cert", "Backend", "TLS Secret"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("Ingress Quick Inspect missing %q", want)
+		}
+	}
+
+	// Focus left pane and jump to bottom -> Annotations (rewrite-target) visible
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	scrolled := app.View()
+	if !strings.Contains(scrolled, "Annotations") || !strings.Contains(scrolled, "rewrite-target") {
+		t.Errorf("Ingress Quick Inspect scrolled view missing Annotations / rewrite-target")
+	}
+}
