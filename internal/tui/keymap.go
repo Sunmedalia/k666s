@@ -117,7 +117,7 @@ func hintsForContext(mode viewMode, kind k8s.ResourceKind, detailTab detailTabKi
 		if kind.SupportsLogs() {
 			h = append(h, keyPair{"l", "Logs"})
 		}
-		h = append(h, keyPair{"y", "YAML"}, keyPair{"S", "SortCol"}, keyPair{"O", "Asc/Desc"})
+		h = append(h, keyPair{"y", "YAML"}, keyPair{"S", "Sort"})
 		if kind == k8s.KindPods && !readOnly {
 			h = append(h, keyPair{"x", "Exec"})
 		}
@@ -163,9 +163,9 @@ const fullHelpText = `GLOBAL NAVIGATION
 TABLE FILTERING & SORTING
   /               Live keyword filter (Enter confirm, Esc clear)
   !               Toggle abnormal-only resources
-  S               Cycle sort column (shown as ▲ / ▼ in table header)
-  O               Toggle sort order (Ascending ▲ / Descending ▼)
-  Space           Toggle bottom split Quick Inspect pane (full Image, Command/Args & Relations)
+  S               Enter Sort Mode: <-/-> pick column, press S again for ASC/DESC, Enter done
+  O               Quick toggle Ascending ▲ / Descending ▼
+  Space           Toggle bottom split Quick Inspect (Left: Images&Command | Right: Relations)
   Enter / d       Open structured detail inspector
   l / y           Jump straight to Logs / Highlighted YAML
 

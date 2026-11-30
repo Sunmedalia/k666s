@@ -322,7 +322,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		cmds := []tea.Cmd{a.tickCmd()}
-		if a.modal.kind == modalNone && !a.table.searching && !a.logs.searching && !a.yaml.searching {
+		if a.modal.kind == modalNone && !a.table.searching && !a.table.sortSelecting && !a.logs.searching && !a.yaml.searching {
 			cmds = append(cmds, a.fetchSnapshotCmd())
 			if a.mode == modeMain && a.activeKind != k8s.KindOverview && a.activeKind != k8s.KindHealth {
 				cmds = append(cmds, a.fetchListCmd(a.activeKind))
@@ -365,7 +365,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			if msg.quickInspect && a.quick.open {
 				a.quick.loading = false
-				a.quick.rebuildContent(a.quick.lastWidth)
+				a.quick.rebuildContent(a.quick.lastLeftW, a.quick.lastRightW)
 			}
 			a.setToast("Detail load failed: "+msg.err.Error(), true)
 			return a, nil
@@ -509,6 +509,9 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	if a.mode == modeMain && a.table.searching {
 		return a.handleTableSearchKey(msg)
+	}
+	if a.mode == modeMain && a.table.sortSelecting {
+		return a.handleTableSortKey(msg)
 	}
 	if a.mode == modeLogs && a.logs.searching {
 		return a.handleLogSearchKey(msg)
@@ -674,14 +677,6 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.focus = focusMain
 		}
 		return a, nil
-	case "left", "h":
-		if !a.sidebar.collapsed {
-			a.focus = focusSidebar
-		}
-		return a, nil
-	case "right":
-		a.focus = focusMain
-		return a, nil
 	case "n":
 		opts := append([]string{"all"}, a.namespaces...)
 		a.modal.openSelect(modalSelectNamespace, "Switch Namespace", opts, a.namespace)
@@ -703,11 +698,17 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.quick.close()
 			a.focus = focusMain
 			return a, nil
+		case "left", "h":
+			a.quick.activeSide = 0
+			return a, nil
+		case "right":
+			a.quick.activeSide = 1
+			return a, nil
 		case "g":
-			a.quick.vp.GotoTop()
+			a.quick.activeVP().GotoTop()
 			return a, nil
 		case "G":
-			a.quick.vp.GotoBottom()
+			a.quick.activeVP().GotoBottom()
 			return a, nil
 		case "d", "enter":
 			if d := a.quick.detail; d != nil {
@@ -734,10 +735,22 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return a, nil
 		default:
+			vp := a.quick.activeVP()
 			var cmd tea.Cmd
-			a.quick.vp, cmd = a.quick.vp.Update(msg)
+			*vp, cmd = vp.Update(msg)
 			return a, cmd
 		}
+	}
+
+	switch k {
+	case "left", "h":
+		if !a.sidebar.collapsed {
+			a.focus = focusSidebar
+		}
+		return a, nil
+	case "right":
+		a.focus = focusMain
+		return a, nil
 	}
 
 	if a.focus == focusSidebar {
@@ -821,8 +834,9 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		a.table.gotoBottom(visRows)
 		return a, a.syncQuickPaneCmd()
 	case "S":
-		if lbl := a.table.cycleSortCol(); lbl != "" {
-			a.setToast("Sorted by "+lbl, false)
+		if a.table.list != nil && len(a.table.list.Columns) > 0 {
+			a.table.sortSelecting = true
+			a.table.applyFilter()
 		}
 	case "O":
 		if lbl := a.table.toggleSortOrder(); lbl != "" {
@@ -1239,6 +1253,23 @@ func (a *App) handleYAMLViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		a.yaml.vp, cmd = a.yaml.vp.Update(msg)
 		return a, cmd
 	}
+}
+
+func (a *App) handleTableSortKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "left", "h":
+		a.table.moveSortCol(-1)
+	case "right", "l":
+		a.table.moveSortCol(1)
+	case "S", "s":
+		a.table.toggleSortOrder()
+	case "enter", "esc":
+		a.table.sortSelecting = false
+		if lbl := a.table.sortLabel(); lbl != "" {
+			a.setToast("Sorted by "+lbl, false)
+		}
+	}
+	return a, nil
 }
 
 func (a *App) handleTableSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -1709,7 +1740,17 @@ func (a *App) View() string {
 	if a.mode == modeDetail && a.detail.detail != nil {
 		curKind = a.detail.detail.Kind
 	}
-	hints := renderKeyHints(hintsForContext(a.mode, curKind, a.detail.activeTab(), readOnly), a.width-4)
+	var hintPairs []keyPair
+	if a.mode == modeMain && a.table.sortSelecting {
+		hintPairs = []keyPair{
+			{"<-/->", "Select Column"},
+			{"S", "Toggle ASC/DESC"},
+			{"Enter/Esc", "Done"},
+		}
+	} else {
+		hintPairs = hintsForContext(a.mode, curKind, a.detail.activeTab(), readOnly)
+	}
+	hints := renderKeyHints(hintPairs, a.width-4)
 	toast := ""
 	if a.toastText != "" && time.Now().Before(a.toastUntil) {
 		if a.toastIsErr {

@@ -84,9 +84,13 @@ func TestAppNavigationSearchSortAndAbnormalFilter(t *testing.T) {
 		t.Fatalf("expected 2 items, got %d", len(app.table.filtered))
 	}
 
-	// Cycle sort col to RESTARTS (index 4) and toggle DESC (O)
+	// Press S to enter Sort Mode, move Right 4 times to RESTARTS (index 4), press S again for DESC
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'S'}})
+	if !app.table.sortSelecting {
+		t.Fatalf("expected sortSelecting=true after pressing 'S'")
+	}
 	for i := 0; i < 4; i++ {
-		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'S'}})
+		app.Update(tea.KeyMsg{Type: tea.KeyRight})
 	}
 	if app.table.sortCol != 4 {
 		t.Fatalf("expected sortCol=4 (RESTARTS), got %d", app.table.sortCol)
@@ -95,20 +99,25 @@ func TestAppNavigationSearchSortAndAbnormalFilter(t *testing.T) {
 	if app.table.filtered[0].Name != "coredns-1" {
 		t.Fatalf("expected coredns-1 (2 restarts) first in ASC, got %s", app.table.filtered[0].Name)
 	}
-	// Toggle DESC (O): 15 before 2
-	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}})
+	// Press S again inside Sort Mode -> toggles DESC (15 before 2)
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'S'}})
 	if app.table.filtered[0].Name != "payments-crash" {
 		t.Fatalf("expected payments-crash (15 restarts) first in DESC, got %s", app.table.filtered[0].Name)
 	}
-	// Cycle sort col to CREATED (index 5): DESC means newest (payments-crash, -10m) first
-	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'S'}})
+	// Move Right to CREATED (index 5): DESC means newest (payments-crash, -10m) first
+	app.Update(tea.KeyMsg{Type: tea.KeyRight})
 	if app.table.sortCol != 5 || app.table.filtered[0].Name != "payments-crash" {
 		t.Fatalf("expected CREATED DESC newest first (payments-crash), got col=%d first=%s", app.table.sortCol, app.table.filtered[0].Name)
 	}
-	// Toggle back to ASC: oldest (coredns-1, -2h) first
-	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}})
+	// Press S again -> toggles back to ASC: oldest (coredns-1, -2h) first
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'S'}})
 	if app.table.filtered[0].Name != "coredns-1" {
 		t.Fatalf("expected CREATED ASC oldest first (coredns-1), got %s", app.table.filtered[0].Name)
+	}
+	// Press Enter -> exits Sort Mode while preserving sort
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.table.sortSelecting {
+		t.Fatalf("expected Enter to exit sortSelecting mode")
 	}
 
 	// Toggle abnormal-only (!)
@@ -321,7 +330,7 @@ func TestLogPaginationAndHighlightOnlySearch(t *testing.T) {
 
 func TestSpaceBottomSplitQuickPane(t *testing.T) {
 	app := NewApp(nil, "all", 4*time.Second)
-	app.Update(tea.WindowSizeMsg{Width: 120, Height: 38})
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
 	app.Update(listLoadedMsg{kind: k8s.KindPods, list: samplePodList()})
 
 	// Press Space on selected pod -> opens bottom split pane (NOT a modal)
@@ -366,17 +375,25 @@ func TestSpaceBottomSplitQuickPane(t *testing.T) {
 
 	qv := app.View()
 	assertNoCJK(t, qv)
-	// Both top table AND bottom split pane must be visible together, with full wrapped command (no truncation!)
-	for _, want := range []string{"payments-crash", "Quick Inspect", "coredns:v1.10.1", "--advertise-address=192.168.1.12", "--tail-marker-visible-end", "-conf /etc/coredns/Corefile", "Relations (2)", "k8s-node1"} {
+	// Top table + bottom Left (Images & Command) | Right (Relations) side-by-side must all be visible!
+	for _, want := range []string{"payments-crash", "Quick Inspect", "Images & Command (1)", "coredns:v1.10.1", "--advertise-address=192.168.1.12", "--tail-marker-visible-end", "-conf /etc/coredns/Corefile", "Relations (2)", "k8s-node1", " │ "} {
 		if !strings.Contains(qv, want) {
 			t.Errorf("Split Quick Inspect view missing %q", want)
 		}
 	}
 
-	// Tab focuses bottom split pane; Space closes it and restores focusMain
+	// Tab focuses bottom split pane; Right switches to Relations side; Left switches back; Space closes it
 	app.Update(tea.KeyMsg{Type: tea.KeyTab})
 	if app.focus != focusQuick {
 		t.Fatalf("expected Tab to move focus to focusQuick, got %v", app.focus)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if app.quick.activeSide != 1 {
+		t.Fatalf("expected Right arrow inside focusQuick to focus Right (Relations) pane, got %d", app.quick.activeSide)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	if app.quick.activeSide != 0 {
+		t.Fatalf("expected Left arrow inside focusQuick to focus Left (Images & Command) pane, got %d", app.quick.activeSide)
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
 	if app.quick.open || app.focus != focusMain {

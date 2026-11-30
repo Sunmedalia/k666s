@@ -11,27 +11,30 @@ import (
 )
 
 type tableView struct {
-	list         *k8s.ResourceList
-	filtered     []k8s.ResourceItem
-	cursor       int
-	offset       int
-	search       string
-	searching    bool
-	abnormalOnly bool
-	sortCol      int
-	sortDesc     bool
+	list          *k8s.ResourceList
+	filtered      []k8s.ResourceItem
+	cursor        int
+	offset        int
+	search        string
+	searching     bool
+	abnormalOnly  bool
+	sortCol       int
+	sortDesc      bool
+	sortSelecting bool
 }
 
 func (tv *tableView) resetSort() {
 	tv.sortCol = 0
 	tv.sortDesc = false
+	tv.sortSelecting = false
 }
 
-func (tv *tableView) cycleSortCol() string {
+func (tv *tableView) moveSortCol(delta int) string {
 	if tv.list == nil || len(tv.list.Columns) == 0 {
 		return ""
 	}
-	tv.sortCol = (tv.sortCol + 1) % len(tv.list.Columns)
+	n := len(tv.list.Columns)
+	tv.sortCol = (tv.sortCol + delta + n) % n
 	tv.applyFilter()
 	return tv.sortLabel()
 }
@@ -276,7 +279,9 @@ func (tv *tableView) render(width, height int, focused bool, kind k8s.ResourceKi
 		styleMuted.Render(fmt.Sprintf(" (%s | %d/%d)", nsLabel, len(tv.filtered), totalCount))
 
 	var badges []string
-	if lbl := tv.sortLabel(); lbl != "" {
+	if tv.sortSelecting {
+		badges = append(badges, styleTabActive.Render("SORT MODE: "+tv.sortLabel()+" (<-/-> Col | S Asc/Desc | Enter Done)"))
+	} else if lbl := tv.sortLabel(); lbl != "" {
 		badges = append(badges, stylePillOff.Render("SORT:"+lbl))
 	}
 	if tv.abnormalOnly {
@@ -312,9 +317,14 @@ func (tv *tableView) render(width, height int, focused bool, kind k8s.ResourceKi
 					title += " ▲"
 				}
 			}
-			headerCells[i] = padTrunc(title, colWidths[i])
+			padded := padTrunc(title, colWidths[i])
+			if tv.sortSelecting && i == tv.sortCol {
+				headerCells[i] = styleTabActive.Padding(0, 0).Render(padded)
+			} else {
+				headerCells[i] = styleTableHeader.Render(padded)
+			}
 		}
-		lines = append(lines, " "+styleTableHeader.Render(strings.Join(headerCells, " ")))
+		lines = append(lines, " "+strings.Join(headerCells, " "))
 		lines = append(lines, styleMuted.Render(strings.Repeat("─", innerW)))
 
 		if len(tv.filtered) == 0 {
