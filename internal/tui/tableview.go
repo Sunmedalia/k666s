@@ -11,17 +11,24 @@ import (
 )
 
 type tableView struct {
-	list          *k8s.ResourceList
-	filtered      []k8s.ResourceItem
-	cursor        int
-	offset        int
-	search        string
-	searching     bool
-	abnormalOnly  bool
-	sortCol       int
-	sortDesc      bool
-	sortSelecting bool
-	sortCursor    int
+	list              *k8s.ResourceList
+	filtered          []k8s.ResourceItem
+	cursor            int
+	offset            int
+	search            string
+	searching         bool
+	abnormalOnly      bool
+	sortCol           int
+	sortDesc          bool
+	sortSelecting     bool
+	sortCursor        int
+	pendingSelectNS   string
+	pendingSelectName string
+}
+
+func (tv *tableView) setPendingSelect(ns, name string) {
+	tv.pendingSelectNS = ns
+	tv.pendingSelectName = name
 }
 
 func (tv *tableView) resetSort() {
@@ -80,18 +87,23 @@ func (tv *tableView) sortLabel() string {
 }
 
 func (tv *tableView) setData(list *k8s.ResourceList) {
-	var prevNS, prevName string
-	if sel := tv.selected(); sel != nil {
-		prevNS, prevName = sel.Namespace, sel.Name
+	var targetNS, targetName string
+	hasPending := tv.pendingSelectName != ""
+	if hasPending {
+		targetNS, targetName = tv.pendingSelectNS, tv.pendingSelectName
+		tv.pendingSelectNS = ""
+		tv.pendingSelectName = ""
+	} else if sel := tv.selected(); sel != nil {
+		targetNS, targetName = sel.Namespace, sel.Name
 	}
 	tv.list = list
 	if tv.list != nil && tv.sortCol >= len(tv.list.Columns) {
 		tv.sortCol = 0
 	}
 	tv.applyFilter()
-	if prevName != "" {
+	if targetName != "" {
 		for i, it := range tv.filtered {
-			if it.Namespace == prevNS && it.Name == prevName {
+			if it.Name == targetName && (targetNS == "" || it.Namespace == targetNS) {
 				tv.cursor = i
 				return
 			}
@@ -325,7 +337,6 @@ func (tv *tableView) render(width, height int, focused bool, kind k8s.ResourceKi
 	if bodyH < 1 {
 		bodyH = 1
 	}
-	tv.ensureVisible(bodyH)
 
 	var lines []string
 	lines = append(lines, topBar)
@@ -363,11 +374,18 @@ func (tv *tableView) render(width, height int, focused bool, kind k8s.ResourceKi
 			}
 			lines = append(lines, styleMuted.Render(msg))
 		} else {
-			end := minInt(len(tv.filtered), tv.offset+bodyH)
-			for i := tv.offset; i < end; i++ {
+			tv.ensureVisibleWrapped(colWidths, bodyH)
+			usedLines := 0
+			for i := tv.offset; i < len(tv.filtered) && usedLines < bodyH; i++ {
 				it := tv.filtered[i]
-				rowStr := renderTableRow(it, colWidths, i == tv.cursor && focused)
-				lines = append(lines, rowStr)
+				rowLines := renderWrappedTableRow(it, colWidths, i == tv.cursor && focused)
+				for _, rl := range rowLines {
+					if usedLines >= bodyH {
+						break
+					}
+					lines = append(lines, rl)
+					usedLines++
+				}
 			}
 		}
 	}
@@ -383,29 +401,141 @@ func (tv *tableView) render(width, height int, focused bool, kind k8s.ResourceKi
 	return box.Width(innerW).Height(innerH).Render(strings.Join(lines[:innerH], "\n"))
 }
 
-func renderTableRow(it k8s.ResourceItem, colWidths []int, selected bool) string {
-	cells := make([]string, len(colWidths))
+func (tv *tableView) ensureVisibleWrapped(colWidths []int, bodyH int) {
+	if bodyH < 1 || len(tv.filtered) == 0 {
+		return
+	}
+	if tv.cursor < 0 {
+		tv.cursor = 0
+	}
+	if tv.cursor >= len(tv.filtered) {
+		tv.cursor = len(tv.filtered) - 1
+	}
+	if tv.cursor < tv.offset {
+		tv.offset = tv.cursor
+	}
+	for tv.offset < tv.cursor {
+		needed := 0
+		for i := tv.offset; i <= tv.cursor; i++ {
+			needed += wrappedRowHeight(tv.filtered[i], colWidths)
+		}
+		if needed <= bodyH {
+			break
+		}
+		tv.offset++
+	}
+	if tv.offset < 0 {
+		tv.offset = 0
+	}
+}
+
+func wrappedRowHeight(it k8s.ResourceItem, colWidths []int) int {
+	maxH := 1
 	for i, w := range colWidths {
 		val := ""
 		if i < len(it.Cells) {
 			val = it.Cells[i]
 		}
-		cells[i] = padTrunc(val, w)
+		if h := len(wrapCellLines(val, w)); h > maxH {
+			maxH = h
+		}
 	}
-	raw := " " + strings.Join(cells, " ")
-	if selected {
-		return styleSelectedRow.Render(raw)
+	return maxH
+}
+
+func renderWrappedTableRow(it k8s.ResourceItem, colWidths []int, selected bool) []string {
+	perCol := make([][]string, len(colWidths))
+	maxH := 1
+	for i, w := range colWidths {
+		val := ""
+		if i < len(it.Cells) {
+			val = it.Cells[i]
+		}
+		wrapped := wrapCellLines(val, w)
+		perCol[i] = wrapped
+		if len(wrapped) > maxH {
+			maxH = len(wrapped)
+		}
 	}
-	switch it.Health {
-	case k8s.HealthError:
-		return lipgloss.NewStyle().Foreground(colorRed).Render(raw)
-	case k8s.HealthWarn:
-		return lipgloss.NewStyle().Foreground(colorYellow).Render(raw)
-	case k8s.HealthMuted:
-		return styleMuted.Render(raw)
-	default:
-		return styleText.Render(raw)
+
+	out := make([]string, 0, maxH)
+	for lineIdx := 0; lineIdx < maxH; lineIdx++ {
+		cells := make([]string, len(colWidths))
+		for colIdx, w := range colWidths {
+			txt := ""
+			if lineIdx < len(perCol[colIdx]) {
+				txt = perCol[colIdx][lineIdx]
+			}
+			cells[colIdx] = padRightExact(txt, w)
+		}
+		raw := " " + strings.Join(cells, " ")
+		if selected {
+			out = append(out, styleSelectedRow.Render(raw))
+			continue
+		}
+		switch it.Health {
+		case k8s.HealthError:
+			out = append(out, lipgloss.NewStyle().Foreground(colorRed).Render(raw))
+		case k8s.HealthWarn:
+			out = append(out, lipgloss.NewStyle().Foreground(colorYellow).Render(raw))
+		case k8s.HealthMuted:
+			out = append(out, styleMuted.Render(raw))
+		default:
+			out = append(out, styleText.Render(raw))
+		}
 	}
+	return out
+}
+
+// wrapCellLines wraps cell text across lines of width w without ever truncating with ellipsis.
+func wrapCellLines(s string, w int) []string {
+	if w <= 0 {
+		return []string{""}
+	}
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	if len(s) == 0 {
+		return []string{""}
+	}
+	rs := []rune(s)
+	if len(rs) <= w {
+		return []string{s}
+	}
+	var lines []string
+	for len(rs) > w {
+		cut := w
+		// Prefer clean break on space, '/', or '-' if in the right half of the column
+		for j := w; j > w/2; j-- {
+			if rs[j-1] == ' ' || rs[j-1] == '/' || rs[j-1] == '-' {
+				cut = j
+				break
+			}
+		}
+		part := strings.TrimRight(string(rs[:cut]), " ")
+		lines = append(lines, part)
+		rs = rs[cut:]
+		for len(rs) > 0 && rs[0] == ' ' {
+			rs = rs[1:]
+		}
+	}
+	if len(rs) > 0 {
+		lines = append(lines, string(rs))
+	}
+	if len(lines) == 0 {
+		return []string{""}
+	}
+	return lines
+}
+
+func padRightExact(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	rs := []rune(s)
+	if len(rs) >= width {
+		return string(rs[:width])
+	}
+	return s + strings.Repeat(" ", width-len(rs))
 }
 
 func computeColWidths(cols []k8s.TableColumn, totalWidth int) []int {

@@ -417,9 +417,64 @@ func TestSpaceBottomSplitQuickPane(t *testing.T) {
 	if app.quick.relCursor != 1 {
 		t.Fatalf("expected Up at relation 0 to wrap to index 1, got %d", app.quick.relCursor)
 	}
-	// Enter jumps directly to Deployments page and closes quick pane
+	// Enter jumps directly to Deployments LIST page (NOT detail), closes quick pane, and selects target item!
 	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if app.activeKind != k8s.KindDeployments || app.quick.open || app.focus != focusMain {
-		t.Fatalf("expected Enter on Owner Deployment relation to jump to KindDeployments, got kind=%s open=%v focus=%v", app.activeKind, app.quick.open, app.focus)
+	if app.mode != modeMain || app.activeKind != k8s.KindDeployments || app.quick.open || app.focus != focusMain {
+		t.Fatalf("expected Enter on Owner Deployment relation to jump to KindDeployments list, got mode=%v kind=%s open=%v focus=%v", app.mode, app.activeKind, app.quick.open, app.focus)
+	}
+	// Simulate Deployments list arriving with coredns at index 1 -> cursor must land on index 1!
+	app.Update(listLoadedMsg{
+		kind: k8s.KindDeployments,
+		list: &k8s.ResourceList{
+			Kind: k8s.KindDeployments,
+			Columns: []k8s.TableColumn{
+				{Title: "NAMESPACE", Weight: 14, Min: 10},
+				{Title: "NAME", Weight: 30, Min: 16},
+			},
+			Items: []k8s.ResourceItem{
+				{Kind: k8s.KindDeployments, Namespace: "default", Name: "alpha-app", Cells: []string{"default", "alpha-app"}},
+				{Kind: k8s.KindDeployments, Namespace: "kube-system", Name: "coredns", Cells: []string{"kube-system", "coredns"}},
+			},
+		},
+	})
+	if sel := app.table.selected(); sel == nil || sel.Name != "coredns" || sel.Namespace != "kube-system" {
+		t.Fatalf("expected cursor to auto-select kube-system/coredns in list, got %+v", sel)
+	}
+}
+
+func TestTableWrapsLongNamesWithoutEllipsis(t *testing.T) {
+	app := NewApp(nil, "all", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 96, Height: 24})
+	longName := "kube-controller-manager-super-long-pod-name-endmarker"
+	app.Update(listLoadedMsg{
+		kind: k8s.KindPods,
+		list: &k8s.ResourceList{
+			Kind: k8s.KindPods,
+			Columns: []k8s.TableColumn{
+				{Title: "NAMESPACE", Weight: 14, Min: 10},
+				{Title: "NAME", Weight: 20, Min: 16},
+				{Title: "STATUS", Weight: 14, Min: 10},
+				{Title: "CREATED", Weight: 19, Min: 19},
+			},
+			Items: []k8s.ResourceItem{
+				{
+					Kind:      k8s.KindPods,
+					Namespace: "kube-system",
+					Name:      longName,
+					Status:    "Running",
+					Health:    k8s.HealthOK,
+					Cells:     []string{"kube-system", longName, "Running", "2026-11-30 15:00:00"},
+				},
+			},
+		},
+	})
+
+	out := app.View()
+	assertNoCJK(t, out)
+	if strings.Contains(out, "…") {
+		t.Fatalf("table cell should wrap long names instead of truncating with ellipsis")
+	}
+	if !strings.Contains(out, "endmarker") || !strings.Contains(out, "kube-controller-") {
+		t.Fatalf("expected full wrapped name pieces to appear in table output")
 	}
 }

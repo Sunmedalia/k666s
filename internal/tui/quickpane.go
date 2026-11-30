@@ -244,37 +244,30 @@ func (qp *quickPane) renderRightRelations(width, height int, active bool) string
 		if qp.relCursor < qp.relOffset {
 			qp.relOffset = qp.relCursor
 		}
-		if qp.relCursor >= qp.relOffset+listH {
-			qp.relOffset = qp.relCursor - listH + 1
+		for qp.relOffset < qp.relCursor {
+			needed := 0
+			for i := qp.relOffset; i <= qp.relCursor; i++ {
+				needed += relationRowHeight(rels[i], relW, kindW, targetW)
+			}
+			if needed <= listH {
+				break
+			}
+			qp.relOffset++
 		}
 		if qp.relOffset < 0 {
 			qp.relOffset = 0
 		}
 
-		end := minInt(len(rels), qp.relOffset+listH)
-		for i := qp.relOffset; i < end; i++ {
+		used := 0
+		for i := qp.relOffset; i < len(rels) && used < listH; i++ {
 			r := rels[i]
-			target := r.Name
-			if r.Namespace != "" {
-				target = r.Namespace + "/" + r.Name
-			}
-			if r.Status != "" {
-				target += " (" + r.Status + ")"
-			}
-			prefix := " "
-			if i == qp.relCursor && active {
-				prefix = ">"
-			}
-			row := padTrunc(fmt.Sprintf("%s%s %s %s",
-				prefix,
-				padTrunc(r.Relation, relW),
-				padTrunc(string(r.Kind), kindW),
-				padTrunc(target, targetW),
-			), width)
-			if i == qp.relCursor && active {
-				lines = append(lines, styleSelectedRow.Render(row))
-			} else {
-				lines = append(lines, healthStyle(r.Health).Render(row))
+			rowLines := renderWrappedRelationRow(r, relW, kindW, targetW, width, i == qp.relCursor && active)
+			for _, rl := range rowLines {
+				if used >= listH {
+					break
+				}
+				lines = append(lines, rl)
+				used++
 			}
 		}
 	}
@@ -283,6 +276,62 @@ func (qp *quickPane) renderRightRelations(width, height int, active bool) string
 		lines = append(lines, strings.Repeat(" ", width))
 	}
 	return strings.Join(lines[:height], "\n")
+}
+
+func relationRowHeight(r k8s.ResourceRef, relW, kindW, targetW int) int {
+	target := r.Name
+	if r.Namespace != "" {
+		target = r.Namespace + "/" + r.Name
+	}
+	if r.Status != "" {
+		target += " (" + r.Status + ")"
+	}
+	h := len(wrapCellLines(r.Relation, relW))
+	if kh := len(wrapCellLines(string(r.Kind), kindW)); kh > h {
+		h = kh
+	}
+	if th := len(wrapCellLines(target, targetW)); th > h {
+		h = th
+	}
+	return h
+}
+
+func renderWrappedRelationRow(r k8s.ResourceRef, relW, kindW, targetW, totalW int, selected bool) []string {
+	target := r.Name
+	if r.Namespace != "" {
+		target = r.Namespace + "/" + r.Name
+	}
+	if r.Status != "" {
+		target += " (" + r.Status + ")"
+	}
+	c0 := wrapCellLines(r.Relation, relW)
+	c1 := wrapCellLines(string(r.Kind), kindW)
+	c2 := wrapCellLines(target, targetW)
+	maxH := maxInt(len(c0), maxInt(len(c1), len(c2)))
+	out := make([]string, 0, maxH)
+	for li := 0; li < maxH; li++ {
+		prefix := " "
+		if li == 0 && selected {
+			prefix = ">"
+		}
+		s0, s1, s2 := "", "", ""
+		if li < len(c0) {
+			s0 = c0[li]
+		}
+		if li < len(c1) {
+			s1 = c1[li]
+		}
+		if li < len(c2) {
+			s2 = c2[li]
+		}
+		row := padRightExact(fmt.Sprintf("%s%s %s %s", prefix, padRightExact(s0, relW), padRightExact(s1, kindW), padRightExact(s2, targetW)), totalW)
+		if selected {
+			out = append(out, styleSelectedRow.Render(row))
+		} else {
+			out = append(out, healthStyle(r.Health).Render(row))
+		}
+	}
+	return out
 }
 
 func buildQuickLeftBody(d *k8s.ResourceDetail, width int) string {

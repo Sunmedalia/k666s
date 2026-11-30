@@ -609,6 +609,8 @@ func (a *App) jumpToRelation(rel *k8s.ResourceRef) tea.Cmd {
 		return nil
 	}
 	a.quick.close()
+	a.mode = modeMain
+	a.prevMode = modeMain
 	a.focus = focusMain
 	a.activeKind = rel.Kind
 	a.sidebar.selectKind(rel.Kind)
@@ -618,14 +620,18 @@ func (a *App) jumpToRelation(rel *k8s.ResourceRef) tea.Cmd {
 	a.table.resetSort()
 	a.table.cursor = 0
 	a.table.offset = 0
+	a.table.setPendingSelect(rel.Namespace, rel.Name)
 	if rel.Namespace != "" && a.namespace != "all" && a.namespace != rel.Namespace {
 		a.namespace = rel.Namespace
 	}
+	target := rel.Name
+	if rel.Namespace != "" {
+		target = rel.Namespace + "/" + rel.Name
+	}
+	a.setToast(fmt.Sprintf("Jumped to %s: %s", rel.Kind.DisplayName(), target), false)
+	a.table.list = nil
 	a.loading = true
-	return tea.Batch(
-		a.fetchDetailCmd(rel.Kind, rel.Namespace, rel.Name, false),
-		a.fetchListCmd(rel.Kind),
-	)
+	return a.fetchListCmd(rel.Kind)
 }
 
 func (a *App) toggleQuickPane() tea.Cmd {
