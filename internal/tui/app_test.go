@@ -84,7 +84,20 @@ func TestAppNavigationSearchSortAndAbnormalFilter(t *testing.T) {
 		t.Fatalf("expected 2 items, got %d", len(app.table.filtered))
 	}
 
-	// Press S to enter Sort Mode, move Right 4 times to RESTARTS (index 4), press S again for DESC
+	// Verify circular wrap-around: Up at top (0) jumps to bottom (1), Down at bottom (1) jumps to top (0)
+	if app.table.cursor != 0 {
+		t.Fatalf("expected initial cursor=0, got %d", app.table.cursor)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if app.table.cursor != 1 {
+		t.Fatalf("expected Up at top to wrap to bottom (1), got %d", app.table.cursor)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if app.table.cursor != 0 {
+		t.Fatalf("expected Down at bottom to wrap to top (0), got %d", app.table.cursor)
+	}
+
+	// Press S to enter Sort Mode, move Right 4 times to RESTARTS (index 4): must NOT re-sort until Space!
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'S'}})
 	if !app.table.sortSelecting {
 		t.Fatalf("expected sortSelecting=true after pressing 'S'")
@@ -92,27 +105,35 @@ func TestAppNavigationSearchSortAndAbnormalFilter(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		app.Update(tea.KeyMsg{Type: tea.KeyRight})
 	}
-	if app.table.sortCol != 4 {
-		t.Fatalf("expected sortCol=4 (RESTARTS), got %d", app.table.sortCol)
+	if app.table.sortCursor != 4 || app.table.sortCol != 0 {
+		t.Fatalf("expected sortCursor=4 while sortCol stays 0 before Space, got cursor=%d col=%d", app.table.sortCursor, app.table.sortCol)
 	}
-	// ASC numeric: 2 before 15
+	// Press Space -> applies RESTARTS ASC (2 before 15)
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	if app.table.sortCol != 4 || app.table.sortDesc {
+		t.Fatalf("expected Space to apply sortCol=4 ASC, got col=%d desc=%v", app.table.sortCol, app.table.sortDesc)
+	}
 	if app.table.filtered[0].Name != "coredns-1" {
 		t.Fatalf("expected coredns-1 (2 restarts) first in ASC, got %s", app.table.filtered[0].Name)
 	}
-	// Press S again inside Sort Mode -> toggles DESC (15 before 2)
-	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'S'}})
-	if app.table.filtered[0].Name != "payments-crash" {
+	// Press Space again -> flips DESC (15 before 2)
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	if !app.table.sortDesc || app.table.filtered[0].Name != "payments-crash" {
 		t.Fatalf("expected payments-crash (15 restarts) first in DESC, got %s", app.table.filtered[0].Name)
 	}
-	// Move Right to CREATED (index 5): DESC means newest (payments-crash, -10m) first
+	// Move Right to CREATED (index 5): sortCol must STILL be 4 until Space is pressed!
 	app.Update(tea.KeyMsg{Type: tea.KeyRight})
-	if app.table.sortCol != 5 || app.table.filtered[0].Name != "payments-crash" {
-		t.Fatalf("expected CREATED DESC newest first (payments-crash), got col=%d first=%s", app.table.sortCol, app.table.filtered[0].Name)
+	if app.table.sortCursor != 5 || app.table.sortCol != 4 {
+		t.Fatalf("expected sortCursor=5 without changing sortCol=4 before Space, got cursor=%d col=%d", app.table.sortCursor, app.table.sortCol)
 	}
-	// Press S again -> toggles back to ASC: oldest (coredns-1, -2h) first
-	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'S'}})
-	if app.table.filtered[0].Name != "coredns-1" {
-		t.Fatalf("expected CREATED ASC oldest first (coredns-1), got %s", app.table.filtered[0].Name)
+	// Press Space -> applies CREATED ASC (oldest coredns-1 first), Space again -> DESC (newest payments-crash first)
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	if app.table.sortCol != 5 || app.table.sortDesc || app.table.filtered[0].Name != "coredns-1" {
+		t.Fatalf("expected CREATED ASC oldest first (coredns-1), got col=%d desc=%v first=%s", app.table.sortCol, app.table.sortDesc, app.table.filtered[0].Name)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	if !app.table.sortDesc || app.table.filtered[0].Name != "payments-crash" {
+		t.Fatalf("expected CREATED DESC newest first (payments-crash), got desc=%v first=%s", app.table.sortDesc, app.table.filtered[0].Name)
 	}
 	// Press Enter -> exits Sort Mode while preserving sort
 	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -382,7 +403,7 @@ func TestSpaceBottomSplitQuickPane(t *testing.T) {
 		}
 	}
 
-	// Tab focuses bottom split pane; Right switches to Relations side; Left switches back; Space closes it
+	// Tab focuses bottom split pane; Right switches to Relations side; Up wraps to Owner Deployment; Enter jumps!
 	app.Update(tea.KeyMsg{Type: tea.KeyTab})
 	if app.focus != focusQuick {
 		t.Fatalf("expected Tab to move focus to focusQuick, got %v", app.focus)
@@ -391,12 +412,14 @@ func TestSpaceBottomSplitQuickPane(t *testing.T) {
 	if app.quick.activeSide != 1 {
 		t.Fatalf("expected Right arrow inside focusQuick to focus Right (Relations) pane, got %d", app.quick.activeSide)
 	}
-	app.Update(tea.KeyMsg{Type: tea.KeyLeft})
-	if app.quick.activeSide != 0 {
-		t.Fatalf("expected Left arrow inside focusQuick to focus Left (Images & Command) pane, got %d", app.quick.activeSide)
+	// Up from relation 0 wraps to last relation (index 1: Owner Deployment)
+	app.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if app.quick.relCursor != 1 {
+		t.Fatalf("expected Up at relation 0 to wrap to index 1, got %d", app.quick.relCursor)
 	}
-	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
-	if app.quick.open || app.focus != focusMain {
-		t.Fatalf("expected Space to close quick pane and restore focusMain, open=%v focus=%v", app.quick.open, app.focus)
+	// Enter jumps directly to Deployments page and closes quick pane
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.activeKind != k8s.KindDeployments || app.quick.open || app.focus != focusMain {
+		t.Fatalf("expected Enter on Owner Deployment relation to jump to KindDeployments, got kind=%s open=%v focus=%v", app.activeKind, app.quick.open, app.focus)
 	}
 }

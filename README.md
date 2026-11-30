@@ -55,8 +55,8 @@ make install
 | **Global** | `Tab` / `[` | Toggle sidebar focus / collapse sidebar |
 | | `1` ~ `9` | Jump: `1 Overview` `2 Health` `3 Pods` `4 Deploy` `5 Svc` `6 CM` `7 Nodes` `8 Events` `9 SA` |
 | | `n` / `c` / `r` / `?` / `q` | Namespace / Context / Refresh / Help / Back or Quit |
-| **Table** | `Space` | Toggle bottom split Quick Inspect (Left: Images & Command \| Right: Relations) |
-| | `S` -> `<-/->` -> `S` | Enter Sort Mode -> pick column -> toggle ASC ▲ / DESC ▼ (`Enter` done) |
+| **Table** | `Space` | Toggle bottom split Quick Inspect (Left: Images & Command \| Right: Relations + `Enter` jump) |
+| | `S` -> `<-/->` -> `Space` | Enter Sort Mode -> pick column -> `Space` to sort/flip ASC ▲ / DESC ▼ (`Enter` done) |
 | | `/` / `!` / `Esc` | Filter / Abnormal-only / Clear filter |
 | | `Enter` / `l` / `y` | Details / Logs / YAML |
 | **Logs** | `<-/->` / `PgUp/PgDn` / `g/G` | Previous/Next page / First/Last page |

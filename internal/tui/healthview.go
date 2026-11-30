@@ -38,12 +38,19 @@ func (hv *healthView) move(delta, visibleRows int) {
 	if hv.report == nil || len(hv.report.Findings) == 0 {
 		return
 	}
-	hv.cursor += delta
-	if hv.cursor < 0 {
+	n := len(hv.report.Findings)
+	if delta == -1 && hv.cursor == 0 {
+		hv.cursor = n - 1
+	} else if delta == 1 && hv.cursor == n-1 {
 		hv.cursor = 0
-	}
-	if hv.cursor >= len(hv.report.Findings) {
-		hv.cursor = len(hv.report.Findings) - 1
+	} else {
+		hv.cursor += delta
+		if hv.cursor < 0 {
+			hv.cursor = 0
+		}
+		if hv.cursor >= n {
+			hv.cursor = n - 1
+		}
 	}
 	if visibleRows < 1 {
 		visibleRows = 1

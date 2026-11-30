@@ -17,12 +17,13 @@ type quickPane struct {
 	targetName string
 	detail     *k8s.ResourceDetail
 
-	activeSide int // 0 = left (Image & Command), 1 = right (Relations)
+	activeSide int // 0 = left (Images & Command), 1 = right (Relations)
 	leftVP     viewport.Model
-	rightVP    viewport.Model
 	vpReady    bool
 	lastLeftW  int
-	lastRightW int
+
+	relCursor int
+	relOffset int
 }
 
 func (qp *quickPane) openFor(kind k8s.ResourceKind, ns, name string) {
@@ -33,11 +34,11 @@ func (qp *quickPane) openFor(kind k8s.ResourceKind, ns, name string) {
 	qp.loading = true
 	qp.detail = nil
 	qp.activeSide = 0
+	qp.relCursor = 0
+	qp.relOffset = 0
 	if qp.vpReady {
 		qp.leftVP.GotoTop()
-		qp.rightVP.GotoTop()
 		qp.leftVP.SetContent(styleMuted.Render(" Loading Image, Command & Args..."))
-		qp.rightVP.SetContent(styleMuted.Render(" Loading Relations..."))
 	}
 }
 
@@ -48,10 +49,11 @@ func (qp *quickPane) matchesTarget(kind k8s.ResourceKind, ns, name string) bool 
 func (qp *quickPane) setDetail(d *k8s.ResourceDetail) {
 	qp.detail = d
 	qp.loading = false
+	qp.relCursor = 0
+	qp.relOffset = 0
 	if qp.vpReady {
 		qp.leftVP.GotoTop()
-		qp.rightVP.GotoTop()
-		qp.rebuildContent(qp.lastLeftW, qp.lastRightW)
+		qp.rebuildLeft(qp.lastLeftW)
 	}
 }
 
@@ -63,39 +65,55 @@ func (qp *quickPane) close() {
 	qp.targetNS = ""
 	qp.targetName = ""
 	qp.activeSide = 0
+	qp.relCursor = 0
+	qp.relOffset = 0
 }
 
-func (qp *quickPane) activeVP() *viewport.Model {
-	if qp.activeSide == 1 {
-		return &qp.rightVP
+func (qp *quickPane) moveRel(delta int) {
+	if qp.detail == nil || len(qp.detail.Relations) == 0 {
+		return
 	}
-	return &qp.leftVP
+	n := len(qp.detail.Relations)
+	if delta == -1 && qp.relCursor == 0 {
+		qp.relCursor = n - 1
+	} else if delta == 1 && qp.relCursor == n-1 {
+		qp.relCursor = 0
+	} else {
+		qp.relCursor += delta
+		if qp.relCursor < 0 {
+			qp.relCursor = 0
+		}
+		if qp.relCursor >= n {
+			qp.relCursor = n - 1
+		}
+	}
 }
 
-func (qp *quickPane) rebuildContent(leftW, rightW int) {
+func (qp *quickPane) selectedRelation() *k8s.ResourceRef {
+	if qp.detail == nil || qp.relCursor < 0 || qp.relCursor >= len(qp.detail.Relations) {
+		return nil
+	}
+	r := qp.detail.Relations[qp.relCursor]
+	return &r
+}
+
+func (qp *quickPane) rebuildLeft(leftW int) {
 	if !qp.vpReady {
 		return
 	}
 	if leftW < 20 {
 		leftW = 20
 	}
-	if rightW < 20 {
-		rightW = 20
-	}
 	qp.lastLeftW = leftW
-	qp.lastRightW = rightW
 	if qp.loading {
 		qp.leftVP.SetContent(styleMuted.Render(" Loading Image, Command & Args..."))
-		qp.rightVP.SetContent(styleMuted.Render(" Loading Relations..."))
 		return
 	}
 	if qp.detail == nil {
 		qp.leftVP.SetContent(styleErr.Render(" Failed to load details"))
-		qp.rightVP.SetContent(styleErr.Render(" Failed to load relations"))
 		return
 	}
 	qp.leftVP.SetContent(buildQuickLeftBody(qp.detail, leftW))
-	qp.rightVP.SetContent(buildQuickRightBody(qp.detail, rightW))
 }
 
 func (qp *quickPane) render(width, height int, focused bool) string {
@@ -114,51 +132,48 @@ func (qp *quickPane) render(width, height int, focused bool) string {
 		titleLeft += "  " + healthStyle(qp.detail.Health).Render("● "+qp.detail.Status)
 	}
 
-	// Left: ~56% (Image & Command need horizontal breathing room); Right: ~44% (Relations)
-	// Layout inside innerW: leftW + " │ " (3 chars) + rightW = innerW
+	// Left: ~56% (Image & Command); Right: ~44% (Interactive Relations)
 	leftW := maxInt((innerW-3)*56/100, 24)
 	rightW := maxInt(innerW-3-leftW, 20)
-	vpH := maxInt(innerH-4, 2) // topBar + rule + subHeader + divider
+	vpH := maxInt(innerH-4, 2)
 
 	needRebuild := false
 	if !qp.vpReady {
 		qp.leftVP = viewport.New(leftW, vpH)
-		qp.rightVP = viewport.New(rightW, vpH)
 		qp.vpReady = true
 		needRebuild = true
 	} else {
-		if qp.leftVP.Width != leftW || qp.rightVP.Width != rightW {
+		if qp.leftVP.Width != leftW {
 			qp.leftVP.Width = leftW
-			qp.rightVP.Width = rightW
 			needRebuild = true
 		}
-		if qp.leftVP.Height != vpH || qp.rightVP.Height != vpH {
+		if qp.leftVP.Height != vpH {
 			qp.leftVP.Height = vpH
-			qp.rightVP.Height = vpH
 		}
 	}
 	if needRebuild {
-		qp.rebuildContent(leftW, rightW)
+		qp.rebuildLeft(leftW)
 	}
 
 	hint := styleMuted.Render("Tab:Focus  Space:Close")
 	if focused {
-		hint = stylePillOn.Render("FOCUSED") + " " + styleMuted.Render("<-/->:Left/Right  Up/Dn:Scroll  Space:Close")
+		if qp.activeSide == 1 {
+			hint = stylePillOn.Render("RELATIONS") + " " + styleMuted.Render("Up/Dn:Pick  Enter:Jump  <-:Left  Space:Close")
+		} else {
+			hint = stylePillOn.Render("CMD/IMAGE") + " " + styleMuted.Render("Up/Dn:Scroll  ->:Relations  Space:Close")
+		}
 	}
 	topBar := joinLeftRight(titleLeft, hint, innerW)
 
-	// Sub-headers for Left (Containers) & Right (Relations)
-	leftCount := 0
+	leftTitle := "Images & Command"
 	rightCount := 0
-	leftTitle := "Summary"
 	if qp.detail != nil {
 		rightCount = len(qp.detail.Relations)
 		if len(qp.detail.Containers) > 0 {
-			leftCount = len(qp.detail.Containers)
-			leftTitle = fmt.Sprintf("Images & Command (%d)", leftCount)
+			leftTitle = fmt.Sprintf("Images & Command (%d)", len(qp.detail.Containers))
+		} else {
+			leftTitle = "Summary"
 		}
-	} else {
-		leftTitle = "Images & Command"
 	}
 	rightTitle := fmt.Sprintf("Relations (%d)", rightCount)
 
@@ -170,13 +185,17 @@ func (qp *quickPane) render(width, height int, focused bool) string {
 		rightHdrStyle = styleTabActive
 	}
 	leftPct := styleMuted.Render(fmt.Sprintf("%3.0f%%", qp.leftVP.ScrollPercent()*100))
-	rightPct := styleMuted.Render(fmt.Sprintf("%3.0f%%", qp.rightVP.ScrollPercent()*100))
+	rightBadge := styleMuted.Render("Enter:Jump")
+	if rightCount > 0 {
+		rightBadge = styleMuted.Render(fmt.Sprintf("%d/%d Enter:Jump", qp.relCursor+1, rightCount))
+	}
 
 	leftSub := joinLeftRight(leftHdrStyle.Render(" "+leftTitle+" "), leftPct, leftW)
-	rightSub := joinLeftRight(rightHdrStyle.Render(" "+rightTitle+" "), rightPct, rightW)
+	rightSub := joinLeftRight(rightHdrStyle.Render(" "+rightTitle+" "), rightBadge, rightW)
 
 	leftCol := leftSub + "\n" + styleMuted.Render(strings.Repeat("─", leftW)) + "\n" + qp.leftVP.View()
-	rightCol := rightSub + "\n" + styleMuted.Render(strings.Repeat("─", rightW)) + "\n" + qp.rightVP.View()
+	rightBody := qp.renderRightRelations(rightW, vpH, focused && qp.activeSide == 1)
+	rightCol := rightSub + "\n" + styleMuted.Render(strings.Repeat("─", rightW)) + "\n" + rightBody
 
 	divLines := make([]string, vpH+2)
 	for i := range divLines {
@@ -192,6 +211,78 @@ func (qp *quickPane) render(width, height int, focused bool) string {
 		box = stylePanelFocus
 	}
 	return box.Width(innerW).Height(innerH).Render(full)
+}
+
+func (qp *quickPane) renderRightRelations(width, height int, active bool) string {
+	var lines []string
+	if qp.loading {
+		lines = append(lines, styleMuted.Render(" Loading Relations..."))
+	} else if qp.detail == nil {
+		lines = append(lines, styleErr.Render(" Failed to load relations"))
+	} else if len(qp.detail.Relations) == 0 {
+		lines = append(lines, styleMuted.Render(" No directly related resources"))
+	} else {
+		rels := qp.detail.Relations
+		if qp.relCursor >= len(rels) {
+			qp.relCursor = len(rels) - 1
+		}
+		if qp.relCursor < 0 {
+			qp.relCursor = 0
+		}
+
+		relW := minInt(16, maxInt(width*28/100, 10))
+		kindW := minInt(14, maxInt(width*24/100, 8))
+		targetW := maxInt(width-relW-kindW-4, 12)
+
+		lines = append(lines, " "+styleTableHeader.Render(
+			padTrunc("RELATION", relW)+" "+
+				padTrunc("KIND", kindW)+" "+
+				padTrunc("TARGET", targetW),
+		))
+
+		listH := maxInt(height-1, 1)
+		if qp.relCursor < qp.relOffset {
+			qp.relOffset = qp.relCursor
+		}
+		if qp.relCursor >= qp.relOffset+listH {
+			qp.relOffset = qp.relCursor - listH + 1
+		}
+		if qp.relOffset < 0 {
+			qp.relOffset = 0
+		}
+
+		end := minInt(len(rels), qp.relOffset+listH)
+		for i := qp.relOffset; i < end; i++ {
+			r := rels[i]
+			target := r.Name
+			if r.Namespace != "" {
+				target = r.Namespace + "/" + r.Name
+			}
+			if r.Status != "" {
+				target += " (" + r.Status + ")"
+			}
+			prefix := " "
+			if i == qp.relCursor && active {
+				prefix = ">"
+			}
+			row := padTrunc(fmt.Sprintf("%s%s %s %s",
+				prefix,
+				padTrunc(r.Relation, relW),
+				padTrunc(string(r.Kind), kindW),
+				padTrunc(target, targetW),
+			), width)
+			if i == qp.relCursor && active {
+				lines = append(lines, styleSelectedRow.Render(row))
+			} else {
+				lines = append(lines, healthStyle(r.Health).Render(row))
+			}
+		}
+	}
+
+	for len(lines) < height {
+		lines = append(lines, strings.Repeat(" ", width))
+	}
+	return strings.Join(lines[:height], "\n")
 }
 
 func buildQuickLeftBody(d *k8s.ResourceDetail, width int) string {
@@ -232,7 +323,6 @@ func buildQuickLeftBody(d *k8s.ResourceDetail, width int) string {
 		return strings.TrimRight(b.String(), "\n")
 	}
 
-	// Non-container resource fallback: concise Summary fields
 	if len(d.Sections) > 0 {
 		for _, kv := range d.Sections[0].Items {
 			for _, line := range wrapLabeledField(" "+padTrunc(kv.Key+":", 14)+" ", kv.Value, width, styleMuted, styleText) {
@@ -244,41 +334,7 @@ func buildQuickLeftBody(d *k8s.ResourceDetail, width int) string {
 	return styleMuted.Render(" No container image/command for this resource")
 }
 
-func buildQuickRightBody(d *k8s.ResourceDetail, width int) string {
-	if len(d.Relations) == 0 {
-		return styleMuted.Render(" No directly related resources")
-	}
-	var b strings.Builder
-	relW := minInt(16, maxInt(width*28/100, 10))
-	kindW := minInt(14, maxInt(width*24/100, 8))
-	targetW := maxInt(width-relW-kindW-4, 12)
-
-	b.WriteString(" " + styleTableHeader.Render(
-		padTrunc("RELATION", relW)+" "+
-			padTrunc("KIND", kindW)+" "+
-			padTrunc("TARGET", targetW),
-	) + "\n")
-	for _, r := range d.Relations {
-		target := r.Name
-		if r.Namespace != "" {
-			target = r.Namespace + "/" + r.Name
-		}
-		if r.Status != "" {
-			target += " (" + r.Status + ")"
-		}
-		row := fmt.Sprintf(" %s %s %s",
-			padTrunc(r.Relation, relW),
-			padTrunc(string(r.Kind), kindW),
-			padTrunc(target, targetW),
-		)
-		b.WriteString(healthStyle(r.Health).Render(row) + "\n")
-	}
-	return strings.TrimRight(b.String(), "\n")
-}
-
 // wrapLabeledField renders a prefix label + multi-line space-wrapped value with clean hanging indent.
-// It splits on whitespace first (never splitting CLI flags like --advertise-address at hyphens),
-// and only hard-wraps individual tokens that exceed the available line width.
 func wrapLabeledField(label, value string, totalWidth int, labelStyle, valStyle interface{ Render(...string) string }) []string {
 	prefixLen := len(label)
 	valW := maxInt(totalWidth-prefixLen, 14)

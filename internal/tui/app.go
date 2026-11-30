@@ -365,7 +365,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			if msg.quickInspect && a.quick.open {
 				a.quick.loading = false
-				a.quick.rebuildContent(a.quick.lastLeftW, a.quick.lastRightW)
+				a.quick.rebuildLeft(a.quick.lastLeftW)
 			}
 			a.setToast("Detail load failed: "+msg.err.Error(), true)
 			return a, nil
@@ -604,6 +604,30 @@ func (a *App) syncQuickPaneCmd() tea.Cmd {
 	return a.fetchDetailOptsCmd(sel.Kind, sel.Namespace, sel.Name, false, true)
 }
 
+func (a *App) jumpToRelation(rel *k8s.ResourceRef) tea.Cmd {
+	if rel == nil {
+		return nil
+	}
+	a.quick.close()
+	a.focus = focusMain
+	a.activeKind = rel.Kind
+	a.sidebar.selectKind(rel.Kind)
+	a.table.search = ""
+	a.table.searching = false
+	a.table.abnormalOnly = false
+	a.table.resetSort()
+	a.table.cursor = 0
+	a.table.offset = 0
+	if rel.Namespace != "" && a.namespace != "all" && a.namespace != rel.Namespace {
+		a.namespace = rel.Namespace
+	}
+	a.loading = true
+	return tea.Batch(
+		a.fetchDetailCmd(rel.Kind, rel.Namespace, rel.Name, false),
+		a.fetchListCmd(rel.Kind),
+	)
+}
+
 func (a *App) toggleQuickPane() tea.Cmd {
 	if a.quick.open {
 		a.quick.close()
@@ -704,13 +728,55 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "right":
 			a.quick.activeSide = 1
 			return a, nil
+		case "up", "k":
+			if a.quick.activeSide == 1 {
+				a.quick.moveRel(-1)
+				return a, nil
+			}
+			var cmd tea.Cmd
+			a.quick.leftVP, cmd = a.quick.leftVP.Update(msg)
+			return a, cmd
+		case "down", "j":
+			if a.quick.activeSide == 1 {
+				a.quick.moveRel(1)
+				return a, nil
+			}
+			var cmd tea.Cmd
+			a.quick.leftVP, cmd = a.quick.leftVP.Update(msg)
+			return a, cmd
 		case "g":
-			a.quick.activeVP().GotoTop()
+			if a.quick.activeSide == 1 {
+				a.quick.relCursor = 0
+				a.quick.relOffset = 0
+			} else {
+				a.quick.leftVP.GotoTop()
+			}
 			return a, nil
 		case "G":
-			a.quick.activeVP().GotoBottom()
+			if a.quick.activeSide == 1 && a.quick.detail != nil && len(a.quick.detail.Relations) > 0 {
+				a.quick.relCursor = len(a.quick.detail.Relations) - 1
+			} else {
+				a.quick.leftVP.GotoBottom()
+			}
 			return a, nil
-		case "d", "enter":
+		case "enter":
+			if a.quick.activeSide == 1 {
+				if rel := a.quick.selectedRelation(); rel != nil {
+					return a, a.jumpToRelation(rel)
+				}
+				return a, nil
+			}
+			if d := a.quick.detail; d != nil {
+				var findings []diag.Finding
+				if a.report != nil {
+					findings = a.report.Findings
+				}
+				a.prevMode = modeMain
+				a.mode = modeDetail
+				a.detail.setDetail(d, findings)
+			}
+			return a, nil
+		case "d":
 			if d := a.quick.detail; d != nil {
 				var findings []diag.Finding
 				if a.report != nil {
@@ -735,10 +801,12 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return a, nil
 		default:
-			vp := a.quick.activeVP()
-			var cmd tea.Cmd
-			*vp, cmd = vp.Update(msg)
-			return a, cmd
+			if a.quick.activeSide == 0 {
+				var cmd tea.Cmd
+				a.quick.leftVP, cmd = a.quick.leftVP.Update(msg)
+				return a, cmd
+			}
+			return a, nil
 		}
 	}
 
@@ -835,8 +903,7 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, a.syncQuickPaneCmd()
 	case "S":
 		if a.table.list != nil && len(a.table.list.Columns) > 0 {
-			a.table.sortSelecting = true
-			a.table.applyFilter()
+			a.table.enterSortMode()
 		}
 	case "O":
 		if lbl := a.table.toggleSortOrder(); lbl != "" {
@@ -1094,15 +1161,16 @@ func (a *App) handleDetailViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "b":
 			a.detail.revealSecret = !a.detail.revealSecret
 		case "j", "down":
-			if a.detail.detail != nil && a.detail.configKeyIdx < len(a.detail.detail.ConfigEntries)-1 {
-				a.detail.configKeyIdx++
+			if a.detail.detail != nil && len(a.detail.detail.ConfigEntries) > 0 {
+				a.detail.configKeyIdx = (a.detail.configKeyIdx + 1) % len(a.detail.detail.ConfigEntries)
 				if a.detail.vpReady {
 					a.detail.vp.GotoTop()
 				}
 			}
 		case "k", "up":
-			if a.detail.configKeyIdx > 0 {
-				a.detail.configKeyIdx--
+			if a.detail.detail != nil && len(a.detail.detail.ConfigEntries) > 0 {
+				n := len(a.detail.detail.ConfigEntries)
+				a.detail.configKeyIdx = (a.detail.configKeyIdx - 1 + n) % n
 				if a.detail.vpReady {
 					a.detail.vp.GotoTop()
 				}
@@ -1115,17 +1183,17 @@ func (a *App) handleDetailViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case tabRelations:
 		switch k {
 		case "j", "down":
-			if a.detail.detail != nil && a.detail.relationIdx < len(a.detail.detail.Relations)-1 {
-				a.detail.relationIdx++
+			if a.detail.detail != nil && len(a.detail.detail.Relations) > 0 {
+				a.detail.relationIdx = (a.detail.relationIdx + 1) % len(a.detail.detail.Relations)
 			}
 		case "k", "up":
-			if a.detail.relationIdx > 0 {
-				a.detail.relationIdx--
+			if a.detail.detail != nil && len(a.detail.detail.Relations) > 0 {
+				n := len(a.detail.detail.Relations)
+				a.detail.relationIdx = (a.detail.relationIdx - 1 + n) % n
 			}
 		case "enter":
 			if rel := a.detail.selectedRelation(); rel != nil {
-				a.loading = true
-				return a, a.fetchDetailCmd(rel.Kind, rel.Namespace, rel.Name, false)
+				return a, a.jumpToRelation(rel)
 			}
 		}
 	default:
@@ -1258,16 +1326,15 @@ func (a *App) handleYAMLViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (a *App) handleTableSortKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "left", "h":
-		a.table.moveSortCol(-1)
+		a.table.moveSortCursor(-1)
 	case "right", "l":
-		a.table.moveSortCol(1)
-	case "S", "s":
-		a.table.toggleSortOrder()
-	case "enter", "esc":
-		a.table.sortSelecting = false
-		if lbl := a.table.sortLabel(); lbl != "" {
+		a.table.moveSortCursor(1)
+	case " ":
+		if lbl := a.table.applySortAtCursor(); lbl != "" {
 			a.setToast("Sorted by "+lbl, false)
 		}
+	case "enter", "esc", "S", "s":
+		a.table.sortSelecting = false
 	}
 	return a, nil
 }
@@ -1366,12 +1433,14 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case tea.KeyEsc:
 			a.modal.close()
 		case tea.KeyUp:
-			if a.modal.cursor > 0 {
-				a.modal.cursor--
+			opts := a.modal.filteredOptions()
+			if len(opts) > 0 {
+				a.modal.cursor = (a.modal.cursor - 1 + len(opts)) % len(opts)
 			}
 		case tea.KeyDown:
-			if a.modal.cursor < len(a.modal.filteredOptions())-1 {
-				a.modal.cursor++
+			opts := a.modal.filteredOptions()
+			if len(opts) > 0 {
+				a.modal.cursor = (a.modal.cursor + 1) % len(opts)
 			}
 		case tea.KeyBackspace:
 			if len(a.modal.filter) > 0 {
@@ -1743,8 +1812,8 @@ func (a *App) View() string {
 	var hintPairs []keyPair
 	if a.mode == modeMain && a.table.sortSelecting {
 		hintPairs = []keyPair{
-			{"<-/->", "Select Column"},
-			{"S", "Toggle ASC/DESC"},
+			{"<-/->", "Pick Column"},
+			{"Space", "Sort / Flip ASC-DESC"},
 			{"Enter/Esc", "Done"},
 		}
 	} else {

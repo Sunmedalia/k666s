@@ -21,20 +21,39 @@ type tableView struct {
 	sortCol       int
 	sortDesc      bool
 	sortSelecting bool
+	sortCursor    int
 }
 
 func (tv *tableView) resetSort() {
 	tv.sortCol = 0
 	tv.sortDesc = false
 	tv.sortSelecting = false
+	tv.sortCursor = 0
 }
 
-func (tv *tableView) moveSortCol(delta int) string {
+func (tv *tableView) enterSortMode() {
+	tv.sortSelecting = true
+	tv.sortCursor = tv.sortCol
+}
+
+func (tv *tableView) moveSortCursor(delta int) {
+	if tv.list == nil || len(tv.list.Columns) == 0 {
+		return
+	}
+	n := len(tv.list.Columns)
+	tv.sortCursor = (tv.sortCursor + delta + n) % n
+}
+
+func (tv *tableView) applySortAtCursor() string {
 	if tv.list == nil || len(tv.list.Columns) == 0 {
 		return ""
 	}
-	n := len(tv.list.Columns)
-	tv.sortCol = (tv.sortCol + delta + n) % n
+	if tv.sortCursor == tv.sortCol {
+		tv.sortDesc = !tv.sortDesc
+	} else {
+		tv.sortCol = tv.sortCursor
+		tv.sortDesc = false
+	}
 	tv.applyFilter()
 	return tv.sortLabel()
 }
@@ -216,17 +235,24 @@ func (tv *tableView) selected() *k8s.ResourceItem {
 }
 
 func (tv *tableView) move(delta, visibleRows int) {
-	if len(tv.filtered) == 0 {
+	n := len(tv.filtered)
+	if n == 0 {
 		tv.cursor = 0
 		tv.offset = 0
 		return
 	}
-	tv.cursor += delta
-	if tv.cursor < 0 {
+	if delta == -1 && tv.cursor == 0 {
+		tv.cursor = n - 1
+	} else if delta == 1 && tv.cursor == n-1 {
 		tv.cursor = 0
-	}
-	if tv.cursor >= len(tv.filtered) {
-		tv.cursor = len(tv.filtered) - 1
+	} else {
+		tv.cursor += delta
+		if tv.cursor < 0 {
+			tv.cursor = 0
+		}
+		if tv.cursor >= n {
+			tv.cursor = n - 1
+		}
 	}
 	tv.ensureVisible(visibleRows)
 }
@@ -279,8 +305,9 @@ func (tv *tableView) render(width, height int, focused bool, kind k8s.ResourceKi
 		styleMuted.Render(fmt.Sprintf(" (%s | %d/%d)", nsLabel, len(tv.filtered), totalCount))
 
 	var badges []string
-	if tv.sortSelecting {
-		badges = append(badges, styleTabActive.Render("SORT MODE: "+tv.sortLabel()+" (<-/-> Col | S Asc/Desc | Enter Done)"))
+	if tv.sortSelecting && tv.list != nil && tv.sortCursor >= 0 && tv.sortCursor < len(tv.list.Columns) {
+		colName := tv.list.Columns[tv.sortCursor].Title
+		badges = append(badges, styleTabActive.Render("SORT PICK: "+colName+" (<-/-> Col | Space Sort/Flip | Enter Done)"))
 	} else if lbl := tv.sortLabel(); lbl != "" {
 		badges = append(badges, stylePillOff.Render("SORT:"+lbl))
 	}
@@ -318,7 +345,7 @@ func (tv *tableView) render(width, height int, focused bool, kind k8s.ResourceKi
 				}
 			}
 			padded := padTrunc(title, colWidths[i])
-			if tv.sortSelecting && i == tv.sortCol {
+			if tv.sortSelecting && i == tv.sortCursor {
 				headerCells[i] = styleTabActive.Padding(0, 0).Render(padded)
 			} else {
 				headerCells[i] = styleTableHeader.Render(padded)

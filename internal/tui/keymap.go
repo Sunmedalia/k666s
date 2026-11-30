@@ -163,9 +163,9 @@ const fullHelpText = `GLOBAL NAVIGATION
 TABLE FILTERING & SORTING
   /               Live keyword filter (Enter confirm, Esc clear)
   !               Toggle abnormal-only resources
-  S               Enter Sort Mode: <-/-> pick column, press S again for ASC/DESC, Enter done
+  S               Enter Sort Mode: <-/-> pick column, Space to sort/flip ASC-DESC, Enter done
   O               Quick toggle Ascending ▲ / Descending ▼
-  Space           Toggle bottom split Quick Inspect (Left: Images&Command | Right: Relations)
+  Space           Toggle bottom split Quick Inspect (Left: Images&Command | Right: Relations -> Enter jump)
   Enter / d       Open structured detail inspector
   l / y           Jump straight to Logs / Highlighted YAML
 
