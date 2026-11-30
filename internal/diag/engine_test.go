@@ -5,6 +5,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k666s/internal/k8s"
 )
@@ -149,5 +150,52 @@ func TestAnalyzeHealthyCluster(t *testing.T) {
 	rep := Analyze(snap)
 	if len(rep.Findings) != 0 {
 		t.Fatalf("expected 0 findings for healthy cluster, got %+v", rep.Findings)
+	}
+}
+
+func TestAnalyzeRBACRisks(t *testing.T) {
+	snap := &k8s.ClusterSnapshot{
+		Namespace: "all",
+		ServiceAccounts: []corev1.ServiceAccount{
+			{ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "default"}},
+			{ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "ci-bot"}},
+		},
+		Roles: []rbacv1.Role{
+			{ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "reader"}},
+		},
+		ClusterRoles: []rbacv1.ClusterRole{
+			{ObjectMeta: metav1.ObjectMeta{Name: "cluster-admin"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "admin"}},
+		},
+		RoleBindings: []rbacv1.RoleBinding{
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "broken-rb"},
+				RoleRef:    rbacv1.RoleRef{Kind: "Role", Name: "missing-role"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: "app", Name: "ghost-sa"}},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "default-admin"},
+				RoleRef:    rbacv1.RoleRef{Kind: "ClusterRole", Name: "admin"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: "app", Name: "default"}},
+			},
+		},
+		ClusterRoleBindings: []rbacv1.ClusterRoleBinding{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "ci-cluster-admin"},
+				RoleRef:    rbacv1.RoleRef{Kind: "ClusterRole", Name: "cluster-admin"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: "app", Name: "ci-bot"}},
+			},
+		},
+	}
+
+	rep := Analyze(snap)
+	seen := map[string]bool{}
+	for _, f := range rep.Findings {
+		seen[f.Category] = true
+	}
+	for _, want := range []string{"RBAC 悬空绑定", "RBAC 主体缺失", "RBAC 权限过宽", "RBAC 高危权限"} {
+		if !seen[want] {
+			t.Errorf("missing expected RBAC finding %q in %+v", want, rep.Findings)
+		}
 	}
 }

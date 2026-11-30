@@ -78,6 +78,7 @@ func Analyze(snap *k8s.ClusterSnapshot) *Report {
 	findings = append(findings, analyzePods(snap.Pods, evIndex)...)
 	findings = append(findings, analyzeWorkloads(snap)...)
 	findings = append(findings, analyzeServices(snap.Services, snap.Endpoints)...)
+	findings = append(findings, analyzeRBAC(snap)...)
 
 	sort.SliceStable(findings, func(i, j int) bool {
 		if findings[i].Severity != findings[j].Severity {

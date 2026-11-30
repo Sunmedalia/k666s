@@ -73,6 +73,14 @@ func hintsForContext(mode viewMode, kind k8s.ResourceKind, detailTab detailTabKi
 		if kind == k8s.KindPods && !readOnly {
 			h = append(h, keyPair{"x", "进终端"})
 		}
+		if kind == k8s.KindServiceAccounts {
+			if !readOnly {
+				h = append(h, keyPair{"B", "绑定角色"}, keyPair{"T", "签发Token"})
+			}
+			h = append(h, keyPair{"I", "权限校验"})
+		} else if kind == k8s.KindRoles || kind == k8s.KindClusterRoles || kind == k8s.KindRoleBindings || kind == k8s.KindClusterRoleBindings {
+			h = append(h, keyPair{"I", "权限校验"})
+		}
 		h = append(h, keyPair{"Esc", "返回"})
 		return h
 	default:
@@ -120,6 +128,14 @@ func hintsForContext(mode viewMode, kind k8s.ResourceKind, detailTab detailTabKi
 		if kind == k8s.KindNodes && !readOnly {
 			h = append(h, keyPair{"o", "封锁/恢复"})
 		}
+		if kind == k8s.KindServiceAccounts {
+			if !readOnly {
+				h = append(h, keyPair{"a", "新建SA"}, keyPair{"B", "绑定授权"}, keyPair{"T", "签发Token"})
+			}
+			h = append(h, keyPair{"I", "Can-I校验"})
+		} else if kind == k8s.KindRoles || kind == k8s.KindClusterRoles || kind == k8s.KindRoleBindings || kind == k8s.KindClusterRoleBindings {
+			h = append(h, keyPair{"I", "Can-I校验"})
+		}
 		if !readOnly && kind != k8s.KindEvents && kind != k8s.KindEndpoints {
 			h = append(h, keyPair{"Ctrl+D", "删除"})
 		}
@@ -138,8 +154,8 @@ const fullHelpText = `全局导航与快捷键
   [               折叠 / 展开左侧导航栏
   ↑/↓ 或 j/k      移动选中行 / 滚动内容
   PgUp / PgDn     快速翻页；g 回到顶部，G 跳到底部
-  1 ~ 8           快速切换常用视图：
-                  1 概览 | 2 诊断 | 3 Pods | 4 Deploy | 5 Service | 6 ConfigMap | 7 Nodes | 8 Events
+  1 ~ 9           快速切换常用视图：
+                  1 概览 | 2 诊断 | 3 Pods | 4 Deploy | 5 Service | 6 ConfigMap | 7 Nodes | 8 Events | 9 SA用户
   n               切换 Namespace（支持 All Namespaces）
   c               切换 Kubernetes Context
   F               查看 / 管理后台端口转发会话
@@ -174,4 +190,11 @@ const fullHelpText = `全局导航与快捷键
   s               调整 Deployment / StatefulSet 副本数
   R               滚动重启 Deployment / StatefulSet / DaemonSet
   o               Node 封锁调度 (Cordon) / 恢复调度 (Uncordon)
-  Ctrl+D          安全删除资源`
+  Ctrl+D          安全删除资源
+
+SA 用户与 RBAC 权限管理
+  9               快速跳转到 ServiceAccounts 视图（侧边栏含 Roles/ClusterRoles/Bindings）
+  a               在 ServiceAccounts 视图一键创建新 SA (namespace/name)
+  B               为选中 SA 快速绑定 Role / ClusterRole（支持命名空间级或全集群级）
+  T               为选中 SA 签发短期 Token (24h)，并支持按 w 导出独立 kubeconfig 文件
+  I               打开交互式 Can-I 权限校验（基于 SubjectAccessReview 排查 403 问题）`

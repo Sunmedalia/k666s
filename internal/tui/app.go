@@ -91,6 +91,16 @@ type execFinishedMsg struct {
 	err error
 }
 
+type tokenIssuedMsg struct {
+	res *k8s.SATokenResult
+	err error
+}
+
+type canIResultMsg struct {
+	res *k8s.PermissionCheckResult
+	err error
+}
+
 // App is the root Bubble Tea model for k666s.
 type App struct {
 	client          *k8s.Client
@@ -421,6 +431,23 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 
+	case tokenIssuedMsg:
+		if msg.err != nil {
+			a.setToast(msg.err.Error(), true)
+			return a, nil
+		}
+		a.modal.openTokenResult(msg.res)
+		return a, nil
+
+	case canIResultMsg:
+		if msg.err != nil {
+			a.modal.inputErr = msg.err.Error()
+			return a, nil
+		}
+		a.modal.inputErr = ""
+		a.modal.canIResult = msg.res
+		return a, nil
+
 	case editorFinishedMsg:
 		defer os.Remove(msg.tempFile)
 		if msg.err != nil {
@@ -559,6 +586,8 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, a.switchKind(k8s.KindNodes)
 	case "8":
 		return a, a.switchKind(k8s.KindEvents)
+	case "9":
+		return a, a.switchKind(k8s.KindServiceAccounts)
 	case "[":
 		a.sidebar.collapsed = !a.sidebar.collapsed
 		if a.sidebar.collapsed {
@@ -765,6 +794,36 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			})
 			return a, nil
 		}
+	case "a":
+		if a.activeKind == k8s.KindServiceAccounts {
+			if a.isReadOnlyBlocked() {
+				return a, nil
+			}
+			a.modal.openCreateSA(a.namespace)
+			return a, nil
+		}
+	case "B":
+		if sel := a.table.selected(); sel != nil && sel.Kind == k8s.KindServiceAccounts {
+			if a.isReadOnlyBlocked() {
+				return a, nil
+			}
+			a.modal.openBindSA(sel.Namespace, sel.Name)
+			return a, nil
+		}
+	case "T":
+		if sel := a.table.selected(); sel != nil && sel.Kind == k8s.KindServiceAccounts {
+			if a.isReadOnlyBlocked() {
+				return a, nil
+			}
+			return a, a.issueSATokenCmd(sel.Namespace, sel.Name)
+		}
+	case "I":
+		if sel := a.table.selected(); sel != nil && sel.Kind == k8s.KindServiceAccounts {
+			a.modal.openCanI(sel.Namespace, sel.Name, sel.Namespace)
+			return a, nil
+		}
+		a.modal.openCanI("", "", a.namespace)
+		return a, nil
 	}
 	return a, nil
 }
@@ -850,6 +909,28 @@ func (a *App) handleDetailViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.modal.openPortForward(a.detail.detail.Kind, a.detail.detail.Namespace, a.detail.detail.Name, defPort)
 			return a, nil
 		}
+	case "B":
+		if a.detail.detail != nil && a.detail.detail.Kind == k8s.KindServiceAccounts {
+			if a.isReadOnlyBlocked() {
+				return a, nil
+			}
+			a.modal.openBindSA(a.detail.detail.Namespace, a.detail.detail.Name)
+			return a, nil
+		}
+	case "T":
+		if a.detail.detail != nil && a.detail.detail.Kind == k8s.KindServiceAccounts {
+			if a.isReadOnlyBlocked() {
+				return a, nil
+			}
+			return a, a.issueSATokenCmd(a.detail.detail.Namespace, a.detail.detail.Name)
+		}
+	case "I":
+		if a.detail.detail != nil && a.detail.detail.Kind == k8s.KindServiceAccounts {
+			a.modal.openCanI(a.detail.detail.Namespace, a.detail.detail.Name, a.detail.detail.Namespace)
+			return a, nil
+		}
+		a.modal.openCanI("", "", a.namespace)
+		return a, nil
 	}
 
 	switch a.detail.activeTab() {
@@ -1270,6 +1351,135 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return a, nil
+
+	case modalCreateSA:
+		switch msg.Type {
+		case tea.KeyEsc:
+			a.modal.close()
+		case tea.KeyBackspace:
+			if len(a.modal.input) > 0 {
+				rs := []rune(a.modal.input)
+				a.modal.input = string(rs[:len(rs)-1])
+			}
+		case tea.KeyEnter:
+			raw := strings.TrimSpace(a.modal.input)
+			ns, name := a.namespace, raw
+			if parts := strings.SplitN(raw, "/", 2); len(parts) == 2 {
+				ns, name = strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+			}
+			if ns == "" || ns == "all" {
+				ns = "default"
+			}
+			if name == "" {
+				a.modal.inputErr = "请输入有效的 ServiceAccount 名称"
+				return a, nil
+			}
+			a.modal.close()
+			return a, func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if err := a.client.CreateServiceAccount(ctx, ns, name); err != nil {
+					return actionResultMsg{err: err}
+				}
+				return actionResultMsg{msg: fmt.Sprintf("已创建 ServiceAccount %s/%s", ns, name)}
+			}
+		case tea.KeyRunes:
+			a.modal.input += msg.String()
+		}
+		return a, nil
+
+	case modalBindSA:
+		switch msg.Type {
+		case tea.KeyEsc:
+			a.modal.close()
+		case tea.KeyBackspace:
+			if len(a.modal.input) > 0 {
+				rs := []rune(a.modal.input)
+				a.modal.input = string(rs[:len(rs)-1])
+			}
+		case tea.KeyEnter:
+			fields := strings.Fields(strings.TrimSpace(a.modal.input))
+			if len(fields) == 0 {
+				a.modal.inputErr = "请输入角色与作用域，例如: ClusterRole/view default"
+				return a, nil
+			}
+			roleKind, roleName := "ClusterRole", fields[0]
+			if parts := strings.SplitN(fields[0], "/", 2); len(parts) == 2 {
+				roleKind = normalizeRoleKind(parts[0])
+				roleName = parts[1]
+			}
+			scopeNS := a.modal.targetNS
+			if len(fields) >= 2 {
+				scopeNS = fields[1]
+			}
+			saNS, saName := a.modal.targetNS, a.modal.targetName
+			a.modal.close()
+			return a, func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				created, err := a.client.BindServiceAccount(ctx, saNS, saName, roleKind, roleName, scopeNS)
+				if err != nil {
+					return actionResultMsg{err: err}
+				}
+				return actionResultMsg{msg: fmt.Sprintf("已授权绑定 %s → %s/%s", created, saNS, saName)}
+			}
+		case tea.KeyRunes, tea.KeySpace:
+			a.modal.input += msg.String()
+		}
+		return a, nil
+
+	case modalCanI:
+		switch msg.Type {
+		case tea.KeyEsc:
+			a.modal.close()
+		case tea.KeyBackspace:
+			if len(a.modal.input) > 0 {
+				rs := []rune(a.modal.input)
+				a.modal.input = string(rs[:len(rs)-1])
+			}
+		case tea.KeyEnter:
+			fields := strings.Fields(strings.TrimSpace(a.modal.input))
+			if len(fields) < 2 {
+				a.modal.inputErr = "请输入: <verb> <resource> [namespace]，例如 get pods default"
+				return a, nil
+			}
+			verb, resource := fields[0], fields[1]
+			targetNS := ""
+			if len(fields) >= 3 {
+				targetNS = fields[2]
+			}
+			saNS, saName := a.modal.targetNS, a.modal.targetName
+			if a.client == nil {
+				a.modal.inputErr = "离线模式下无法执行 SubjectAccessReview"
+				return a, nil
+			}
+			return a, func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				defer cancel()
+				res, err := a.client.CheckPermission(ctx, saNS, saName, targetNS, verb, resource, "")
+				return canIResultMsg{res: res, err: err}
+			}
+		case tea.KeyRunes, tea.KeySpace:
+			a.modal.input += msg.String()
+		}
+		return a, nil
+
+	case modalTokenResult:
+		switch k {
+		case "esc", "q":
+			a.modal.close()
+		case "w", "W", "enter":
+			if a.client != nil && a.modal.tokenResult != nil {
+				fname, err := a.client.ExportSAKubeconfig(a.modal.tokenResult)
+				if err != nil {
+					a.modal.inputErr = "导出失败: " + err.Error()
+					return a, nil
+				}
+				a.modal.close()
+				a.setToast("已导出独立 kubeconfig → ./"+fname, false)
+			}
+		}
+		return a, nil
 	}
 	return a, nil
 }
@@ -1305,6 +1515,28 @@ func (a *App) executeConfirmedAction(act confirmAction) tea.Cmd {
 		default:
 			return actionResultMsg{err: fmt.Errorf("未知操作: %s", act.actionType)}
 		}
+	}
+}
+
+func (a *App) issueSATokenCmd(ns, name string) tea.Cmd {
+	if a.client == nil {
+		return nil
+	}
+	a.setToast(fmt.Sprintf("正在为 %s/%s 签发短期 Token...", ns, name), false)
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		res, err := a.client.CreateServiceAccountToken(ctx, ns, name, 86400)
+		return tokenIssuedMsg{res: res, err: err}
+	}
+}
+
+func normalizeRoleKind(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "role", "r":
+		return "Role"
+	default:
+		return "ClusterRole"
 	}
 }
 

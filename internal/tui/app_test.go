@@ -156,3 +156,51 @@ func TestDetailSecretMaskToggleAndConfirmModal(t *testing.T) {
 		t.Fatalf("secret value should appear after pressing 'b'")
 	}
 }
+
+func TestRBACViewsRulesTabAndCanIModal(t *testing.T) {
+	app := NewApp(nil, "default", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	// Press '9' -> ServiceAccounts view
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'9'}})
+	if app.activeKind != k8s.KindServiceAccounts {
+		t.Fatalf("expected KindServiceAccounts after pressing '9', got %s", app.activeKind)
+	}
+
+	// Open Role detail -> should auto-focus tabRules
+	roleDetail := &k8s.ResourceDetail{
+		Kind:      k8s.KindRoles,
+		Namespace: "prod",
+		Name:      "deployer",
+		Status:    "HighPrivilege",
+		Rules: []k8s.PolicyRuleView{
+			{Scope: "prod", Source: "Role/deployer", APIGroups: "apps", Resources: "deployments", Verbs: "get,list,update,patch", HighRisk: false},
+			{Scope: "prod", Source: "Role/deployer", APIGroups: "core", Resources: "secrets", Verbs: "*", HighRisk: true},
+		},
+	}
+	app.Update(detailLoadedMsg{detail: roleDetail})
+	if app.detail.activeTab() != tabRules {
+		t.Fatalf("expected Role detail to auto-focus tabRules, got %v", app.detail.activeTab())
+	}
+	view := app.View()
+	if !strings.Contains(view, "deployments") || !strings.Contains(view, "secrets") {
+		t.Errorf("Rules tab did not render policy rules")
+	}
+
+	// Press 'I' -> open Can-I modal and display result
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'I'}})
+	if app.modal.kind != modalCanI {
+		t.Fatalf("expected modalCanI after pressing 'I', got %v", app.modal.kind)
+	}
+	app.Update(canIResultMsg{res: &k8s.PermissionCheckResult{
+		Subject:   "system:serviceaccount:prod:ci-bot",
+		Namespace: "prod",
+		Verb:      "get",
+		Resource:  "pods",
+		Allowed:   true,
+	}})
+	canIView := app.View()
+	if !strings.Contains(canIView, "ALLOWED") || !strings.Contains(canIView, "ci-bot") {
+		t.Errorf("Can-I modal did not render ALLOWED result")
+	}
+}

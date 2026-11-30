@@ -17,6 +17,7 @@ type detailTabKind int
 const (
 	tabSummary detailTabKind = iota
 	tabConfig
+	tabRules
 	tabYAML
 	tabEvents
 	tabRelations
@@ -69,16 +70,30 @@ func (dv *detailView) setDetail(d *k8s.ResourceDetail, allFindings []diag.Findin
 		}
 		dv.tabs = append(dv.tabs, detailTabDef{kind: tabConfig, label: lbl})
 	}
+	if d != nil && (len(d.Rules) > 0 || d.Kind == k8s.KindServiceAccounts || d.Kind == k8s.KindRoles || d.Kind == k8s.KindClusterRoles) {
+		lbl := fmt.Sprintf("权限规则 Rules (%d)", len(d.Rules))
+		if d.Kind == k8s.KindServiceAccounts {
+			lbl = fmt.Sprintf("有效权限 Rules (%d)", len(d.Rules))
+		}
+		dv.tabs = append(dv.tabs, detailTabDef{kind: tabRules, label: lbl})
+	}
 	dv.tabs = append(dv.tabs,
 		detailTabDef{kind: tabYAML, label: "YAML 配置"},
 		detailTabDef{kind: tabEvents, label: fmt.Sprintf("事件 Events (%d)", lenSafeEvents(d))},
 		detailTabDef{kind: tabRelations, label: fmt.Sprintf("关联 Relations (%d)", lenSafeRels(d))},
 	)
 
-	// For ConfigMaps and Secrets, jump directly to Config tab for super clear config display!
+	// For ConfigMaps/Secrets jump to Config tab; for Roles/ClusterRoles jump to Rules tab!
 	dv.activeTabIdx = 0
 	if d != nil && (d.Kind == k8s.KindConfigMaps || d.Kind == k8s.KindSecrets) && len(d.ConfigEntries) > 0 {
 		dv.activeTabIdx = 1
+	} else if d != nil && (d.Kind == k8s.KindRoles || d.Kind == k8s.KindClusterRoles) && len(d.Rules) > 0 {
+		for i, tb := range dv.tabs {
+			if tb.kind == tabRules {
+				dv.activeTabIdx = i
+				break
+			}
+		}
 	}
 	if dv.vpReady {
 		dv.vp.GotoTop()
@@ -163,6 +178,9 @@ func (dv *detailView) render(width, height int, readOnly bool) string {
 func (dv *detailView) buildSummaryOrEventsContent(width int) string {
 	if dv.activeTab() == tabEvents {
 		return dv.buildEventsContent(width)
+	}
+	if dv.activeTab() == tabRules {
+		return dv.buildRulesContent(width)
 	}
 	var b strings.Builder
 
@@ -249,6 +267,53 @@ func (dv *detailView) buildSummaryOrEventsContent(width int) string {
 		}
 	}
 
+	return b.String()
+}
+
+func (dv *detailView) buildRulesContent(width int) string {
+	if dv.detail == nil || len(dv.detail.Rules) == 0 {
+		msg := "当前未配置任何 RBAC 权限规则"
+		if dv.detail != nil && dv.detail.Kind == k8s.KindServiceAccounts {
+			msg = "该 ServiceAccount 当前未绑定任何 Role / ClusterRole（按 B 可快速授权绑定，按 I 可执行 Can-I 权限校验）"
+		}
+		return "\n  " + styleMuted.Render(msg)
+	}
+
+	var b strings.Builder
+	b.WriteString(" " + styleMuted.Render("高危权限（* 通配、escalate/impersonate 等）已用黄色高亮标注 · 按 I 可即时执行 Can-I 权限验证") + "\n")
+	scopeW := 12
+	grpW := 14
+	resW := 24
+	verbW := 28
+	srcW := maxInt(width-scopeW-grpW-resW-verbW-6, 16)
+
+	b.WriteString(" " + styleTableHeader.Render(
+		padTrunc("SCOPE", scopeW)+" "+
+			padTrunc("API-GROUP", grpW)+" "+
+			padTrunc("RESOURCES", resW)+" "+
+			padTrunc("VERBS", verbW)+" "+
+			padTrunc("SOURCE", srcW),
+	) + "\n")
+	b.WriteString(styleMuted.Render(strings.Repeat("─", maxInt(width, 20))) + "\n")
+
+	for _, r := range dv.detail.Rules {
+		resText := r.Resources
+		if r.ResourceNames != "" && r.ResourceNames != "-" {
+			resText += " [" + r.ResourceNames + "]"
+		}
+		line := fmt.Sprintf(" %s %s %s %s %s",
+			padTrunc(r.Scope, scopeW),
+			padTrunc(r.APIGroups, grpW),
+			padTrunc(resText, resW),
+			padTrunc(r.Verbs, verbW),
+			padTrunc(r.Source, srcW),
+		)
+		if r.HighRisk {
+			b.WriteString(lipgloss.NewStyle().Foreground(colorYellow).Bold(true).Render(line) + "\n")
+		} else {
+			b.WriteString(styleText.Render(line) + "\n")
+		}
+	}
 	return b.String()
 }
 

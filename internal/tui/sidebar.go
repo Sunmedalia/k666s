@@ -41,6 +41,13 @@ var navEntries = []navEntry{
 	{title: "PVs", kind: k8s.KindPVs},
 	{title: "StorageClasses", kind: k8s.KindStorageClasses},
 
+	{isHeader: true, title: "权限与认证 (RBAC)"},
+	{title: "ServiceAccounts", kind: k8s.KindServiceAccounts, hotkey: "9"},
+	{title: "Roles", kind: k8s.KindRoles},
+	{title: "ClusterRoles", kind: k8s.KindClusterRoles},
+	{title: "RoleBindings", kind: k8s.KindRoleBindings},
+	{title: "ClusterRoleBinds", kind: k8s.KindClusterRoleBindings},
+
 	{isHeader: true, title: "集群与事件"},
 	{title: "Nodes", kind: k8s.KindNodes, hotkey: "7"},
 	{title: "Namespaces", kind: k8s.KindNamespaces},

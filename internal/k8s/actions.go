@@ -122,6 +122,16 @@ func (c *Client) Delete(ctx context.Context, kind ResourceKind, namespace, name 
 		return cs.CoreV1().PersistentVolumes().Delete(ctx, name, opts)
 	case KindNamespaces:
 		return cs.CoreV1().Namespaces().Delete(ctx, name, opts)
+	case KindServiceAccounts:
+		return cs.CoreV1().ServiceAccounts(namespace).Delete(ctx, name, opts)
+	case KindRoles:
+		return cs.RbacV1().Roles(namespace).Delete(ctx, name, opts)
+	case KindClusterRoles:
+		return cs.RbacV1().ClusterRoles().Delete(ctx, name, opts)
+	case KindRoleBindings:
+		return cs.RbacV1().RoleBindings(namespace).Delete(ctx, name, opts)
+	case KindClusterRoleBindings:
+		return cs.RbacV1().ClusterRoleBindings().Delete(ctx, name, opts)
 	default:
 		return fmt.Errorf("不支持删除 %s 资源", kind)
 	}
@@ -226,6 +236,16 @@ func resourceKindToGVR(kind ResourceKind) (schema.GroupVersionResource, bool, bo
 		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "nodes"}, false, true
 	case KindNamespaces:
 		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "namespaces"}, false, true
+	case KindServiceAccounts:
+		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "serviceaccounts"}, true, true
+	case KindRoles:
+		return schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"}, true, true
+	case KindClusterRoles:
+		return schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"}, false, true
+	case KindRoleBindings:
+		return schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"}, true, true
+	case KindClusterRoleBindings:
+		return schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"}, false, true
 	default:
 		return schema.GroupVersionResource{}, false, false
 	}

@@ -1,0 +1,1008 @@
+package k8s
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+
+	authnv1 "k8s.io/api/authentication/v1"
+	authzv1 "k8s.io/api/authorization/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+func (c *Client) listServiceAccounts(ctx context.Context, ns string, allNS bool) (*ResourceList, error) {
+	cs := c.Clientset()
+	sas, err := cs.CoreV1().ServiceAccounts(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	// Best-effort count bindings per SA for quick visibility
+	rbs, _ := cs.RbacV1().RoleBindings(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	crbs, _ := cs.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{})
+
+	bindCount := map[string]int{}
+	isClusterAdmin := map[string]bool{}
+	if rbs != nil {
+		for _, rb := range rbs.Items {
+			for _, sub := range rb.Subjects {
+				if sub.Kind == rbacv1.ServiceAccountKind {
+					subNS := sub.Namespace
+					if subNS == "" {
+						subNS = rb.Namespace
+					}
+					bindCount[subNS+"/"+sub.Name]++
+				}
+			}
+		}
+	}
+	if crbs != nil {
+		for _, crb := range crbs.Items {
+			for _, sub := range crb.Subjects {
+				if sub.Kind == rbacv1.ServiceAccountKind {
+					key := sub.Namespace + "/" + sub.Name
+					bindCount[key]++
+					if crb.RoleRef.Name == "cluster-admin" {
+						isClusterAdmin[key] = true
+					}
+				}
+			}
+		}
+	}
+
+	cols := nsCols(allNS,
+		TableColumn{Title: "NAME", Weight: 28, Min: 16},
+		TableColumn{Title: "SECRETS", Weight: 9, Min: 7},
+		TableColumn{Title: "BINDINGS", Weight: 10, Min: 8},
+		TableColumn{Title: "PRIVILEGE", Weight: 16, Min: 10},
+		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+	)
+
+	items := make([]ResourceItem, 0, len(sas.Items))
+	for _, sa := range sas.Items {
+		key := sa.Namespace + "/" + sa.Name
+		cnt := bindCount[key]
+		priv := "Normal"
+		health := HealthOK
+		if isClusterAdmin[key] {
+			priv = "cluster-admin (!)"
+			if !isSystemNamespace(sa.Namespace) {
+				health = HealthWarn
+			}
+		} else if cnt == 0 {
+			priv = "NoBindings"
+			health = HealthMuted
+		}
+		cells := withNS(allNS, sa.Namespace,
+			sa.Name,
+			fmt.Sprintf("%d", len(sa.Secrets)),
+			fmt.Sprintf("%d", cnt),
+			priv,
+			ShortAge(sa.CreationTimestamp.Time),
+		)
+		items = append(items, ResourceItem{
+			Kind:       KindServiceAccounts,
+			Namespace:  sa.Namespace,
+			Name:       sa.Name,
+			Status:     priv,
+			Health:     health,
+			Cells:      cells,
+			SearchText: strings.ToLower(sa.Namespace + " " + sa.Name + " " + priv),
+			CreatedAt:  sa.CreationTimestamp.Time,
+		})
+	}
+	sortResourceItems(items)
+	return &ResourceList{Kind: KindServiceAccounts, Columns: cols, Items: items}, nil
+}
+
+func buildRoleList(roles []rbacv1.Role, allNS bool) *ResourceList {
+	cols := nsCols(allNS,
+		TableColumn{Title: "NAME", Weight: 28, Min: 16},
+		TableColumn{Title: "RULES", Weight: 8, Min: 6},
+		TableColumn{Title: "SUMMARY", Weight: 36, Min: 18},
+		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+	)
+	items := make([]ResourceItem, 0, len(roles))
+	for _, r := range roles {
+		summary, highRisk := summarizePolicyRules(r.Rules)
+		health := HealthOK
+		status := "Normal"
+		if highRisk {
+			health = HealthWarn
+			status = "HighPrivilege"
+		}
+		cells := withNS(allNS, r.Namespace, r.Name, fmt.Sprintf("%d", len(r.Rules)), summary, ShortAge(r.CreationTimestamp.Time))
+		items = append(items, ResourceItem{
+			Kind:       KindRoles,
+			Namespace:  r.Namespace,
+			Name:       r.Name,
+			Status:     status,
+			Health:     health,
+			Cells:      cells,
+			SearchText: strings.ToLower(r.Namespace + " " + r.Name + " " + summary),
+			CreatedAt:  r.CreationTimestamp.Time,
+		})
+	}
+	sortResourceItems(items)
+	return &ResourceList{Kind: KindRoles, Columns: cols, Items: items}
+}
+
+func buildClusterRoleList(roles []rbacv1.ClusterRole) *ResourceList {
+	cols := []TableColumn{
+		{Title: "NAME", Weight: 34, Min: 18},
+		{Title: "RULES", Weight: 8, Min: 6},
+		{Title: "SUMMARY", Weight: 36, Min: 18},
+		{Title: "AGE", Weight: 7, Min: 5},
+	}
+	items := make([]ResourceItem, 0, len(roles))
+	for _, r := range roles {
+		summary, highRisk := summarizePolicyRules(r.Rules)
+		health := HealthOK
+		status := "Normal"
+		if highRisk && !strings.HasPrefix(r.Name, "system:") {
+			health = HealthWarn
+			status = "HighPrivilege"
+		}
+		items = append(items, ResourceItem{
+			Kind:       KindClusterRoles,
+			Name:       r.Name,
+			Status:     status,
+			Health:     health,
+			Cells:      []string{r.Name, fmt.Sprintf("%d", len(r.Rules)), summary, ShortAge(r.CreationTimestamp.Time)},
+			SearchText: strings.ToLower(r.Name + " " + summary),
+			CreatedAt:  r.CreationTimestamp.Time,
+		})
+	}
+	sortResourceItems(items)
+	return &ResourceList{Kind: KindClusterRoles, Columns: cols, Items: items}
+}
+
+func buildRoleBindingList(rbs []rbacv1.RoleBinding, allNS bool) *ResourceList {
+	cols := nsCols(allNS,
+		TableColumn{Title: "NAME", Weight: 26, Min: 14},
+		TableColumn{Title: "ROLE", Weight: 22, Min: 14},
+		TableColumn{Title: "SUBJECTS", Weight: 32, Min: 16},
+		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+	)
+	items := make([]ResourceItem, 0, len(rbs))
+	for _, rb := range rbs {
+		roleRef := rb.RoleRef.Kind + "/" + rb.RoleRef.Name
+		subs := formatSubjects(rb.Subjects, rb.Namespace)
+		health := HealthOK
+		status := "Bound"
+		if len(rb.Subjects) == 0 {
+			health = HealthWarn
+			status = "NoSubjects"
+		}
+		cells := withNS(allNS, rb.Namespace, rb.Name, roleRef, subs, ShortAge(rb.CreationTimestamp.Time))
+		items = append(items, ResourceItem{
+			Kind:       KindRoleBindings,
+			Namespace:  rb.Namespace,
+			Name:       rb.Name,
+			Status:     status,
+			Health:     health,
+			Cells:      cells,
+			SearchText: strings.ToLower(rb.Namespace + " " + rb.Name + " " + roleRef + " " + subs),
+			CreatedAt:  rb.CreationTimestamp.Time,
+		})
+	}
+	sortResourceItems(items)
+	return &ResourceList{Kind: KindRoleBindings, Columns: cols, Items: items}
+}
+
+func buildClusterRoleBindingList(crbs []rbacv1.ClusterRoleBinding) *ResourceList {
+	cols := []TableColumn{
+		{Title: "NAME", Weight: 28, Min: 16},
+		{Title: "ROLE", Weight: 22, Min: 14},
+		{Title: "SUBJECTS", Weight: 34, Min: 16},
+		{Title: "AGE", Weight: 7, Min: 5},
+	}
+	items := make([]ResourceItem, 0, len(crbs))
+	for _, crb := range crbs {
+		roleRef := crb.RoleRef.Kind + "/" + crb.RoleRef.Name
+		subs := formatSubjects(crb.Subjects, "")
+		health := HealthOK
+		status := "Bound"
+		if crb.RoleRef.Name == "cluster-admin" && !strings.HasPrefix(crb.Name, "system:") && crb.Name != "cluster-admin" {
+			health = HealthWarn
+			status = "cluster-admin"
+		}
+		items = append(items, ResourceItem{
+			Kind:       KindClusterRoleBindings,
+			Name:       crb.Name,
+			Status:     status,
+			Health:     health,
+			Cells:      []string{crb.Name, roleRef, subs, ShortAge(crb.CreationTimestamp.Time)},
+			SearchText: strings.ToLower(crb.Name + " " + roleRef + " " + subs),
+			CreatedAt:  crb.CreationTimestamp.Time,
+		})
+	}
+	sortResourceItems(items)
+	return &ResourceList{Kind: KindClusterRoleBindings, Columns: cols, Items: items}
+}
+
+func (c *Client) getServiceAccountDetail(ctx context.Context, namespace, name string) (*ResourceDetail, error) {
+	cs := c.Clientset()
+	sa, err := cs.CoreV1().ServiceAccounts(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+
+	var imgPulls []string
+	for _, s := range sa.ImagePullSecrets {
+		imgPulls = append(imgPulls, s.Name)
+	}
+	var secNames []string
+	for _, s := range sa.Secrets {
+		secNames = append(secNames, s.Name)
+	}
+	autoMount := "default (true)"
+	if sa.AutomountServiceAccountToken != nil {
+		autoMount = fmt.Sprintf("%v", *sa.AutomountServiceAccountToken)
+	}
+
+	detail := &ResourceDetail{
+		Kind:      KindServiceAccounts,
+		Namespace: sa.Namespace,
+		Name:      sa.Name,
+		Status:    "Active",
+		Health:    HealthOK,
+		RawObject: sa,
+	}
+
+	// Resolve all RoleBindings & ClusterRoleBindings granting permissions to this SA
+	var rules []PolicyRuleView
+	var rels []ResourceRef
+	bindingCount := 0
+
+	if rbs, err := cs.RbacV1().RoleBindings(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); err == nil {
+		for _, rb := range rbs.Items {
+			if !subjectsContainSA(rb.Subjects, rb.Namespace, sa.Namespace, sa.Name) {
+				continue
+			}
+			bindingCount++
+			rels = append(rels, ResourceRef{
+				Relation:  "RoleBinding",
+				Kind:      KindRoleBindings,
+				Namespace: rb.Namespace,
+				Name:      rb.Name,
+				Status:    rb.RoleRef.Kind + "/" + rb.RoleRef.Name,
+				Health:    HealthOK,
+			})
+			rk := KindRoles
+			rns := rb.Namespace
+			var prules []rbacv1.PolicyRule
+			if rb.RoleRef.Kind == "ClusterRole" {
+				rk = KindClusterRoles
+				rns = ""
+				if cr, cerr := cs.RbacV1().ClusterRoles().Get(ctx, rb.RoleRef.Name, metav1.GetOptions{}); cerr == nil {
+					prules = cr.Rules
+				}
+			} else {
+				if r, rerr := cs.RbacV1().Roles(rb.Namespace).Get(ctx, rb.RoleRef.Name, metav1.GetOptions{}); rerr == nil {
+					prules = r.Rules
+				}
+			}
+			rels = append(rels, ResourceRef{
+				Relation:  "Granted " + rb.RoleRef.Kind,
+				Kind:      rk,
+				Namespace: rns,
+				Name:      rb.RoleRef.Name,
+				Status:    "scope: " + rb.Namespace,
+			})
+			src := fmt.Sprintf("%s/%s (via RB %s)", rb.RoleRef.Kind, rb.RoleRef.Name, rb.Name)
+			rules = append(rules, policyRulesToViews(prules, rb.Namespace, src)...)
+		}
+	}
+
+	if crbs, err := cs.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{}); err == nil {
+		for _, crb := range crbs.Items {
+			if !subjectsContainSA(crb.Subjects, "", sa.Namespace, sa.Name) {
+				continue
+			}
+			bindingCount++
+			hl := HealthOK
+			if crb.RoleRef.Name == "cluster-admin" && !isSystemNamespace(sa.Namespace) {
+				hl = HealthWarn
+				detail.Health = HealthWarn
+				detail.Status = "cluster-admin"
+			}
+			rels = append(rels, ResourceRef{
+				Relation: "ClusterRoleBinding",
+				Kind:     KindClusterRoleBindings,
+				Name:     crb.Name,
+				Status:   "ClusterRole/" + crb.RoleRef.Name,
+				Health:   hl,
+			})
+			rels = append(rels, ResourceRef{
+				Relation: "Granted ClusterRole",
+				Kind:     KindClusterRoles,
+				Name:     crb.RoleRef.Name,
+				Status:   "scope: * (全集群)",
+				Health:   hl,
+			})
+			if cr, cerr := cs.RbacV1().ClusterRoles().Get(ctx, crb.RoleRef.Name, metav1.GetOptions{}); cerr == nil {
+				src := fmt.Sprintf("ClusterRole/%s (via CRB %s)", crb.RoleRef.Name, crb.Name)
+				rules = append(rules, policyRulesToViews(cr.Rules, "*", src)...)
+			}
+		}
+	}
+
+	// Pods using this ServiceAccount
+	if pods, err := cs.CoreV1().Pods(sa.Namespace).List(ctx, metav1.ListOptions{}); err == nil {
+		for _, p := range pods.Items {
+			pSA := p.Spec.ServiceAccountName
+			if pSA == "" {
+				pSA = "default"
+			}
+			if pSA == sa.Name {
+				_, _, _, st, hl := PodStatusSummary(&p)
+				rels = append(rels, ResourceRef{
+					Relation:  "Used By Pod",
+					Kind:      KindPods,
+					Namespace: p.Namespace,
+					Name:      p.Name,
+					Status:    st,
+					Health:    hl,
+				})
+			}
+		}
+	}
+
+	for _, s := range sa.Secrets {
+		rels = append(rels, ResourceRef{Relation: "Secret", Kind: KindSecrets, Namespace: sa.Namespace, Name: s.Name})
+	}
+
+	detail.Rules = rules
+	detail.Relations = rels
+	detail.Sections = []DetailSection{
+		{
+			Title: "ServiceAccount 概览",
+			Items: []KeyValue{
+				{Key: "Name", Value: sa.Name},
+				{Key: "Namespace", Value: sa.Namespace},
+				{Key: "RBAC Subject", Value: fmt.Sprintf("system:serviceaccount:%s:%s", sa.Namespace, sa.Name)},
+				{Key: "Bindings / Rules", Value: fmt.Sprintf("%d 个绑定 · %d 条有效权限规则（切换 权限规则 Tab 查看明细）", bindingCount, len(rules)), Level: detail.Health},
+				{Key: "Automount Token", Value: autoMount},
+				{Key: "Secrets", Value: emptyDash(strings.Join(secNames, ", "))},
+				{Key: "ImagePullSecrets", Value: emptyDash(strings.Join(imgPulls, ", "))},
+				{Key: "快捷操作", Value: "按 B 绑定角色授权 · 按 T 签发短期 Token/导出 kubeconfig · 按 I 校验 Can-I 权限"},
+				{Key: "Created", Value: formatTimestamp(sa.CreationTimestamp.Time)},
+			},
+		},
+		buildMapSection("Labels", sa.Labels),
+	}
+	return detail, nil
+}
+
+func (c *Client) getRoleDetail(ctx context.Context, namespace, name string) (*ResourceDetail, error) {
+	cs := c.Clientset()
+	role, err := cs.RbacV1().Roles(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	summary, highRisk := summarizePolicyRules(role.Rules)
+	hl := HealthOK
+	st := "Normal"
+	if highRisk {
+		hl = HealthWarn
+		st = "HighPrivilege"
+	}
+	detail := &ResourceDetail{
+		Kind:      KindRoles,
+		Namespace: role.Namespace,
+		Name:      role.Name,
+		Status:    st,
+		Health:    hl,
+		RawObject: role,
+		Rules:     policyRulesToViews(role.Rules, role.Namespace, "Role/"+role.Name),
+		Sections: []DetailSection{
+			{
+				Title: "Role 概览",
+				Items: []KeyValue{
+					{Key: "Name", Value: role.Name},
+					{Key: "Namespace", Value: role.Namespace},
+					{Key: "Rules", Value: fmt.Sprintf("%d 条规则 (%s)", len(role.Rules), summary), Level: hl},
+					{Key: "Created", Value: formatTimestamp(role.CreationTimestamp.Time)},
+				},
+			},
+			buildMapSection("Labels", role.Labels),
+		},
+	}
+	if rbs, err := cs.RbacV1().RoleBindings(namespace).List(ctx, metav1.ListOptions{}); err == nil {
+		for _, rb := range rbs.Items {
+			if rb.RoleRef.Kind == "Role" && rb.RoleRef.Name == name {
+				detail.Relations = append(detail.Relations, ResourceRef{
+					Relation:  "Referenced By RB",
+					Kind:      KindRoleBindings,
+					Namespace: rb.Namespace,
+					Name:      rb.Name,
+					Status:    formatSubjects(rb.Subjects, rb.Namespace),
+				})
+			}
+		}
+	}
+	return detail, nil
+}
+
+func (c *Client) getClusterRoleDetail(ctx context.Context, name string) (*ResourceDetail, error) {
+	cs := c.Clientset()
+	cr, err := cs.RbacV1().ClusterRoles().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	summary, highRisk := summarizePolicyRules(cr.Rules)
+	hl := HealthOK
+	st := "Normal"
+	if highRisk && !strings.HasPrefix(cr.Name, "system:") {
+		hl = HealthWarn
+		st = "HighPrivilege"
+	}
+	detail := &ResourceDetail{
+		Kind:      KindClusterRoles,
+		Name:      cr.Name,
+		Status:    st,
+		Health:    hl,
+		RawObject: cr,
+		Rules:     policyRulesToViews(cr.Rules, "*", "ClusterRole/"+cr.Name),
+		Sections: []DetailSection{
+			{
+				Title: "ClusterRole 概览",
+				Items: []KeyValue{
+					{Key: "Name", Value: cr.Name},
+					{Key: "Rules", Value: fmt.Sprintf("%d 条规则 (%s)", len(cr.Rules), summary), Level: hl},
+					{Key: "Created", Value: formatTimestamp(cr.CreationTimestamp.Time)},
+				},
+			},
+			buildMapSection("Labels", cr.Labels),
+		},
+	}
+	if crbs, err := cs.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{}); err == nil {
+		for _, crb := range crbs.Items {
+			if crb.RoleRef.Kind == "ClusterRole" && crb.RoleRef.Name == name {
+				detail.Relations = append(detail.Relations, ResourceRef{
+					Relation: "ClusterRoleBinding",
+					Kind:     KindClusterRoleBindings,
+					Name:     crb.Name,
+					Status:   formatSubjects(crb.Subjects, ""),
+				})
+			}
+		}
+	}
+	if rbs, err := cs.RbacV1().RoleBindings(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); err == nil {
+		for _, rb := range rbs.Items {
+			if rb.RoleRef.Kind == "ClusterRole" && rb.RoleRef.Name == name {
+				detail.Relations = append(detail.Relations, ResourceRef{
+					Relation:  "RoleBinding",
+					Kind:      KindRoleBindings,
+					Namespace: rb.Namespace,
+					Name:      rb.Name,
+					Status:    formatSubjects(rb.Subjects, rb.Namespace),
+				})
+			}
+		}
+	}
+	return detail, nil
+}
+
+func (c *Client) getRoleBindingDetail(ctx context.Context, namespace, name string) (*ResourceDetail, error) {
+	cs := c.Clientset()
+	rb, err := cs.RbacV1().RoleBindings(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	detail := &ResourceDetail{
+		Kind:      KindRoleBindings,
+		Namespace: rb.Namespace,
+		Name:      rb.Name,
+		Status:    "Bound",
+		Health:    HealthOK,
+		RawObject: rb,
+		Sections: []DetailSection{
+			{
+				Title: "RoleBinding 概览",
+				Items: []KeyValue{
+					{Key: "Name", Value: rb.Name},
+					{Key: "Namespace", Value: rb.Namespace},
+					{Key: "RoleRef", Value: rb.RoleRef.Kind + "/" + rb.RoleRef.Name},
+					{Key: "Subjects", Value: formatSubjects(rb.Subjects, rb.Namespace)},
+					{Key: "Created", Value: formatTimestamp(rb.CreationTimestamp.Time)},
+				},
+			},
+		},
+	}
+	// Resolve referenced role rules and relations
+	if rb.RoleRef.Kind == "ClusterRole" {
+		detail.Relations = append(detail.Relations, ResourceRef{
+			Relation: "RoleRef",
+			Kind:     KindClusterRoles,
+			Name:     rb.RoleRef.Name,
+		})
+		if cr, err := cs.RbacV1().ClusterRoles().Get(ctx, rb.RoleRef.Name, metav1.GetOptions{}); err == nil {
+			detail.Rules = policyRulesToViews(cr.Rules, rb.Namespace, "ClusterRole/"+cr.Name)
+		}
+	} else {
+		detail.Relations = append(detail.Relations, ResourceRef{
+			Relation:  "RoleRef",
+			Kind:      KindRoles,
+			Namespace: rb.Namespace,
+			Name:      rb.RoleRef.Name,
+		})
+		if r, err := cs.RbacV1().Roles(rb.Namespace).Get(ctx, rb.RoleRef.Name, metav1.GetOptions{}); err == nil {
+			detail.Rules = policyRulesToViews(r.Rules, rb.Namespace, "Role/"+r.Name)
+		}
+	}
+	for _, sub := range rb.Subjects {
+		if sub.Kind == rbacv1.ServiceAccountKind {
+			sns := sub.Namespace
+			if sns == "" {
+				sns = rb.Namespace
+			}
+			detail.Relations = append(detail.Relations, ResourceRef{
+				Relation:  "Subject SA",
+				Kind:      KindServiceAccounts,
+				Namespace: sns,
+				Name:      sub.Name,
+			})
+		}
+	}
+	return detail, nil
+}
+
+func (c *Client) getClusterRoleBindingDetail(ctx context.Context, name string) (*ResourceDetail, error) {
+	cs := c.Clientset()
+	crb, err := cs.RbacV1().ClusterRoleBindings().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	hl := HealthOK
+	st := "Bound"
+	if crb.RoleRef.Name == "cluster-admin" && !strings.HasPrefix(crb.Name, "system:") && crb.Name != "cluster-admin" {
+		hl = HealthWarn
+		st = "cluster-admin"
+	}
+	detail := &ResourceDetail{
+		Kind:      KindClusterRoleBindings,
+		Name:      crb.Name,
+		Status:    st,
+		Health:    hl,
+		RawObject: crb,
+		Sections: []DetailSection{
+			{
+				Title: "ClusterRoleBinding 概览",
+				Items: []KeyValue{
+					{Key: "Name", Value: crb.Name},
+					{Key: "RoleRef", Value: crb.RoleRef.Kind + "/" + crb.RoleRef.Name, Level: hl},
+					{Key: "Subjects", Value: formatSubjects(crb.Subjects, "")},
+					{Key: "Created", Value: formatTimestamp(crb.CreationTimestamp.Time)},
+				},
+			},
+		},
+	}
+	detail.Relations = append(detail.Relations, ResourceRef{
+		Relation: "RoleRef",
+		Kind:     KindClusterRoles,
+		Name:     crb.RoleRef.Name,
+		Health:   hl,
+	})
+	if cr, err := cs.RbacV1().ClusterRoles().Get(ctx, crb.RoleRef.Name, metav1.GetOptions{}); err == nil {
+		detail.Rules = policyRulesToViews(cr.Rules, "*", "ClusterRole/"+cr.Name)
+	}
+	for _, sub := range crb.Subjects {
+		if sub.Kind == rbacv1.ServiceAccountKind {
+			detail.Relations = append(detail.Relations, ResourceRef{
+				Relation:  "Subject SA",
+				Kind:      KindServiceAccounts,
+				Namespace: sub.Namespace,
+				Name:      sub.Name,
+			})
+		}
+	}
+	return detail, nil
+}
+
+// CreateServiceAccount creates a new ServiceAccount in the given namespace.
+func (c *Client) CreateServiceAccount(ctx context.Context, namespace, name string) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
+	if namespace == "" || namespace == "all" {
+		namespace = "default"
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("ServiceAccount 名称不能为空")
+	}
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+		},
+	}
+	_, err := c.Clientset().CoreV1().ServiceAccounts(namespace).Create(ctx, sa, metav1.CreateOptions{})
+	return err
+}
+
+// BindServiceAccount creates a RoleBinding (when scopeNS != "" && scopeNS != "*")
+// or ClusterRoleBinding (when scopeNS == "" || scopeNS == "*") binding a SA to a Role or ClusterRole.
+func (c *Client) BindServiceAccount(ctx context.Context, saNS, saName, roleKind, roleName, scopeNS string) (string, error) {
+	if c.readOnly {
+		return "", ErrReadOnly
+	}
+	if roleKind == "" {
+		roleKind = "ClusterRole"
+	}
+	roleName = strings.TrimSpace(roleName)
+	if roleName == "" {
+		return "", fmt.Errorf("角色名称不能为空")
+	}
+	cs := c.Clientset()
+	sub := rbacv1.Subject{
+		Kind:      rbacv1.ServiceAccountKind,
+		Name:      saName,
+		Namespace: saNS,
+	}
+	roleRef := rbacv1.RoleRef{
+		APIGroup: rbacv1.GroupName,
+		Kind:     roleKind,
+		Name:     roleName,
+	}
+
+	bindingName := sanitizeBindingName(fmt.Sprintf("k666s-%s-%s", saName, roleName))
+	if scopeNS == "" || scopeNS == "*" || scopeNS == "cluster" {
+		if roleKind != "ClusterRole" {
+			return "", fmt.Errorf("全集群绑定只能引用 ClusterRole")
+		}
+		crb := &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: sanitizeBindingName(fmt.Sprintf("k666s-%s-%s-%s", saNS, saName, roleName)),
+			},
+			Subjects: []rbacv1.Subject{sub},
+			RoleRef:  roleRef,
+		}
+		created, err := cs.RbacV1().ClusterRoleBindings().Create(ctx, crb, metav1.CreateOptions{})
+		if err != nil {
+			return "", err
+		}
+		return "ClusterRoleBinding/" + created.Name, nil
+	}
+
+	rb := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      bindingName,
+			Namespace: scopeNS,
+		},
+		Subjects: []rbacv1.Subject{sub},
+		RoleRef:  roleRef,
+	}
+	created, err := cs.RbacV1().RoleBindings(scopeNS).Create(ctx, rb, metav1.CreateOptions{})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("RoleBinding/%s/%s", created.Namespace, created.Name), nil
+}
+
+// CreateServiceAccountToken requests a short-lived JWT via the native Kubernetes TokenRequest API.
+func (c *Client) CreateServiceAccountToken(ctx context.Context, namespace, name string, expirationSeconds int64) (*SATokenResult, error) {
+	if c.readOnly {
+		return nil, ErrReadOnly
+	}
+	if expirationSeconds <= 0 {
+		expirationSeconds = 86400 // 24h
+	}
+	tr := &authnv1.TokenRequest{
+		Spec: authnv1.TokenRequestSpec{
+			ExpirationSeconds: &expirationSeconds,
+		},
+	}
+	resp, err := c.Clientset().CoreV1().ServiceAccounts(namespace).CreateToken(ctx, name, tr, metav1.CreateOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("签发 SA Token 失败: %w", err)
+	}
+	return &SATokenResult{
+		Namespace: namespace,
+		Name:      name,
+		Token:     resp.Status.Token,
+		ExpiresAt: resp.Status.ExpirationTimestamp.Time,
+	}, nil
+}
+
+// ExportSAKubeconfig writes a self-contained kubeconfig file authenticated with the SA token.
+func (c *Client) ExportSAKubeconfig(res *SATokenResult) (string, error) {
+	if res == nil || res.Token == "" {
+		return "", fmt.Errorf("Token 为空，无法导出")
+	}
+	rc := c.RestConfig()
+	if rc == nil {
+		return "", fmt.Errorf("未获取到集群连接配置")
+	}
+	caB64 := ""
+	if len(rc.CAData) > 0 {
+		caB64 = base64.StdEncoding.EncodeToString(rc.CAData)
+	} else if rc.CAFile != "" {
+		if b, err := os.ReadFile(rc.CAFile); err == nil {
+			caB64 = base64.StdEncoding.EncodeToString(b)
+		}
+	}
+
+	clusterName := c.CurrentContext()
+	if clusterName == "" {
+		clusterName = "k8s"
+	}
+	ctxUser := fmt.Sprintf("sa-%s-%s", res.Namespace, res.Name)
+	var clusterBlock string
+	if caB64 != "" {
+		clusterBlock = fmt.Sprintf("    certificate-authority-data: %s\n    server: %s", caB64, rc.Host)
+	} else {
+		clusterBlock = fmt.Sprintf("    insecure-skip-tls-verify: true\n    server: %s", rc.Host)
+	}
+
+	content := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: %s
+  cluster:
+%s
+contexts:
+- name: %s@%s
+  context:
+    cluster: %s
+    namespace: %s
+    user: %s
+current-context: %s@%s
+users:
+- name: %s
+  user:
+    token: %s
+`, clusterName, clusterBlock, ctxUser, clusterName, clusterName, res.Namespace, ctxUser, ctxUser, clusterName, ctxUser, res.Token)
+
+	fname := fmt.Sprintf("kubeconfig-sa-%s-%s.yaml", res.Namespace, res.Name)
+	if err := os.WriteFile(fname, []byte(content), 0600); err != nil {
+		return "", err
+	}
+	return fname, nil
+}
+
+// CheckPermission runs a SubjectAccessReview (for a ServiceAccount) or SelfSubjectAccessReview (current user).
+func (c *Client) CheckPermission(ctx context.Context, saNS, saName, targetNS, verb, resource, apiGroup string) (*PermissionCheckResult, error) {
+	verb = strings.TrimSpace(strings.ToLower(verb))
+	resource = strings.TrimSpace(strings.ToLower(resource))
+	if verb == "" || resource == "" {
+		return nil, fmt.Errorf("请输入动作和资源，例如: get pods default")
+	}
+	if apiGroup == "" {
+		apiGroup = inferAPIGroup(resource)
+	}
+	if targetNS == "all" || targetNS == "*" {
+		targetNS = ""
+	}
+	ra := &authzv1.ResourceAttributes{
+		Namespace: targetNS,
+		Verb:      verb,
+		Group:     apiGroup,
+		Resource:  resource,
+	}
+
+	cs := c.Clientset()
+	if saName != "" {
+		if saNS == "" {
+			saNS = "default"
+		}
+		user := fmt.Sprintf("system:serviceaccount:%s:%s", saNS, saName)
+		sar := &authzv1.SubjectAccessReview{
+			Spec: authzv1.SubjectAccessReviewSpec{
+				User:               user,
+				Groups:             []string{"system:serviceaccounts", "system:serviceaccounts:" + saNS, "system:authenticated"},
+				ResourceAttributes: ra,
+			},
+		}
+		resp, err := cs.AuthorizationV1().SubjectAccessReviews().Create(ctx, sar, metav1.CreateOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("SubjectAccessReview 失败: %w", err)
+		}
+		return &PermissionCheckResult{
+			Subject:   user,
+			Namespace: targetNS,
+			Verb:      verb,
+			Resource:  resource,
+			APIGroup:  apiGroup,
+			Allowed:   resp.Status.Allowed,
+			Denied:    resp.Status.Denied,
+			Reason:    resp.Status.Reason,
+		}, nil
+	}
+
+	ssar := &authzv1.SelfSubjectAccessReview{
+		Spec: authzv1.SelfSubjectAccessReviewSpec{
+			ResourceAttributes: ra,
+		},
+	}
+	resp, err := cs.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, ssar, metav1.CreateOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("SelfSubjectAccessReview 失败: %w", err)
+	}
+	return &PermissionCheckResult{
+		Subject:   "当前用户 (" + c.CurrentContext() + ")",
+		Namespace: targetNS,
+		Verb:      verb,
+		Resource:  resource,
+		APIGroup:  apiGroup,
+		Allowed:   resp.Status.Allowed,
+		Denied:    resp.Status.Denied,
+		Reason:    resp.Status.Reason,
+	}, nil
+}
+
+func inferAPIGroup(resource string) string {
+	switch resource {
+	case "deployments", "deploy", "statefulsets", "sts", "daemonsets", "ds", "replicasets", "rs":
+		return "apps"
+	case "jobs", "cronjobs", "cj":
+		return "batch"
+	case "ingresses", "ing", "networkpolicies", "netpol":
+		return "networking.k8s.io"
+	case "roles", "clusterroles", "rolebindings", "clusterrolebindings":
+		return "rbac.authorization.k8s.io"
+	case "storageclasses", "sc":
+		return "storage.k8s.io"
+	default:
+		return ""
+	}
+}
+
+func policyRulesToViews(rules []rbacv1.PolicyRule, scope, source string) []PolicyRuleView {
+	out := make([]PolicyRuleView, 0, len(rules))
+	for _, r := range rules {
+		groups := make([]string, 0, len(r.APIGroups))
+		for _, g := range r.APIGroups {
+			if g == "" {
+				groups = append(groups, "core")
+			} else {
+				groups = append(groups, g)
+			}
+		}
+		resources := append([]string{}, r.Resources...)
+		if len(r.NonResourceURLs) > 0 {
+			for _, u := range r.NonResourceURLs {
+				resources = append(resources, "url:"+u)
+			}
+		}
+		out = append(out, PolicyRuleView{
+			Scope:         scope,
+			Source:        source,
+			APIGroups:     emptyDash(strings.Join(groups, ",")),
+			Resources:     emptyDash(strings.Join(resources, ",")),
+			ResourceNames: emptyDash(strings.Join(r.ResourceNames, ",")),
+			Verbs:         emptyDash(strings.Join(r.Verbs, ",")),
+			HighRisk:      IsHighRiskRule(r),
+		})
+	}
+	return out
+}
+
+// IsHighRiskRule flags wildcard or dangerous privilege-escalation RBAC rules.
+func IsHighRiskRule(r rbacv1.PolicyRule) bool {
+	hasWildcardRes := false
+	hasSecret := false
+	for _, res := range r.Resources {
+		if res == "*" {
+			hasWildcardRes = true
+		}
+		if res == "secrets" || res == "pods/exec" {
+			hasSecret = true
+		}
+	}
+	for _, v := range r.Verbs {
+		switch v {
+		case "*":
+			if hasWildcardRes || hasSecret {
+				return true
+			}
+			return true
+		case "escalate", "bind", "impersonate":
+			return true
+		case "delete", "create", "patch", "update":
+			if hasWildcardRes {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func summarizePolicyRules(rules []rbacv1.PolicyRule) (string, bool) {
+	if len(rules) == 0 {
+		return "-", false
+	}
+	resSet := map[string]bool{}
+	highRisk := false
+	for _, r := range rules {
+		if IsHighRiskRule(r) {
+			highRisk = true
+		}
+		for _, res := range r.Resources {
+			resSet[res] = true
+		}
+	}
+	var resList []string
+	for k := range resSet {
+		resList = append(resList, k)
+	}
+	sort.Strings(resList)
+	if len(resList) > 5 {
+		resList = append(resList[:5], fmt.Sprintf("+%d", len(resList)-5))
+	}
+	s := strings.Join(resList, ",")
+	if highRisk {
+		s = "[高危] " + s
+	}
+	return s, highRisk
+}
+
+func formatSubjects(subs []rbacv1.Subject, defaultNS string) string {
+	if len(subs) == 0 {
+		return "-"
+	}
+	var parts []string
+	for _, s := range subs {
+		switch s.Kind {
+		case rbacv1.ServiceAccountKind:
+			ns := s.Namespace
+			if ns == "" {
+				ns = defaultNS
+			}
+			parts = append(parts, fmt.Sprintf("SA:%s/%s", ns, s.Name))
+		case rbacv1.UserKind:
+			parts = append(parts, "User:"+s.Name)
+		case rbacv1.GroupKind:
+			parts = append(parts, "Group:"+s.Name)
+		default:
+			parts = append(parts, s.Kind+":"+s.Name)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func subjectsContainSA(subs []rbacv1.Subject, bindingNS, saNS, saName string) bool {
+	for _, s := range subs {
+		if s.Kind != rbacv1.ServiceAccountKind {
+			continue
+		}
+		ns := s.Namespace
+		if ns == "" {
+			ns = bindingNS
+		}
+		if ns == saNS && s.Name == saName {
+			return true
+		}
+	}
+	return false
+}
+
+func isSystemNamespace(ns string) bool {
+	return ns == "kube-system" || ns == "kube-public" || ns == "kube-node-lease" || ns == "kube-flannel"
+}
+
+func sanitizeBindingName(s string) string {
+	s = strings.ToLower(s)
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-.")
+	if len(out) > 63 {
+		out = strings.TrimRight(out[:63], "-.")
+	}
+	if out == "" {
+		return "k666s-binding"
+	}
+	return out
+}

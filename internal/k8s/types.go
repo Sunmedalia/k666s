@@ -6,6 +6,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 )
 
 // ErrReadOnly is returned when a mutating operation is attempted in read-only mode.
@@ -32,15 +33,20 @@ const (
 	KindPVCs            ResourceKind = "pvcs"
 	KindPVs             ResourceKind = "pvs"
 	KindStorageClasses  ResourceKind = "storageclasses"
-	KindNodes           ResourceKind = "nodes"
-	KindNamespaces      ResourceKind = "namespaces"
-	KindEvents          ResourceKind = "events"
+	KindNodes               ResourceKind = "nodes"
+	KindNamespaces          ResourceKind = "namespaces"
+	KindEvents              ResourceKind = "events"
+	KindServiceAccounts     ResourceKind = "serviceaccounts"
+	KindRoles               ResourceKind = "roles"
+	KindClusterRoles        ResourceKind = "clusterroles"
+	KindRoleBindings        ResourceKind = "rolebindings"
+	KindClusterRoleBindings ResourceKind = "clusterrolebindings"
 )
 
 // IsNamespaced returns true if the resource kind is scoped to a namespace.
 func (k ResourceKind) IsNamespaced() bool {
 	switch k {
-	case KindNodes, KindNamespaces, KindPVs, KindStorageClasses:
+	case KindNodes, KindNamespaces, KindPVs, KindStorageClasses, KindClusterRoles, KindClusterRoleBindings:
 		return false
 	default:
 		return true
@@ -90,6 +96,16 @@ func (k ResourceKind) DisplayName() string {
 		return "Namespaces"
 	case KindEvents:
 		return "Events"
+	case KindServiceAccounts:
+		return "ServiceAccounts"
+	case KindRoles:
+		return "Roles"
+	case KindClusterRoles:
+		return "ClusterRoles"
+	case KindRoleBindings:
+		return "RoleBindings"
+	case KindClusterRoleBindings:
+		return "ClusterRoleBindings"
 	default:
 		return string(k)
 	}
@@ -208,6 +224,37 @@ type ConfigEntry struct {
 	IsBinary bool
 }
 
+// PolicyRuleView renders a single RBAC rule or effective permission entry clearly.
+type PolicyRuleView struct {
+	Scope         string // "*" for cluster-wide, or specific namespace
+	Source        string // e.g. "ClusterRole/view via CRB/dev-view"
+	APIGroups     string
+	Resources     string
+	ResourceNames string
+	Verbs         string
+	HighRisk      bool
+}
+
+// PermissionCheckResult holds the outcome of a SubjectAccessReview check.
+type PermissionCheckResult struct {
+	Subject   string
+	Namespace string
+	Verb      string
+	Resource  string
+	APIGroup  string
+	Allowed   bool
+	Denied    bool
+	Reason    string
+}
+
+// SATokenResult holds a newly requested short-lived ServiceAccount token.
+type SATokenResult struct {
+	Namespace string
+	Name      string
+	Token     string
+	ExpiresAt time.Time
+}
+
 // ResourceDetail holds full structured inspection data for a single object.
 type ResourceDetail struct {
 	Kind          ResourceKind
@@ -220,6 +267,7 @@ type ResourceDetail struct {
 	Events        []corev1.Event
 	Relations     []ResourceRef
 	ConfigEntries []ConfigEntry
+	Rules         []PolicyRuleView
 	RawObject     any
 	DefaultPorts  []int32
 }
@@ -250,10 +298,15 @@ type ClusterSnapshot struct {
 	Deployments   []appsv1.Deployment
 	StatefulSets  []appsv1.StatefulSet
 	DaemonSets    []appsv1.DaemonSet
-	Services      []corev1.Service
-	Endpoints     []corev1.Endpoints
-	Events        []corev1.Event
-	NodeMetrics   map[string]NodeMetric
-	PodMetrics    map[string]PodMetric
-	HasMetrics    bool
+	Services            []corev1.Service
+	Endpoints           []corev1.Endpoints
+	Events              []corev1.Event
+	ServiceAccounts     []corev1.ServiceAccount
+	Roles               []rbacv1.Role
+	ClusterRoles        []rbacv1.ClusterRole
+	RoleBindings        []rbacv1.RoleBinding
+	ClusterRoleBindings []rbacv1.ClusterRoleBinding
+	NodeMetrics         map[string]NodeMetric
+	PodMetrics          map[string]PodMetric
+	HasMetrics          bool
 }

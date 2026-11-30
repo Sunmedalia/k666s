@@ -56,7 +56,57 @@ func (c *Client) FetchSnapshot(ctx context.Context, namespace string) (*ClusterS
 		mu.Unlock()
 	}
 
-	wg.Add(8)
+	wg.Add(13)
+	go func() {
+		defer wg.Done()
+		list, err := cs.CoreV1().ServiceAccounts(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		snap.ServiceAccounts = list.Items
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		list, err := cs.RbacV1().Roles(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		snap.Roles = list.Items
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		list, err := cs.RbacV1().ClusterRoles().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		snap.ClusterRoles = list.Items
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		list, err := cs.RbacV1().RoleBindings(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		snap.RoleBindings = list.Items
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		list, err := cs.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		snap.ClusterRoleBindings = list.Items
+		mu.Unlock()
+	}()
 	go func() {
 		defer wg.Done()
 		list, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
@@ -321,6 +371,32 @@ func (c *Client) ListResource(ctx context.Context, kind ResourceKind, namespace 
 			return nil, err
 		}
 		return buildEventList(list.Items, allNS), nil
+	case KindServiceAccounts:
+		return c.listServiceAccounts(ctx, ns, allNS)
+	case KindRoles:
+		list, err := cs.RbacV1().Roles(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildRoleList(list.Items, allNS), nil
+	case KindClusterRoles:
+		list, err := cs.RbacV1().ClusterRoles().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildClusterRoleList(list.Items), nil
+	case KindRoleBindings:
+		list, err := cs.RbacV1().RoleBindings(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildRoleBindingList(list.Items, allNS), nil
+	case KindClusterRoleBindings:
+		list, err := cs.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildClusterRoleBindingList(list.Items), nil
 	default:
 		return nil, fmt.Errorf("不支持的资源类型: %s", kind)
 	}
@@ -1641,6 +1717,16 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 			})
 		}
 
+	case KindServiceAccounts:
+		return c.getServiceAccountDetail(ctx, namespace, name)
+	case KindRoles:
+		return c.getRoleDetail(ctx, namespace, name)
+	case KindClusterRoles:
+		return c.getClusterRoleDetail(ctx, name)
+	case KindRoleBindings:
+		return c.getRoleBindingDetail(ctx, namespace, name)
+	case KindClusterRoleBindings:
+		return c.getClusterRoleBindingDetail(ctx, name)
 	default:
 		return nil, fmt.Errorf("暂不支持查看 %s 详情", kind)
 	}
@@ -1681,6 +1767,16 @@ func InvolvedKindToResourceKind(kind string) (ResourceKind, bool) {
 		return KindNodes, true
 	case "Namespace":
 		return KindNamespaces, true
+	case "ServiceAccount":
+		return KindServiceAccounts, true
+	case "Role":
+		return KindRoles, true
+	case "ClusterRole":
+		return KindClusterRoles, true
+	case "RoleBinding":
+		return KindRoleBindings, true
+	case "ClusterRoleBinding":
+		return KindClusterRoleBindings, true
 	default:
 		return "", false
 	}
@@ -1707,6 +1803,17 @@ func (c *Client) findPodRelations(ctx context.Context, pod *corev1.Pod) []Resour
 			Status:   pod.Status.HostIP,
 		})
 	}
+	saName := pod.Spec.ServiceAccountName
+	if saName == "" {
+		saName = "default"
+	}
+	refs = append(refs, ResourceRef{
+		Relation:  "ServiceAccount",
+		Kind:      KindServiceAccounts,
+		Namespace: pod.Namespace,
+		Name:      saName,
+		Status:    "RBAC 身份",
+	})
 	for _, owner := range pod.OwnerReferences {
 		if rk, ok := InvolvedKindToResourceKind(owner.Kind); ok {
 			refs = append(refs, ResourceRef{
