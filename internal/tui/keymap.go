@@ -165,7 +165,7 @@ TABLE FILTERING & SORTING
   !               Toggle abnormal-only resources
   S               Cycle sort column (shown as ▲ / ▼ in table header)
   O               Toggle sort order (Ascending ▲ / Descending ▼)
-  Space           Quick Inspect popup (Relations, Image, Command & Args)
+  Space           Toggle bottom split Quick Inspect pane (full Image, Command/Args & Relations)
   Enter / d       Open structured detail inspector
   l / y           Jump straight to Logs / Highlighted YAML
 

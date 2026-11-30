@@ -319,18 +319,26 @@ func TestLogPaginationAndHighlightOnlySearch(t *testing.T) {
 	}
 }
 
-func TestSpaceQuickInspectModal(t *testing.T) {
+func TestSpaceBottomSplitQuickPane(t *testing.T) {
 	app := NewApp(nil, "all", 4*time.Second)
-	app.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 38})
 	app.Update(listLoadedMsg{kind: k8s.KindPods, list: samplePodList()})
 
-	// Press Space on selected pod -> opens modalQuickInspect
+	// Press Space on selected pod -> opens bottom split pane (NOT a modal)
 	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
-	if app.modal.kind != modalQuickInspect {
-		t.Fatalf("expected modalQuickInspect after pressing Space, got %v", app.modal.kind)
+	if !app.quick.open || app.modal.kind != modalNone {
+		t.Fatalf("expected bottom quick pane open and no modal, quick.open=%v modal=%v", app.quick.open, app.modal.kind)
 	}
 
-	// Simulate async detail load with Image, Command, Args, and Relations
+	// Simulate async detail load with a long Command (>120 chars), Image, Args, and Relations
+	longCmd := []string{
+		"kube-apiserver",
+		"--advertise-address=192.168.1.12",
+		"--authorization-mode=Node,RBAC",
+		"--enable-admission-plugins=NodeRestriction",
+		"--etcd-servers=https://127.0.0.1:2379",
+		"--tail-marker-visible-end",
+	}
 	app.Update(detailLoadedMsg{
 		quickInspect: true,
 		detail: &k8s.ResourceDetail{
@@ -343,7 +351,7 @@ func TestSpaceQuickInspectModal(t *testing.T) {
 				{
 					Name:    "coredns",
 					Image:   "registry.aliyuncs.com/google_containers/coredns:v1.10.1",
-					Command: []string{"/coredns"},
+					Command: longCmd,
 					Args:    []string{"-conf", "/etc/coredns/Corefile"},
 					State:   "Running",
 					Health:  k8s.HealthOK,
@@ -358,15 +366,20 @@ func TestSpaceQuickInspectModal(t *testing.T) {
 
 	qv := app.View()
 	assertNoCJK(t, qv)
-	for _, want := range []string{"Quick Inspect", "coredns:v1.10.1", "/coredns", "-conf /etc/coredns/Corefile", "Relations (2)", "k8s-node1", "Owner Deployment"} {
+	// Both top table AND bottom split pane must be visible together, with full wrapped command (no truncation!)
+	for _, want := range []string{"payments-crash", "Quick Inspect", "coredns:v1.10.1", "--advertise-address=192.168.1.12", "--tail-marker-visible-end", "-conf /etc/coredns/Corefile", "Relations (2)", "k8s-node1"} {
 		if !strings.Contains(qv, want) {
-			t.Errorf("Quick Inspect view missing %q", want)
+			t.Errorf("Split Quick Inspect view missing %q", want)
 		}
 	}
 
-	// Press Space again -> closes quick inspect modal cleanly
+	// Tab focuses bottom split pane; Space closes it and restores focusMain
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.focus != focusQuick {
+		t.Fatalf("expected Tab to move focus to focusQuick, got %v", app.focus)
+	}
 	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
-	if app.modal.kind != modalNone {
-		t.Fatalf("expected Space to close modalQuickInspect, got %v", app.modal.kind)
+	if app.quick.open || app.focus != focusMain {
+		t.Fatalf("expected Space to close quick pane and restore focusMain, open=%v focus=%v", app.quick.open, app.focus)
 	}
 }

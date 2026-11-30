@@ -22,7 +22,6 @@ const (
 	modalBindSA
 	modalCanI
 	modalTokenResult
-	modalQuickInspect
 )
 
 type confirmAction struct {
@@ -51,9 +50,6 @@ type modalState struct {
 
 	canIResult  *k8s.PermissionCheckResult
 	tokenResult *k8s.SATokenResult
-
-	quickDetail  *k8s.ResourceDetail
-	quickLoading bool
 }
 
 func (m *modalState) openSelect(kind modalKind, title string, opts []string, current string) {
@@ -130,36 +126,6 @@ func (m *modalState) openTokenResult(res *k8s.SATokenResult) {
 	m.inputErr = ""
 }
 
-func (m *modalState) openQuickInspectLoading(kind k8s.ResourceKind, ns, name string) {
-	m.kind = modalQuickInspect
-	m.targetKind = kind
-	m.targetNS = ns
-	m.targetName = name
-	id := name
-	if ns != "" {
-		id = ns + "/" + name
-	}
-	m.title = fmt.Sprintf("Quick Inspect [%s] %s", kind.DisplayName(), id)
-	m.quickDetail = nil
-	m.quickLoading = true
-	m.cursor = 0
-	m.inputErr = ""
-}
-
-func (m *modalState) setQuickInspectDetail(d *k8s.ResourceDetail) {
-	m.quickDetail = d
-	m.quickLoading = false
-	m.cursor = 0
-}
-
-func (m *modalState) selectedQuickRelation() *k8s.ResourceRef {
-	if m.quickDetail == nil || m.cursor < 0 || m.cursor >= len(m.quickDetail.Relations) {
-		return nil
-	}
-	r := m.quickDetail.Relations[m.cursor]
-	return &r
-}
-
 func (m *modalState) close() {
 	m.kind = modalNone
 	m.filter = ""
@@ -167,8 +133,6 @@ func (m *modalState) close() {
 	m.inputErr = ""
 	m.canIResult = nil
 	m.tokenResult = nil
-	m.quickDetail = nil
-	m.quickLoading = false
 }
 
 func (m *modalState) filteredOptions() []string {
@@ -336,107 +300,6 @@ func (m *modalState) render(termW, termH int) string {
 		if m.inputErr != "" {
 			b.WriteString("\n" + styleErr.Render(m.inputErr))
 		}
-		content = b.String()
-
-	case modalQuickInspect:
-		boxW = minInt(maxInt(termW-10, 66), 104)
-		innerW := boxW - 6
-		var b strings.Builder
-		b.WriteString(styleTitle.Render(m.title))
-		if m.quickDetail != nil {
-			b.WriteString("  " + healthStyle(m.quickDetail.Health).Render("● "+m.quickDetail.Status))
-		}
-		b.WriteString("\n" + styleMuted.Render(strings.Repeat("─", innerW)) + "\n")
-
-		if m.quickLoading {
-			b.WriteString(styleMuted.Render("Loading details (Containers, Command, Image, Relations)...\n"))
-		} else if m.quickDetail == nil {
-			b.WriteString(styleErr.Render("Failed to load resource details\n"))
-		} else {
-			d := m.quickDetail
-
-			// 1. Containers: Image & Command / Args
-			if len(d.Containers) > 0 {
-				b.WriteString(styleSubTitle.Render(fmt.Sprintf("Containers (%d) — Image & Command", len(d.Containers))) + "\n")
-				maxC := minInt(len(d.Containers), 6)
-				for i := 0; i < maxC; i++ {
-					c := d.Containers[i]
-					role := ""
-					if c.IsInit {
-						role = "[Init] "
-					}
-					st := c.State
-					if c.StateReason != "" {
-						st += "(" + c.StateReason + ")"
-					}
-					b.WriteString(fmt.Sprintf("  %s  %s\n",
-						healthStyle(c.Health).Render("● "+role+c.Name),
-						styleMuted.Render(st),
-					))
-					b.WriteString(fmt.Sprintf("    %s %s\n",
-						styleKeyHint.Render("Image:  "),
-						styleText.Render(padTrunc(c.Image, maxInt(innerW-14, 24))),
-					))
-					cmdStr := "(default entrypoint)"
-					if len(c.Command) > 0 {
-						cmdStr = strings.Join(c.Command, " ")
-					}
-					b.WriteString(fmt.Sprintf("    %s %s\n",
-						styleKeyHint.Render("Command:"),
-						styleText.Render(padTrunc(cmdStr, maxInt(innerW-14, 24))),
-					))
-					if len(c.Args) > 0 {
-						b.WriteString(fmt.Sprintf("    %s %s\n",
-							styleKeyHint.Render("Args:   "),
-							styleMuted.Render(padTrunc(strings.Join(c.Args, " "), maxInt(innerW-14, 24))),
-						))
-					}
-				}
-				if len(d.Containers) > maxC {
-					b.WriteString(styleMuted.Render(fmt.Sprintf("  ... +%d more containers (press d for full detail)\n", len(d.Containers)-maxC)))
-				}
-				b.WriteString("\n")
-			}
-
-			// 2. Relations (selectable with Up/Down, Enter to jump)
-			b.WriteString(styleSubTitle.Render(fmt.Sprintf("Relations (%d)", len(d.Relations))) + "\n")
-			if len(d.Relations) == 0 {
-				b.WriteString(styleMuted.Render("  No directly related resources\n"))
-			} else {
-				if m.cursor >= len(d.Relations) {
-					m.cursor = len(d.Relations) - 1
-				}
-				maxRel := minInt(maxInt(termH-20, 5), 10)
-				if len(d.Containers) == 0 {
-					maxRel = minInt(maxInt(termH-14, 8), 16)
-				}
-				start := 0
-				if m.cursor >= maxRel {
-					start = m.cursor - maxRel + 1
-				}
-				end := minInt(len(d.Relations), start+maxRel)
-				for i := start; i < end; i++ {
-					r := d.Relations[i]
-					target := r.Name
-					if r.Namespace != "" {
-						target = r.Namespace + "/" + r.Name
-					}
-					row := fmt.Sprintf("  %s %s %s %s",
-						padTrunc(r.Relation, 18),
-						padTrunc(string(r.Kind), 16),
-						padTrunc(target, 30),
-						padTrunc(r.Status, maxInt(innerW-69, 10)),
-					)
-					if i == m.cursor {
-						b.WriteString(styleSelectedRow.Render(padTrunc(row, innerW)) + "\n")
-					} else {
-						b.WriteString(healthStyle(r.Health).Render(padTrunc(row, innerW)) + "\n")
-					}
-				}
-			}
-		}
-
-		b.WriteString("\n" + styleMuted.Render("Space/Esc: Close | Up/Dn: Select Relation | Enter: Jump Relation | d: Detail | l: Logs | y: YAML"))
 		content = b.String()
 	}
 

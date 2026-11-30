@@ -29,6 +29,7 @@ type focusArea int
 
 const (
 	focusMain focusArea = iota
+	focusQuick
 	focusSidebar
 )
 
@@ -121,6 +122,7 @@ type App struct {
 	detail      detailView
 	logs        logView
 	yaml        yamlView
+	quick       quickPane
 	modal       modalState
 	overviewScr int
 
@@ -361,15 +363,16 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case detailLoadedMsg:
 		a.loading = false
 		if msg.err != nil {
-			if msg.quickInspect && a.modal.kind == modalQuickInspect {
-				a.modal.quickLoading = false
+			if msg.quickInspect && a.quick.open {
+				a.quick.loading = false
+				a.quick.rebuildContent(a.quick.lastWidth)
 			}
 			a.setToast("Detail load failed: "+msg.err.Error(), true)
 			return a, nil
 		}
 		if msg.quickInspect {
-			if a.modal.kind == modalQuickInspect {
-				a.modal.setQuickInspectDetail(msg.detail)
+			if msg.detail != nil && a.quick.matchesTarget(msg.detail.Kind, msg.detail.Namespace, msg.detail.Name) {
+				a.quick.setDetail(msg.detail)
 			}
 			return a, nil
 		}
@@ -559,10 +562,74 @@ func (a *App) cleanup() {
 	a.logs.stop()
 }
 
+func (a *App) mainSplitHeights(bodyH int) (topH, bottomH int) {
+	if !a.quick.open || a.activeKind == k8s.KindOverview || bodyH < 16 {
+		return bodyH, 0
+	}
+	bottomH = maxInt(bodyH*45/100, 9)
+	topH = bodyH - bottomH
+	if topH < 7 {
+		topH = 7
+		bottomH = maxInt(bodyH-topH, 6)
+	}
+	return topH, bottomH
+}
+
+func (a *App) syncQuickPaneCmd() tea.Cmd {
+	if !a.quick.open {
+		return nil
+	}
+	if a.activeKind == k8s.KindHealth {
+		f := a.health.selected()
+		if f == nil {
+			return nil
+		}
+		if a.quick.matchesTarget(f.Kind, f.Namespace, f.Name) {
+			return nil
+		}
+		a.quick.openFor(f.Kind, f.Namespace, f.Name)
+		return a.fetchDetailOptsCmd(f.Kind, f.Namespace, f.Name, false, true)
+	}
+	sel := a.table.selected()
+	if sel == nil {
+		return nil
+	}
+	if a.quick.matchesTarget(sel.Kind, sel.Namespace, sel.Name) {
+		return nil
+	}
+	a.quick.openFor(sel.Kind, sel.Namespace, sel.Name)
+	return a.fetchDetailOptsCmd(sel.Kind, sel.Namespace, sel.Name, false, true)
+}
+
+func (a *App) toggleQuickPane() tea.Cmd {
+	if a.quick.open {
+		a.quick.close()
+		if a.focus == focusQuick {
+			a.focus = focusMain
+		}
+		return nil
+	}
+	if a.activeKind == k8s.KindHealth {
+		f := a.health.selected()
+		if f == nil {
+			return nil
+		}
+		a.quick.openFor(f.Kind, f.Namespace, f.Name)
+		return a.fetchDetailOptsCmd(f.Kind, f.Namespace, f.Name, false, true)
+	}
+	sel := a.table.selected()
+	if sel == nil {
+		return nil
+	}
+	a.quick.openFor(sel.Kind, sel.Namespace, sel.Name)
+	return a.fetchDetailOptsCmd(sel.Kind, sel.Namespace, sel.Name, false, true)
+}
+
 func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	k := msg.String()
 	_, _, bodyH := a.mainPaneDims()
-	visRows := maxInt(bodyH-5, 4)
+	topH, _ := a.mainSplitHeights(bodyH)
+	visRows := maxInt(topH-5, 4)
 
 	switch k {
 	case "1":
@@ -585,17 +652,26 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, a.switchKind(k8s.KindServiceAccounts)
 	case "[":
 		a.sidebar.collapsed = !a.sidebar.collapsed
-		if a.sidebar.collapsed {
+		if a.sidebar.collapsed && a.focus == focusSidebar {
 			a.focus = focusMain
 		}
 		return a, nil
 	case "tab":
-		if !a.sidebar.collapsed {
-			if a.focus == focusMain {
+		switch a.focus {
+		case focusMain:
+			if a.quick.open && a.activeKind != k8s.KindOverview {
+				a.focus = focusQuick
+			} else if !a.sidebar.collapsed {
+				a.focus = focusSidebar
+			}
+		case focusQuick:
+			if !a.sidebar.collapsed {
 				a.focus = focusSidebar
 			} else {
 				a.focus = focusMain
 			}
+		default:
+			a.focus = focusMain
 		}
 		return a, nil
 	case "left", "h":
@@ -619,6 +695,49 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		a.loading = true
 		a.setToast("Refreshing cluster data...", false)
 		return a, tea.Batch(a.fetchSnapshotCmd(), a.fetchListCmd(a.activeKind), a.fetchNamespacesCmd())
+	}
+
+	if a.focus == focusQuick {
+		switch k {
+		case " ", "esc":
+			a.quick.close()
+			a.focus = focusMain
+			return a, nil
+		case "g":
+			a.quick.vp.GotoTop()
+			return a, nil
+		case "G":
+			a.quick.vp.GotoBottom()
+			return a, nil
+		case "d", "enter":
+			if d := a.quick.detail; d != nil {
+				var findings []diag.Finding
+				if a.report != nil {
+					findings = a.report.Findings
+				}
+				a.prevMode = modeMain
+				a.mode = modeDetail
+				a.detail.setDetail(d, findings)
+			}
+			return a, nil
+		case "l":
+			if d := a.quick.detail; d != nil && d.Kind.SupportsLogs() {
+				return a, a.fetchContainersCmd(d.Kind, d.Namespace, d.Name, false)
+			}
+			return a, nil
+		case "y":
+			if d := a.quick.detail; d != nil {
+				a.prevMode = modeMain
+				a.mode = modeYAML
+				a.yaml.setObject(d.Kind, d.Namespace, d.Name, d.RawObject)
+				a.yaml.resize(a.width, maxInt(a.height-3, 8))
+			}
+			return a, nil
+		default:
+			var cmd tea.Cmd
+			a.quick.vp, cmd = a.quick.vp.Update(msg)
+			return a, cmd
+		}
 	}
 
 	if a.focus == focusSidebar {
@@ -653,14 +772,18 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if a.activeKind == k8s.KindHealth {
 		switch k {
 		case "up", "k":
-			a.health.move(-1, maxInt(bodyH-11, 3))
+			a.health.move(-1, maxInt(topH-11, 3))
+			return a, a.syncQuickPaneCmd()
 		case "down", "j":
-			a.health.move(1, maxInt(bodyH-11, 3))
+			a.health.move(1, maxInt(topH-11, 3))
+			return a, a.syncQuickPaneCmd()
 		case " ":
-			if f := a.health.selected(); f != nil {
-				a.modal.openQuickInspectLoading(f.Kind, f.Namespace, f.Name)
-				return a, a.fetchDetailOptsCmd(f.Kind, f.Namespace, f.Name, false, true)
+			return a, a.toggleQuickPane()
+		case "esc":
+			if a.quick.open {
+				a.quick.close()
 			}
+			return a, nil
 		case "enter", "d":
 			if f := a.health.selected(); f != nil {
 				a.loading = true
@@ -679,18 +802,24 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch k {
 	case "up", "k":
 		a.table.move(-1, visRows)
+		return a, a.syncQuickPaneCmd()
 	case "down", "j":
 		a.table.move(1, visRows)
+		return a, a.syncQuickPaneCmd()
 	case "pgup", "ctrl+u":
 		a.table.move(-visRows/2, visRows)
+		return a, a.syncQuickPaneCmd()
 	case "pgdown":
 		a.table.move(visRows/2, visRows)
+		return a, a.syncQuickPaneCmd()
 	case "ctrl+d":
 		return a.promptDeleteSelected()
 	case "g":
 		a.table.gotoTop()
+		return a, a.syncQuickPaneCmd()
 	case "G":
 		a.table.gotoBottom(visRows)
+		return a, a.syncQuickPaneCmd()
 	case "S":
 		if lbl := a.table.cycleSortCol(); lbl != "" {
 			a.setToast("Sorted by "+lbl, false)
@@ -706,15 +835,14 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.table.search = ""
 			a.table.abnormalOnly = false
 			a.table.applyFilter()
+		} else if a.quick.open {
+			a.quick.close()
 		}
 	case "!":
 		a.table.abnormalOnly = !a.table.abnormalOnly
 		a.table.applyFilter()
 	case " ":
-		if sel := a.table.selected(); sel != nil {
-			a.modal.openQuickInspectLoading(sel.Kind, sel.Namespace, sel.Name)
-			return a, a.fetchDetailOptsCmd(sel.Kind, sel.Namespace, sel.Name, false, true)
-		}
+		return a, a.toggleQuickPane()
 	case "enter", "d":
 		if sel := a.table.selected(); sel != nil {
 			a.loading = true
@@ -861,6 +989,10 @@ func (a *App) switchKind(kind k8s.ResourceKind) tea.Cmd {
 	}
 	a.activeKind = kind
 	a.sidebar.selectKind(kind)
+	a.quick.close()
+	if a.focus == focusQuick {
+		a.focus = focusMain
+	}
 	a.table.search = ""
 	a.table.searching = false
 	a.table.abnormalOnly = false
@@ -1411,55 +1543,6 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return a, nil
-
-	case modalQuickInspect:
-		switch k {
-		case " ", "esc", "q":
-			a.modal.close()
-		case "up", "k":
-			if a.modal.cursor > 0 {
-				a.modal.cursor--
-			}
-		case "down", "j":
-			if a.modal.quickDetail != nil && a.modal.cursor < len(a.modal.quickDetail.Relations)-1 {
-				a.modal.cursor++
-			}
-		case "enter":
-			if rel := a.modal.selectedQuickRelation(); rel != nil {
-				a.modal.close()
-				a.loading = true
-				return a, a.fetchDetailCmd(rel.Kind, rel.Namespace, rel.Name, false)
-			}
-		case "d":
-			if d := a.modal.quickDetail; d != nil {
-				a.modal.close()
-				var findings []diag.Finding
-				if a.report != nil {
-					findings = a.report.Findings
-				}
-				a.prevMode = modeMain
-				a.mode = modeDetail
-				a.detail.setDetail(d, findings)
-			}
-		case "l":
-			if d := a.modal.quickDetail; d != nil {
-				if !d.Kind.SupportsLogs() {
-					a.setToast("Logs are supported for Pods, Deployments, StatefulSets, and DaemonSets", true)
-					return a, nil
-				}
-				a.modal.close()
-				return a, a.fetchContainersCmd(d.Kind, d.Namespace, d.Name, false)
-			}
-		case "y":
-			if d := a.modal.quickDetail; d != nil {
-				a.modal.close()
-				a.prevMode = modeMain
-				a.mode = modeYAML
-				a.yaml.setObject(d.Kind, d.Namespace, d.Name, d.RawObject)
-				a.yaml.resize(a.width, maxInt(a.height-3, 8))
-			}
-		}
-		return a, nil
 	}
 	return a, nil
 }
@@ -1596,14 +1679,19 @@ func (a *App) View() string {
 	case modeDetail:
 		body = a.detail.render(a.width, bodyH, readOnly)
 	default:
+		topH, bottomH := a.mainSplitHeights(bodyH)
 		var mainPanel string
 		switch a.activeKind {
 		case k8s.KindOverview:
 			mainPanel = renderOverview(mainW, bodyH, a.focus == focusMain, a.snapshot, a.report, a.overviewScr)
 		case k8s.KindHealth:
-			mainPanel = a.health.render(mainW, bodyH, a.focus == focusMain)
+			mainPanel = a.health.render(mainW, topH, a.focus == focusMain)
 		default:
-			mainPanel = a.table.render(mainW, bodyH, a.focus == focusMain, a.activeKind, a.namespace)
+			mainPanel = a.table.render(mainW, topH, a.focus == focusMain, a.activeKind, a.namespace)
+		}
+		if bottomH > 0 {
+			quickPanel := a.quick.render(mainW, bottomH, a.focus == focusQuick)
+			mainPanel = lipgloss.JoinVertical(lipgloss.Left, mainPanel, quickPanel)
 		}
 		if sideW > 0 {
 			issues := 0

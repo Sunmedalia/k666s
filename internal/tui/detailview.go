@@ -238,10 +238,14 @@ func (dv *detailView) buildSummaryOrEventsContent(width int) string {
 			}
 			b.WriteString("\n")
 			if len(c.Command) > 0 {
-				b.WriteString("     " + styleMuted.Render("Command: ") + styleText.Render(strings.Join(c.Command, " ")) + "\n")
+				for _, line := range wrapLabeledField("     Command: ", formatShellSlice(c.Command), width, styleMuted, styleText) {
+					b.WriteString(line + "\n")
+				}
 			}
 			if len(c.Args) > 0 {
-				b.WriteString("     " + styleMuted.Render("Args:    ") + styleText.Render(strings.Join(c.Args, " ")) + "\n")
+				for _, line := range wrapLabeledField("     Args:    ", formatShellSlice(c.Args), width, styleMuted, styleText) {
+					b.WriteString(line + "\n")
+				}
 			}
 			if c.StateMessage != "" {
 				b.WriteString("     " + styleWarn.Render("Message: "+c.StateMessage) + "\n")
