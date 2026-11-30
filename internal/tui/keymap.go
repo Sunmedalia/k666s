@@ -89,6 +89,7 @@ func hintsForContext(mode viewMode, kind k8s.ResourceKind, detailTab detailTabKi
 		if kind == k8s.KindHealth {
 			return []keyPair{
 				{"Up/Dn", "Select"},
+				{"Space", "QuickInfo"},
 				{"Enter", "Details"},
 				{"l", "Logs"},
 				{"n", "Namespace"},
@@ -110,6 +111,7 @@ func hintsForContext(mode viewMode, kind k8s.ResourceKind, detailTab detailTabKi
 			}
 		}
 		h := []keyPair{
+			{"Space", "QuickInfo"},
 			{"Enter", "Details"},
 		}
 		if kind.SupportsLogs() {
@@ -163,6 +165,7 @@ TABLE FILTERING & SORTING
   !               Toggle abnormal-only resources
   S               Cycle sort column (shown as ▲ / ▼ in table header)
   O               Toggle sort order (Ascending ▲ / Descending ▼)
+  Space           Quick Inspect popup (Relations, Image, Command & Args)
   Enter / d       Open structured detail inspector
   l / y           Jump straight to Logs / Highlighted YAML
 

@@ -48,9 +48,10 @@ type listLoadedMsg struct {
 }
 
 type detailLoadedMsg struct {
-	detail *k8s.ResourceDetail
-	toYAML bool
-	err    error
+	detail       *k8s.ResourceDetail
+	toYAML       bool
+	quickInspect bool
+	err          error
 }
 
 type namespacesLoadedMsg struct {
@@ -221,6 +222,10 @@ func (a *App) fetchNamespacesCmd() tea.Cmd {
 }
 
 func (a *App) fetchDetailCmd(kind k8s.ResourceKind, ns, name string, toYAML bool) tea.Cmd {
+	return a.fetchDetailOptsCmd(kind, ns, name, toYAML, false)
+}
+
+func (a *App) fetchDetailOptsCmd(kind k8s.ResourceKind, ns, name string, toYAML, quickInspect bool) tea.Cmd {
 	if a.client == nil {
 		return nil
 	}
@@ -228,7 +233,7 @@ func (a *App) fetchDetailCmd(kind k8s.ResourceKind, ns, name string, toYAML bool
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		d, err := a.client.GetDetail(ctx, kind, ns, name)
-		return detailLoadedMsg{detail: d, toYAML: toYAML, err: err}
+		return detailLoadedMsg{detail: d, toYAML: toYAML, quickInspect: quickInspect, err: err}
 	}
 }
 
@@ -356,7 +361,16 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case detailLoadedMsg:
 		a.loading = false
 		if msg.err != nil {
+			if msg.quickInspect && a.modal.kind == modalQuickInspect {
+				a.modal.quickLoading = false
+			}
 			a.setToast("Detail load failed: "+msg.err.Error(), true)
+			return a, nil
+		}
+		if msg.quickInspect {
+			if a.modal.kind == modalQuickInspect {
+				a.modal.setQuickInspectDetail(msg.detail)
+			}
 			return a, nil
 		}
 		if msg.toYAML {
@@ -642,6 +656,11 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.health.move(-1, maxInt(bodyH-11, 3))
 		case "down", "j":
 			a.health.move(1, maxInt(bodyH-11, 3))
+		case " ":
+			if f := a.health.selected(); f != nil {
+				a.modal.openQuickInspectLoading(f.Kind, f.Namespace, f.Name)
+				return a, a.fetchDetailOptsCmd(f.Kind, f.Namespace, f.Name, false, true)
+			}
 		case "enter", "d":
 			if f := a.health.selected(); f != nil {
 				a.loading = true
@@ -691,6 +710,11 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "!":
 		a.table.abnormalOnly = !a.table.abnormalOnly
 		a.table.applyFilter()
+	case " ":
+		if sel := a.table.selected(); sel != nil {
+			a.modal.openQuickInspectLoading(sel.Kind, sel.Namespace, sel.Name)
+			return a, a.fetchDetailOptsCmd(sel.Kind, sel.Namespace, sel.Name, false, true)
+		}
 	case "enter", "d":
 		if sel := a.table.selected(); sel != nil {
 			a.loading = true
@@ -1384,6 +1408,55 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				}
 				a.modal.close()
 				a.setToast("Exported kubeconfig -> ./"+fname, false)
+			}
+		}
+		return a, nil
+
+	case modalQuickInspect:
+		switch k {
+		case " ", "esc", "q":
+			a.modal.close()
+		case "up", "k":
+			if a.modal.cursor > 0 {
+				a.modal.cursor--
+			}
+		case "down", "j":
+			if a.modal.quickDetail != nil && a.modal.cursor < len(a.modal.quickDetail.Relations)-1 {
+				a.modal.cursor++
+			}
+		case "enter":
+			if rel := a.modal.selectedQuickRelation(); rel != nil {
+				a.modal.close()
+				a.loading = true
+				return a, a.fetchDetailCmd(rel.Kind, rel.Namespace, rel.Name, false)
+			}
+		case "d":
+			if d := a.modal.quickDetail; d != nil {
+				a.modal.close()
+				var findings []diag.Finding
+				if a.report != nil {
+					findings = a.report.Findings
+				}
+				a.prevMode = modeMain
+				a.mode = modeDetail
+				a.detail.setDetail(d, findings)
+			}
+		case "l":
+			if d := a.modal.quickDetail; d != nil {
+				if !d.Kind.SupportsLogs() {
+					a.setToast("Logs are supported for Pods, Deployments, StatefulSets, and DaemonSets", true)
+					return a, nil
+				}
+				a.modal.close()
+				return a, a.fetchContainersCmd(d.Kind, d.Namespace, d.Name, false)
+			}
+		case "y":
+			if d := a.modal.quickDetail; d != nil {
+				a.modal.close()
+				a.prevMode = modeMain
+				a.mode = modeYAML
+				a.yaml.setObject(d.Kind, d.Namespace, d.Name, d.RawObject)
+				a.yaml.resize(a.width, maxInt(a.height-3, 8))
 			}
 		}
 		return a, nil

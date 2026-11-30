@@ -237,6 +237,12 @@ func (dv *detailView) buildSummaryOrEventsContent(width int) string {
 				b.WriteString("   " + styleErr.Render(fmt.Sprintf("LastTermination: %s (Exit %d)", c.LastReason, c.LastExitCode)))
 			}
 			b.WriteString("\n")
+			if len(c.Command) > 0 {
+				b.WriteString("     " + styleMuted.Render("Command: ") + styleText.Render(strings.Join(c.Command, " ")) + "\n")
+			}
+			if len(c.Args) > 0 {
+				b.WriteString("     " + styleMuted.Render("Args:    ") + styleText.Render(strings.Join(c.Args, " ")) + "\n")
+			}
 			if c.StateMessage != "" {
 				b.WriteString("     " + styleWarn.Render("Message: "+c.StateMessage) + "\n")
 			}

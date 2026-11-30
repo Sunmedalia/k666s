@@ -318,3 +318,55 @@ func TestLogPaginationAndHighlightOnlySearch(t *testing.T) {
 		t.Errorf("log view missing expected PAGE or HIGHLIGHT indicators")
 	}
 }
+
+func TestSpaceQuickInspectModal(t *testing.T) {
+	app := NewApp(nil, "all", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	app.Update(listLoadedMsg{kind: k8s.KindPods, list: samplePodList()})
+
+	// Press Space on selected pod -> opens modalQuickInspect
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	if app.modal.kind != modalQuickInspect {
+		t.Fatalf("expected modalQuickInspect after pressing Space, got %v", app.modal.kind)
+	}
+
+	// Simulate async detail load with Image, Command, Args, and Relations
+	app.Update(detailLoadedMsg{
+		quickInspect: true,
+		detail: &k8s.ResourceDetail{
+			Kind:      k8s.KindPods,
+			Namespace: "kube-system",
+			Name:      "coredns-1",
+			Status:    "Running",
+			Health:    k8s.HealthOK,
+			Containers: []k8s.ContainerInfo{
+				{
+					Name:    "coredns",
+					Image:   "registry.aliyuncs.com/google_containers/coredns:v1.10.1",
+					Command: []string{"/coredns"},
+					Args:    []string{"-conf", "/etc/coredns/Corefile"},
+					State:   "Running",
+					Health:  k8s.HealthOK,
+				},
+			},
+			Relations: []k8s.ResourceRef{
+				{Relation: "Node", Kind: k8s.KindNodes, Name: "k8s-node1", Status: "192.168.1.10"},
+				{Relation: "Owner Deployment", Kind: k8s.KindDeployments, Namespace: "kube-system", Name: "coredns"},
+			},
+		},
+	})
+
+	qv := app.View()
+	assertNoCJK(t, qv)
+	for _, want := range []string{"Quick Inspect", "coredns:v1.10.1", "/coredns", "-conf /etc/coredns/Corefile", "Relations (2)", "k8s-node1", "Owner Deployment"} {
+		if !strings.Contains(qv, want) {
+			t.Errorf("Quick Inspect view missing %q", want)
+		}
+	}
+
+	// Press Space again -> closes quick inspect modal cleanly
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	if app.modal.kind != modalNone {
+		t.Fatalf("expected Space to close modalQuickInspect, got %v", app.modal.kind)
+	}
+}

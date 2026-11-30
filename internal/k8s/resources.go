@@ -1238,6 +1238,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 			}
 		}
 		detail.RawObject = dep
+		detail.Containers = extractTemplateContainers(dep.Spec.Template.Spec)
 		detail.Sections = []DetailSection{
 			{
 				Title: "General Info",
@@ -1271,6 +1272,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 			detail.Health = HealthWarn
 		}
 		detail.RawObject = sts
+		detail.Containers = extractTemplateContainers(sts.Spec.Template.Spec)
 		detail.Sections = []DetailSection{
 			{
 				Title: "General Info",
@@ -1299,6 +1301,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 			detail.Health = HealthWarn
 		}
 		detail.RawObject = ds
+		detail.Containers = extractTemplateContainers(ds.Spec.Template.Spec)
 		detail.Sections = []DetailSection{
 			{
 				Title: "General Info",
@@ -1323,6 +1326,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 			return nil, err
 		}
 		detail.RawObject = job
+		detail.Containers = extractTemplateContainers(job.Spec.Template.Spec)
 		detail.Sections = []DetailSection{
 			{
 				Title: "General Info",
@@ -1344,6 +1348,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 			return nil, err
 		}
 		detail.RawObject = cj
+		detail.Containers = extractTemplateContainers(cj.Spec.JobTemplate.Spec.Template.Spec)
 		detail.Sections = []DetailSection{
 			{
 				Title: "General Info",
@@ -2093,6 +2098,8 @@ func extractPodContainers(pod *corev1.Pod) []ContainerInfo {
 		ci := ContainerInfo{
 			Name:       spec.Name,
 			Image:      spec.Image,
+			Command:    append([]string(nil), spec.Command...),
+			Args:       append([]string(nil), spec.Args...),
 			IsInit:     isInit,
 			Ready:      cs.Ready,
 			Restarts:   cs.RestartCount,
@@ -2139,6 +2146,36 @@ func extractPodContainers(pod *corev1.Pod) []ContainerInfo {
 		add(c, true)
 	}
 	for _, c := range pod.Spec.Containers {
+		add(c, false)
+	}
+	return out
+}
+
+func extractTemplateContainers(spec corev1.PodSpec) []ContainerInfo {
+	var out []ContainerInfo
+	add := func(c corev1.Container, isInit bool) {
+		ci := ContainerInfo{
+			Name:       c.Name,
+			Image:      c.Image,
+			Command:    append([]string(nil), c.Command...),
+			Args:       append([]string(nil), c.Args...),
+			IsInit:     isInit,
+			State:      "Template",
+			CPURequest: qtyOrDash(c.Resources.Requests, corev1.ResourceCPU),
+			CPULimit:   qtyOrDash(c.Resources.Limits, corev1.ResourceCPU),
+			MemRequest: qtyOrDash(c.Resources.Requests, corev1.ResourceMemory),
+			MemLimit:   qtyOrDash(c.Resources.Limits, corev1.ResourceMemory),
+			Health:     HealthOK,
+		}
+		for _, p := range c.Ports {
+			ci.Ports = append(ci.Ports, p.ContainerPort)
+		}
+		out = append(out, ci)
+	}
+	for _, c := range spec.InitContainers {
+		add(c, true)
+	}
+	for _, c := range spec.Containers {
 		add(c, false)
 	}
 	return out

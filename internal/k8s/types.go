@@ -183,22 +183,24 @@ type DetailSection struct {
 
 // ContainerInfo summarizes a container's runtime state, resources, and last termination.
 type ContainerInfo struct {
-	Name            string
-	Image           string
-	IsInit          bool
-	Ready           bool
-	State           string
-	StateReason     string
-	StateMessage    string
-	Restarts        int32
-	LastReason      string
-	LastExitCode    int32
-	CPURequest      string
-	CPULimit        string
-	MemRequest      string
-	MemLimit        string
-	Ports           []int32
-	Health          HealthLevel
+	Name         string
+	Image        string
+	Command      []string
+	Args         []string
+	IsInit       bool
+	Ready        bool
+	State        string
+	StateReason  string
+	StateMessage string
+	Restarts     int32
+	LastReason   string
+	LastExitCode int32
+	CPURequest   string
+	CPULimit     string
+	MemRequest   string
+	MemLimit     string
+	Ports        []int32
+	Health       HealthLevel
 }
 
 // ResourceRef points to a related Kubernetes object for one-click navigation.
