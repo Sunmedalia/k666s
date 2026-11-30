@@ -434,7 +434,7 @@ func (c *Client) listPods(ctx context.Context, ns string, allNS bool) (*Resource
 		TableColumn{Title: "RESTARTS", Weight: 9, Min: 8},
 		TableColumn{Title: "IP", Weight: 14, Min: 11},
 		TableColumn{Title: "NODE", Weight: 14, Min: 10},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 	if len(podMetrics) > 0 {
 		cols = append(cols, TableColumn{Title: "CPU/MEM", Weight: 14, Min: 12})
@@ -454,7 +454,7 @@ func (c *Client) listPods(ctx context.Context, ns string, allNS bool) (*Resource
 			fmt.Sprintf("%d", restarts),
 			emptyDash(p.Status.PodIP),
 			emptyDash(p.Spec.NodeName),
-			ShortAge(p.CreationTimestamp.Time),
+			FormatCreationTime(p.CreationTimestamp.Time),
 		)
 		if len(podMetrics) > 0 {
 			if pm, ok := podMetrics[p.Namespace+"/"+p.Name]; ok && pm.Available {
@@ -505,7 +505,7 @@ func (c *Client) listNodes(ctx context.Context) (*ResourceList, error) {
 		{Title: "VERSION", Weight: 11, Min: 9},
 		{Title: "INTERNAL-IP", Weight: 15, Min: 12},
 		{Title: "CPU/MEM", Weight: 18, Min: 14},
-		{Title: "AGE", Weight: 7, Min: 5},
+		{Title: "CREATED", Weight: 19, Min: 19},
 	}
 
 	items := make([]ResourceItem, 0, len(list.Items))
@@ -524,7 +524,7 @@ func (c *Client) listNodes(ctx context.Context) (*ResourceList, error) {
 			Name:       n.Name,
 			Status:     status,
 			Health:     health,
-			Cells:      []string{n.Name, status, roles, n.Status.NodeInfo.KubeletVersion, ip, resStr, ShortAge(n.CreationTimestamp.Time)},
+			Cells:      []string{n.Name, status, roles, n.Status.NodeInfo.KubeletVersion, ip, resStr, FormatCreationTime(n.CreationTimestamp.Time)},
 			SearchText: strings.ToLower(n.Name + " " + status + " " + roles + " " + ip),
 			CreatedAt:  n.CreationTimestamp.Time,
 		})
@@ -540,7 +540,7 @@ func buildDeploymentList(deps []appsv1.Deployment, allNS bool) *ResourceList {
 		TableColumn{Title: "UP-TO-DATE", Weight: 11, Min: 8},
 		TableColumn{Title: "AVAILABLE", Weight: 10, Min: 8},
 		TableColumn{Title: "IMAGES", Weight: 24, Min: 14},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 	items := make([]ResourceItem, 0, len(deps))
 	for _, d := range deps {
@@ -566,7 +566,7 @@ func buildDeploymentList(deps []appsv1.Deployment, allNS bool) *ResourceList {
 			fmt.Sprintf("%d", d.Status.UpdatedReplicas),
 			fmt.Sprintf("%d", d.Status.AvailableReplicas),
 			imgs,
-			ShortAge(d.CreationTimestamp.Time),
+			FormatCreationTime(d.CreationTimestamp.Time),
 		)
 		items = append(items, ResourceItem{
 			Kind:       KindDeployments,
@@ -589,7 +589,7 @@ func buildStatefulSetList(sets []appsv1.StatefulSet, allNS bool) *ResourceList {
 		TableColumn{Title: "READY", Weight: 9, Min: 7},
 		TableColumn{Title: "SERVICE", Weight: 18, Min: 10},
 		TableColumn{Title: "IMAGES", Weight: 24, Min: 14},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 	items := make([]ResourceItem, 0, len(sets))
 	for _, s := range sets {
@@ -611,7 +611,7 @@ func buildStatefulSetList(sets []appsv1.StatefulSet, allNS bool) *ResourceList {
 			fmt.Sprintf("%d/%d", s.Status.ReadyReplicas, desired),
 			emptyDash(s.Spec.ServiceName),
 			imgs,
-			ShortAge(s.CreationTimestamp.Time),
+			FormatCreationTime(s.CreationTimestamp.Time),
 		)
 		items = append(items, ResourceItem{
 			Kind:       KindStatefulSets,
@@ -635,7 +635,7 @@ func buildDaemonSetList(sets []appsv1.DaemonSet, allNS bool) *ResourceList {
 		TableColumn{Title: "READY", Weight: 8, Min: 6},
 		TableColumn{Title: "AVAILABLE", Weight: 10, Min: 8},
 		TableColumn{Title: "IMAGES", Weight: 26, Min: 14},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 	items := make([]ResourceItem, 0, len(sets))
 	for _, d := range sets {
@@ -654,7 +654,7 @@ func buildDaemonSetList(sets []appsv1.DaemonSet, allNS bool) *ResourceList {
 			fmt.Sprintf("%d", d.Status.NumberReady),
 			fmt.Sprintf("%d", d.Status.NumberAvailable),
 			imgs,
-			ShortAge(d.CreationTimestamp.Time),
+			FormatCreationTime(d.CreationTimestamp.Time),
 		)
 		items = append(items, ResourceItem{
 			Kind:       KindDaemonSets,
@@ -677,7 +677,7 @@ func buildJobList(jobs []batchv1.Job, allNS bool) *ResourceList {
 		TableColumn{Title: "COMPLETIONS", Weight: 12, Min: 10},
 		TableColumn{Title: "STATUS", Weight: 12, Min: 9},
 		TableColumn{Title: "DURATION", Weight: 10, Min: 8},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 	items := make([]ResourceItem, 0, len(jobs))
 	for _, j := range jobs {
@@ -706,7 +706,7 @@ func buildJobList(jobs []batchv1.Job, allNS bool) *ResourceList {
 			fmt.Sprintf("%d/%d", j.Status.Succeeded, comp),
 			status,
 			dur,
-			ShortAge(j.CreationTimestamp.Time),
+			FormatCreationTime(j.CreationTimestamp.Time),
 		)
 		items = append(items, ResourceItem{
 			Kind:       KindJobs,
@@ -730,7 +730,7 @@ func buildCronJobList(cjs []batchv1.CronJob, allNS bool) *ResourceList {
 		TableColumn{Title: "SUSPEND", Weight: 9, Min: 7},
 		TableColumn{Title: "ACTIVE", Weight: 8, Min: 6},
 		TableColumn{Title: "LAST-RUN", Weight: 10, Min: 8},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 	items := make([]ResourceItem, 0, len(cjs))
 	for _, cj := range cjs {
@@ -750,7 +750,7 @@ func buildCronJobList(cjs []batchv1.CronJob, allNS bool) *ResourceList {
 			fmt.Sprintf("%v", susp),
 			fmt.Sprintf("%d", len(cj.Status.Active)),
 			lastRun,
-			ShortAge(cj.CreationTimestamp.Time),
+			FormatCreationTime(cj.CreationTimestamp.Time),
 		)
 		items = append(items, ResourceItem{
 			Kind:       KindCronJobs,
@@ -783,7 +783,7 @@ func buildServiceList(svcs []corev1.Service, eps []corev1.Endpoints, allNS bool)
 		TableColumn{Title: "CLUSTER-IP", Weight: 15, Min: 12},
 		TableColumn{Title: "PORTS", Weight: 20, Min: 12},
 		TableColumn{Title: "ENDPOINTS", Weight: 10, Min: 9},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 	items := make([]ResourceItem, 0, len(svcs))
 	for _, s := range svcs {
@@ -802,7 +802,7 @@ func buildServiceList(svcs []corev1.Service, eps []corev1.Endpoints, allNS bool)
 			emptyDash(s.Spec.ClusterIP),
 			ports,
 			epStr,
-			ShortAge(s.CreationTimestamp.Time),
+			FormatCreationTime(s.CreationTimestamp.Time),
 		)
 		items = append(items, ResourceItem{
 			Kind:       KindServices,
@@ -825,7 +825,7 @@ func buildIngressList(ings []networkingv1.Ingress, allNS bool) *ResourceList {
 		TableColumn{Title: "CLASS", Weight: 12, Min: 8},
 		TableColumn{Title: "HOSTS", Weight: 26, Min: 14},
 		TableColumn{Title: "ADDRESS", Weight: 16, Min: 10},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 	items := make([]ResourceItem, 0, len(ings))
 	for _, ing := range ings {
@@ -851,7 +851,7 @@ func buildIngressList(ings []networkingv1.Ingress, allNS bool) *ResourceList {
 		}
 		hostStr := emptyDash(strings.Join(hosts, ","))
 		addrStr := emptyDash(strings.Join(addrs, ","))
-		cells := withNS(allNS, ing.Namespace, ing.Name, cls, hostStr, addrStr, ShortAge(ing.CreationTimestamp.Time))
+		cells := withNS(allNS, ing.Namespace, ing.Name, cls, hostStr, addrStr, FormatCreationTime(ing.CreationTimestamp.Time))
 		items = append(items, ResourceItem{
 			Kind:       KindIngresses,
 			Namespace:  ing.Namespace,
@@ -873,7 +873,7 @@ func buildEndpointsList(eps []corev1.Endpoints, allNS bool) *ResourceList {
 		TableColumn{Title: "READY", Weight: 8, Min: 6},
 		TableColumn{Title: "NOT-READY", Weight: 10, Min: 9},
 		TableColumn{Title: "ADDRESSES", Weight: 32, Min: 16},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 	items := make([]ResourceItem, 0, len(eps))
 	for _, ep := range eps {
@@ -885,7 +885,7 @@ func buildEndpointsList(eps []corev1.Endpoints, allNS bool) *ResourceList {
 			status = "Empty"
 		}
 		addrStr := emptyDash(strings.Join(addrs, ", "))
-		cells := withNS(allNS, ep.Namespace, ep.Name, fmt.Sprintf("%d", ready), fmt.Sprintf("%d", notReady), addrStr, ShortAge(ep.CreationTimestamp.Time))
+		cells := withNS(allNS, ep.Namespace, ep.Name, fmt.Sprintf("%d", ready), fmt.Sprintf("%d", notReady), addrStr, FormatCreationTime(ep.CreationTimestamp.Time))
 		items = append(items, ResourceItem{
 			Kind:       KindEndpoints,
 			Namespace:  ep.Namespace,
@@ -906,7 +906,7 @@ func buildNetPolList(nps []networkingv1.NetworkPolicy, allNS bool) *ResourceList
 		TableColumn{Title: "NAME", Weight: 26, Min: 16},
 		TableColumn{Title: "POD-SELECTOR", Weight: 28, Min: 14},
 		TableColumn{Title: "POLICY-TYPES", Weight: 18, Min: 12},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 	items := make([]ResourceItem, 0, len(nps))
 	for _, np := range nps {
@@ -915,7 +915,7 @@ func buildNetPolList(nps []networkingv1.NetworkPolicy, allNS bool) *ResourceList
 		for _, pt := range np.Spec.PolicyTypes {
 			pts = append(pts, string(pt))
 		}
-		cells := withNS(allNS, np.Namespace, np.Name, sel, emptyDash(strings.Join(pts, ",")), ShortAge(np.CreationTimestamp.Time))
+		cells := withNS(allNS, np.Namespace, np.Name, sel, emptyDash(strings.Join(pts, ",")), FormatCreationTime(np.CreationTimestamp.Time))
 		items = append(items, ResourceItem{
 			Kind:       KindNetworkPolicies,
 			Namespace:  np.Namespace,
@@ -936,7 +936,7 @@ func buildConfigMapList(cms []corev1.ConfigMap, allNS bool) *ResourceList {
 		TableColumn{Title: "NAME", Weight: 34, Min: 18},
 		TableColumn{Title: "KEYS", Weight: 8, Min: 6},
 		TableColumn{Title: "KEY-PREVIEW", Weight: 32, Min: 16},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 	items := make([]ResourceItem, 0, len(cms))
 	for _, cm := range cms {
@@ -949,7 +949,7 @@ func buildConfigMapList(cms []corev1.ConfigMap, allNS bool) *ResourceList {
 		}
 		sort.Strings(keys)
 		preview := emptyDash(strings.Join(keys, ", "))
-		cells := withNS(allNS, cm.Namespace, cm.Name, fmt.Sprintf("%d", len(keys)), preview, ShortAge(cm.CreationTimestamp.Time))
+		cells := withNS(allNS, cm.Namespace, cm.Name, fmt.Sprintf("%d", len(keys)), preview, FormatCreationTime(cm.CreationTimestamp.Time))
 		items = append(items, ResourceItem{
 			Kind:       KindConfigMaps,
 			Namespace:  cm.Namespace,
@@ -970,11 +970,11 @@ func buildSecretList(secs []corev1.Secret, allNS bool) *ResourceList {
 		TableColumn{Title: "NAME", Weight: 32, Min: 18},
 		TableColumn{Title: "TYPE", Weight: 28, Min: 16},
 		TableColumn{Title: "KEYS", Weight: 8, Min: 6},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 	items := make([]ResourceItem, 0, len(secs))
 	for _, s := range secs {
-		cells := withNS(allNS, s.Namespace, s.Name, string(s.Type), fmt.Sprintf("%d", len(s.Data)), ShortAge(s.CreationTimestamp.Time))
+		cells := withNS(allNS, s.Namespace, s.Name, string(s.Type), fmt.Sprintf("%d", len(s.Data)), FormatCreationTime(s.CreationTimestamp.Time))
 		items = append(items, ResourceItem{
 			Kind:       KindSecrets,
 			Namespace:  s.Namespace,
@@ -997,7 +997,7 @@ func buildPVCList(pvcs []corev1.PersistentVolumeClaim, allNS bool) *ResourceList
 		TableColumn{Title: "VOLUME", Weight: 22, Min: 12},
 		TableColumn{Title: "CAPACITY", Weight: 10, Min: 8},
 		TableColumn{Title: "STORAGECLASS", Weight: 14, Min: 10},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 	items := make([]ResourceItem, 0, len(pvcs))
 	for _, pvc := range pvcs {
@@ -1016,7 +1016,7 @@ func buildPVCList(pvcs []corev1.PersistentVolumeClaim, allNS bool) *ResourceList
 		if pvc.Spec.StorageClassName != nil {
 			sc = *pvc.Spec.StorageClassName
 		}
-		cells := withNS(allNS, pvc.Namespace, pvc.Name, status, emptyDash(pvc.Spec.VolumeName), capStr, sc, ShortAge(pvc.CreationTimestamp.Time))
+		cells := withNS(allNS, pvc.Namespace, pvc.Name, status, emptyDash(pvc.Spec.VolumeName), capStr, sc, FormatCreationTime(pvc.CreationTimestamp.Time))
 		items = append(items, ResourceItem{
 			Kind:       KindPVCs,
 			Namespace:  pvc.Namespace,
@@ -1039,7 +1039,7 @@ func buildPVList(pvs []corev1.PersistentVolume) *ResourceList {
 		{Title: "STATUS", Weight: 10, Min: 8},
 		{Title: "CLAIM", Weight: 24, Min: 14},
 		{Title: "STORAGECLASS", Weight: 14, Min: 10},
-		{Title: "AGE", Weight: 7, Min: 5},
+		{Title: "CREATED", Weight: 19, Min: 19},
 	}
 	items := make([]ResourceItem, 0, len(pvs))
 	for _, pv := range pvs {
@@ -1063,7 +1063,7 @@ func buildPVList(pvs []corev1.PersistentVolume) *ResourceList {
 			Name:       pv.Name,
 			Status:     status,
 			Health:     health,
-			Cells:      []string{pv.Name, capStr, status, claim, emptyDash(pv.Spec.StorageClassName), ShortAge(pv.CreationTimestamp.Time)},
+			Cells:      []string{pv.Name, capStr, status, claim, emptyDash(pv.Spec.StorageClassName), FormatCreationTime(pv.CreationTimestamp.Time)},
 			SearchText: strings.ToLower(pv.Name + " " + status + " " + claim),
 			CreatedAt:  pv.CreationTimestamp.Time,
 		})
@@ -1078,7 +1078,7 @@ func buildStorageClassList(scs []storagev1.StorageClass) *ResourceList {
 		{Title: "PROVISIONER", Weight: 30, Min: 18},
 		{Title: "RECLAIM", Weight: 12, Min: 8},
 		{Title: "BINDING-MODE", Weight: 18, Min: 12},
-		{Title: "AGE", Weight: 7, Min: 5},
+		{Title: "CREATED", Weight: 19, Min: 19},
 	}
 	items := make([]ResourceItem, 0, len(scs))
 	for _, sc := range scs {
@@ -1095,7 +1095,7 @@ func buildStorageClassList(scs []storagev1.StorageClass) *ResourceList {
 			Name:       sc.Name,
 			Status:     "Ready",
 			Health:     HealthOK,
-			Cells:      []string{sc.Name, sc.Provisioner, reclaim, mode, ShortAge(sc.CreationTimestamp.Time)},
+			Cells:      []string{sc.Name, sc.Provisioner, reclaim, mode, FormatCreationTime(sc.CreationTimestamp.Time)},
 			SearchText: strings.ToLower(sc.Name + " " + sc.Provisioner),
 			CreatedAt:  sc.CreationTimestamp.Time,
 		})
@@ -1108,7 +1108,7 @@ func buildNamespaceList(nss []corev1.Namespace) *ResourceList {
 	cols := []TableColumn{
 		{Title: "NAME", Weight: 34, Min: 18},
 		{Title: "STATUS", Weight: 14, Min: 10},
-		{Title: "AGE", Weight: 10, Min: 6},
+		{Title: "CREATED", Weight: 19, Min: 19},
 	}
 	items := make([]ResourceItem, 0, len(nss))
 	for _, ns := range nss {
@@ -1122,7 +1122,7 @@ func buildNamespaceList(nss []corev1.Namespace) *ResourceList {
 			Name:       ns.Name,
 			Status:     status,
 			Health:     health,
-			Cells:      []string{ns.Name, status, ShortAge(ns.CreationTimestamp.Time)},
+			Cells:      []string{ns.Name, status, FormatCreationTime(ns.CreationTimestamp.Time)},
 			SearchText: strings.ToLower(ns.Name + " " + status),
 			CreatedAt:  ns.CreationTimestamp.Time,
 		})
@@ -1134,7 +1134,7 @@ func buildNamespaceList(nss []corev1.Namespace) *ResourceList {
 func buildEventList(events []corev1.Event, allNS bool) *ResourceList {
 	sortEventsDesc(events)
 	cols := nsCols(allNS,
-		TableColumn{Title: "LAST-SEEN", Weight: 9, Min: 8},
+		TableColumn{Title: "LAST-SEEN", Weight: 19, Min: 19},
 		TableColumn{Title: "TYPE", Weight: 8, Min: 7},
 		TableColumn{Title: "REASON", Weight: 18, Min: 12},
 		TableColumn{Title: "OBJECT", Weight: 24, Min: 14},
@@ -1156,7 +1156,7 @@ func buildEventList(events []corev1.Event, allNS bool) *ResourceList {
 		if cnt == 0 {
 			cnt = 1
 		}
-		cells := withNS(allNS, ev.Namespace, ShortAge(t), ev.Type, ev.Reason, obj, fmt.Sprintf("%d", cnt), strings.ReplaceAll(ev.Message, "\n", " "))
+		cells := withNS(allNS, ev.Namespace, FormatCreationTime(t), ev.Type, ev.Reason, obj, fmt.Sprintf("%d", cnt), strings.ReplaceAll(ev.Message, "\n", " "))
 		items = append(items, ResourceItem{
 			Kind:       KindEvents,
 			Namespace:  ev.Namespace,
@@ -2366,6 +2366,14 @@ func maxInt32(a, b int32) int32 {
 		return a
 	}
 	return b
+}
+
+// FormatCreationTime formats creationTimestamp cleanly as YYYY-MM-DD HH:MM:SS for tables.
+func FormatCreationTime(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.Local().Format("2006-01-02 15:04:05")
 }
 
 // ShortAge formats elapsed time since t concisely.

@@ -22,6 +22,7 @@ func samplePodList() *k8s.ResourceList {
 			{Title: "READY", Weight: 8, Min: 6},
 			{Title: "STATUS", Weight: 16, Min: 10},
 			{Title: "RESTARTS", Weight: 9, Min: 8},
+			{Title: "CREATED", Weight: 19, Min: 19},
 		},
 		Items: []k8s.ResourceItem{
 			{
@@ -30,7 +31,7 @@ func samplePodList() *k8s.ResourceList {
 				Name:       "coredns-1",
 				Status:     "Running",
 				Health:     k8s.HealthOK,
-				Cells:      []string{"kube-system", "coredns-1", "1/1", "Running", "2"},
+				Cells:      []string{"kube-system", "coredns-1", "1/1", "Running", "2", now.Add(-2 * time.Hour).Format("2006-01-02 15:04:05")},
 				SearchText: "kube-system coredns-1 running",
 				CreatedAt:  now.Add(-2 * time.Hour),
 			},
@@ -40,7 +41,7 @@ func samplePodList() *k8s.ResourceList {
 				Name:       "payments-crash",
 				Status:     "CrashLoopBackOff",
 				Health:     k8s.HealthError,
-				Cells:      []string{"prod", "payments-crash", "0/1", "CrashLoopBackOff", "15"},
+				Cells:      []string{"prod", "payments-crash", "0/1", "CrashLoopBackOff", "15", now.Add(-10 * time.Minute).Format("2006-01-02 15:04:05")},
 				SearchText: "prod payments-crash crashloopbackoff",
 				CreatedAt:  now.Add(-10 * time.Minute),
 			},
@@ -98,6 +99,16 @@ func TestAppNavigationSearchSortAndAbnormalFilter(t *testing.T) {
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}})
 	if app.table.filtered[0].Name != "payments-crash" {
 		t.Fatalf("expected payments-crash (15 restarts) first in DESC, got %s", app.table.filtered[0].Name)
+	}
+	// Cycle sort col to CREATED (index 5): DESC means newest (payments-crash, -10m) first
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'S'}})
+	if app.table.sortCol != 5 || app.table.filtered[0].Name != "payments-crash" {
+		t.Fatalf("expected CREATED DESC newest first (payments-crash), got col=%d first=%s", app.table.sortCol, app.table.filtered[0].Name)
+	}
+	// Toggle back to ASC: oldest (coredns-1, -2h) first
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}})
+	if app.table.filtered[0].Name != "coredns-1" {
+		t.Fatalf("expected CREATED ASC oldest first (coredns-1), got %s", app.table.filtered[0].Name)
 	}
 
 	// Toggle abnormal-only (!)

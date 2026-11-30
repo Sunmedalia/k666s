@@ -133,12 +133,20 @@ func (tv *tableView) sortItems(items []k8s.ResourceItem) {
 }
 
 func compareItemsByCol(a, b k8s.ResourceItem, colIdx int, colTitle string) int {
-	// Timestamp-backed columns sort accurately by CreatedAt
-	if colTitle == "AGE" || colTitle == "LAST-SEEN" {
+	// Timestamp-backed columns sort accurately by CreatedAt (ASC = oldest -> newest)
+	if colTitle == "CREATED" || colTitle == "LAST-SEEN" {
 		if a.CreatedAt.Equal(b.CreatedAt) {
 			return 0
 		}
-		// Smaller age = newer CreatedAt; ASC age means youngest first (CreatedAt newer)
+		if a.CreatedAt.Before(b.CreatedAt) {
+			return -1
+		}
+		return 1
+	}
+	if colTitle == "AGE" {
+		if a.CreatedAt.Equal(b.CreatedAt) {
+			return 0
+		}
 		if a.CreatedAt.After(b.CreatedAt) {
 			return -1
 		}

@@ -59,7 +59,7 @@ func (c *Client) listServiceAccounts(ctx context.Context, ns string, allNS bool)
 		TableColumn{Title: "SECRETS", Weight: 9, Min: 7},
 		TableColumn{Title: "BINDINGS", Weight: 10, Min: 8},
 		TableColumn{Title: "PRIVILEGE", Weight: 16, Min: 10},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 
 	items := make([]ResourceItem, 0, len(sas.Items))
@@ -82,7 +82,7 @@ func (c *Client) listServiceAccounts(ctx context.Context, ns string, allNS bool)
 			fmt.Sprintf("%d", len(sa.Secrets)),
 			fmt.Sprintf("%d", cnt),
 			priv,
-			ShortAge(sa.CreationTimestamp.Time),
+			FormatCreationTime(sa.CreationTimestamp.Time),
 		)
 		items = append(items, ResourceItem{
 			Kind:       KindServiceAccounts,
@@ -104,7 +104,7 @@ func buildRoleList(roles []rbacv1.Role, allNS bool) *ResourceList {
 		TableColumn{Title: "NAME", Weight: 28, Min: 16},
 		TableColumn{Title: "RULES", Weight: 8, Min: 6},
 		TableColumn{Title: "SUMMARY", Weight: 36, Min: 18},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 	items := make([]ResourceItem, 0, len(roles))
 	for _, r := range roles {
@@ -115,7 +115,7 @@ func buildRoleList(roles []rbacv1.Role, allNS bool) *ResourceList {
 			health = HealthWarn
 			status = "HighPrivilege"
 		}
-		cells := withNS(allNS, r.Namespace, r.Name, fmt.Sprintf("%d", len(r.Rules)), summary, ShortAge(r.CreationTimestamp.Time))
+		cells := withNS(allNS, r.Namespace, r.Name, fmt.Sprintf("%d", len(r.Rules)), summary, FormatCreationTime(r.CreationTimestamp.Time))
 		items = append(items, ResourceItem{
 			Kind:       KindRoles,
 			Namespace:  r.Namespace,
@@ -136,7 +136,7 @@ func buildClusterRoleList(roles []rbacv1.ClusterRole) *ResourceList {
 		{Title: "NAME", Weight: 34, Min: 18},
 		{Title: "RULES", Weight: 8, Min: 6},
 		{Title: "SUMMARY", Weight: 36, Min: 18},
-		{Title: "AGE", Weight: 7, Min: 5},
+		{Title: "CREATED", Weight: 19, Min: 19},
 	}
 	items := make([]ResourceItem, 0, len(roles))
 	for _, r := range roles {
@@ -152,7 +152,7 @@ func buildClusterRoleList(roles []rbacv1.ClusterRole) *ResourceList {
 			Name:       r.Name,
 			Status:     status,
 			Health:     health,
-			Cells:      []string{r.Name, fmt.Sprintf("%d", len(r.Rules)), summary, ShortAge(r.CreationTimestamp.Time)},
+			Cells:      []string{r.Name, fmt.Sprintf("%d", len(r.Rules)), summary, FormatCreationTime(r.CreationTimestamp.Time)},
 			SearchText: strings.ToLower(r.Name + " " + summary),
 			CreatedAt:  r.CreationTimestamp.Time,
 		})
@@ -166,7 +166,7 @@ func buildRoleBindingList(rbs []rbacv1.RoleBinding, allNS bool) *ResourceList {
 		TableColumn{Title: "NAME", Weight: 26, Min: 14},
 		TableColumn{Title: "ROLE", Weight: 22, Min: 14},
 		TableColumn{Title: "SUBJECTS", Weight: 32, Min: 16},
-		TableColumn{Title: "AGE", Weight: 7, Min: 5},
+		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 	items := make([]ResourceItem, 0, len(rbs))
 	for _, rb := range rbs {
@@ -178,7 +178,7 @@ func buildRoleBindingList(rbs []rbacv1.RoleBinding, allNS bool) *ResourceList {
 			health = HealthWarn
 			status = "NoSubjects"
 		}
-		cells := withNS(allNS, rb.Namespace, rb.Name, roleRef, subs, ShortAge(rb.CreationTimestamp.Time))
+		cells := withNS(allNS, rb.Namespace, rb.Name, roleRef, subs, FormatCreationTime(rb.CreationTimestamp.Time))
 		items = append(items, ResourceItem{
 			Kind:       KindRoleBindings,
 			Namespace:  rb.Namespace,
@@ -199,7 +199,7 @@ func buildClusterRoleBindingList(crbs []rbacv1.ClusterRoleBinding) *ResourceList
 		{Title: "NAME", Weight: 28, Min: 16},
 		{Title: "ROLE", Weight: 22, Min: 14},
 		{Title: "SUBJECTS", Weight: 34, Min: 16},
-		{Title: "AGE", Weight: 7, Min: 5},
+		{Title: "CREATED", Weight: 19, Min: 19},
 	}
 	items := make([]ResourceItem, 0, len(crbs))
 	for _, crb := range crbs {
@@ -216,7 +216,7 @@ func buildClusterRoleBindingList(crbs []rbacv1.ClusterRoleBinding) *ResourceList
 			Name:       crb.Name,
 			Status:     status,
 			Health:     health,
-			Cells:      []string{crb.Name, roleRef, subs, ShortAge(crb.CreationTimestamp.Time)},
+			Cells:      []string{crb.Name, roleRef, subs, FormatCreationTime(crb.CreationTimestamp.Time)},
 			SearchText: strings.ToLower(crb.Name + " " + roleRef + " " + subs),
 			CreatedAt:  crb.CreationTimestamp.Time,
 		})
