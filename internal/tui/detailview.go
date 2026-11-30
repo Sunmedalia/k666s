@@ -29,16 +29,16 @@ type detailTabDef struct {
 }
 
 type detailView struct {
-	detail        *k8s.ResourceDetail
-	findings      []diag.Finding
-	tabs          []detailTabDef
-	activeTabIdx  int
-	vp            viewport.Model
-	vpReady       bool
-	yaml          yamlView
-	configKeyIdx  int
-	revealSecret  bool
-	relationIdx   int
+	detail       *k8s.ResourceDetail
+	findings     []diag.Finding
+	tabs         []detailTabDef
+	activeTabIdx int
+	vp           viewport.Model
+	vpReady      bool
+	yaml         yamlView
+	configKeyIdx int
+	revealSecret bool
+	relationIdx  int
 }
 
 func newDetailView() detailView {
@@ -62,28 +62,27 @@ func (dv *detailView) setDetail(d *k8s.ResourceDetail, allFindings []diag.Findin
 		dv.yaml.setObject(d.Kind, d.Namespace, d.Name, d.RawObject)
 	}
 
-	dv.tabs = []detailTabDef{{kind: tabSummary, label: "概览 Summary"}}
+	dv.tabs = []detailTabDef{{kind: tabSummary, label: "Summary"}}
 	if d != nil && len(d.ConfigEntries) > 0 {
-		lbl := "配置项 Config"
+		lbl := "Config"
 		if d.Kind == k8s.KindSecrets {
-			lbl = "密钥项 Secret"
+			lbl = "Secret Data"
 		}
 		dv.tabs = append(dv.tabs, detailTabDef{kind: tabConfig, label: lbl})
 	}
 	if d != nil && (len(d.Rules) > 0 || d.Kind == k8s.KindServiceAccounts || d.Kind == k8s.KindRoles || d.Kind == k8s.KindClusterRoles) {
-		lbl := fmt.Sprintf("权限规则 Rules (%d)", len(d.Rules))
+		lbl := fmt.Sprintf("Rules (%d)", len(d.Rules))
 		if d.Kind == k8s.KindServiceAccounts {
-			lbl = fmt.Sprintf("有效权限 Rules (%d)", len(d.Rules))
+			lbl = fmt.Sprintf("Effective Rules (%d)", len(d.Rules))
 		}
 		dv.tabs = append(dv.tabs, detailTabDef{kind: tabRules, label: lbl})
 	}
 	dv.tabs = append(dv.tabs,
-		detailTabDef{kind: tabYAML, label: "YAML 配置"},
-		detailTabDef{kind: tabEvents, label: fmt.Sprintf("事件 Events (%d)", lenSafeEvents(d))},
-		detailTabDef{kind: tabRelations, label: fmt.Sprintf("关联 Relations (%d)", lenSafeRels(d))},
+		detailTabDef{kind: tabYAML, label: "YAML"},
+		detailTabDef{kind: tabEvents, label: fmt.Sprintf("Events (%d)", lenSafeEvents(d))},
+		detailTabDef{kind: tabRelations, label: fmt.Sprintf("Relations (%d)", lenSafeRels(d))},
 	)
 
-	// For ConfigMaps/Secrets jump to Config tab; for Roles/ClusterRoles jump to Rules tab!
 	dv.activeTabIdx = 0
 	if d != nil && (d.Kind == k8s.KindConfigMaps || d.Kind == k8s.KindSecrets) && len(d.ConfigEntries) > 0 {
 		dv.activeTabIdx = 1
@@ -132,7 +131,7 @@ func (dv *detailView) render(width, height int, readOnly bool) string {
 		return ""
 	}
 	if dv.detail == nil {
-		return stylePanelFocus.Width(innerW).Height(innerH).Render(styleMuted.Render("  正在加载资源详情..."))
+		return stylePanelFocus.Width(innerW).Height(innerH).Render(styleMuted.Render("  Loading resource details..."))
 	}
 
 	id := dv.detail.Name
@@ -184,18 +183,16 @@ func (dv *detailView) buildSummaryOrEventsContent(width int) string {
 	}
 	var b strings.Builder
 
-	// Inline diagnostics alert banner if this resource has findings
 	if len(dv.findings) > 0 {
-		b.WriteString(styleErr.Render(" ▲ 诊断告警"))
+		b.WriteString(styleErr.Render(" ▲ Diagnostic Alerts"))
 		b.WriteString("\n")
 		for _, f := range dv.findings {
 			b.WriteString(fmt.Sprintf("   %s %s\n", styleErr.Render("["+f.Category+"]"), styleText.Bold(true).Render(f.Title)))
-			b.WriteString(fmt.Sprintf("   %s %s\n", styleSubTitle.Render("根因:"), f.RootCause))
-			b.WriteString(fmt.Sprintf("   %s %s\n\n", styleOK.Render("建议:"), f.Suggestion))
+			b.WriteString(fmt.Sprintf("   %s %s\n", styleSubTitle.Render("Root Cause:"), f.RootCause))
+			b.WriteString(fmt.Sprintf("   %s %s\n\n", styleOK.Render("Suggestion:"), f.Suggestion))
 		}
 	}
 
-	// Structured sections
 	for _, sec := range dv.detail.Sections {
 		if len(sec.Items) == 0 {
 			continue
@@ -215,10 +212,9 @@ func (dv *detailView) buildSummaryOrEventsContent(width int) string {
 		b.WriteString("\n")
 	}
 
-	// Containers table (for Pods)
 	if len(dv.detail.Containers) > 0 {
-		b.WriteString(styleSubTitle.Render(" 容器列表 Containers"))
-		b.WriteString("  " + styleMuted.Render("(按 l 查看日志 · 按 x 进入容器终端)"))
+		b.WriteString(styleSubTitle.Render(" Containers"))
+		b.WriteString("  " + styleMuted.Render("(l: Logs | x: Exec Shell)"))
 		b.WriteString("\n")
 		for _, c := range dv.detail.Containers {
 			role := ""
@@ -248,9 +244,8 @@ func (dv *detailView) buildSummaryOrEventsContent(width int) string {
 		b.WriteString("\n")
 	}
 
-	// Recent events preview
 	if len(dv.detail.Events) > 0 {
-		b.WriteString(styleSubTitle.Render(fmt.Sprintf(" 近期事件 (%d)", len(dv.detail.Events))))
+		b.WriteString(styleSubTitle.Render(fmt.Sprintf(" Recent Events (%d)", len(dv.detail.Events))))
 		b.WriteString("\n")
 		limit := minInt(len(dv.detail.Events), 6)
 		for i := 0; i < limit; i++ {
@@ -272,15 +267,15 @@ func (dv *detailView) buildSummaryOrEventsContent(width int) string {
 
 func (dv *detailView) buildRulesContent(width int) string {
 	if dv.detail == nil || len(dv.detail.Rules) == 0 {
-		msg := "当前未配置任何 RBAC 权限规则"
+		msg := "No RBAC policy rules defined"
 		if dv.detail != nil && dv.detail.Kind == k8s.KindServiceAccounts {
-			msg = "该 ServiceAccount 当前未绑定任何 Role / ClusterRole（按 B 可快速授权绑定，按 I 可执行 Can-I 权限校验）"
+			msg = "This ServiceAccount has no Role/ClusterRole bindings (press 'B' to bind a role, or 'I' to run Can-I)"
 		}
 		return "\n  " + styleMuted.Render(msg)
 	}
 
 	var b strings.Builder
-	b.WriteString(" " + styleMuted.Render("高危权限（* 通配、escalate/impersonate 等）已用黄色高亮标注 · 按 I 可即时执行 Can-I 权限验证") + "\n")
+	b.WriteString(" " + styleMuted.Render("High-risk rules (* wildcard, escalate/impersonate) are highlighted in yellow | Press 'I' for Can-I check") + "\n")
 	scopeW := 12
 	grpW := 14
 	resW := 24
@@ -319,7 +314,7 @@ func (dv *detailView) buildRulesContent(width int) string {
 
 func (dv *detailView) buildEventsContent(width int) string {
 	if len(dv.detail.Events) == 0 {
-		return "\n  " + styleMuted.Render("暂无与该资源关联的 Kubernetes Events")
+		return "\n  " + styleMuted.Render("No Kubernetes Events found for this resource")
 	}
 	var b strings.Builder
 	b.WriteString(" " + styleTableHeader.Render(padTrunc("AGE", 6)+" "+padTrunc("TYPE", 9)+" "+padTrunc("COUNT", 6)+" "+padTrunc("REASON", 20)+" MESSAGE") + "\n")
@@ -347,7 +342,7 @@ func (dv *detailView) buildEventsContent(width int) string {
 func (dv *detailView) renderConfigTab(width, height int) string {
 	entries := dv.detail.ConfigEntries
 	if len(entries) == 0 {
-		return "\n  " + styleMuted.Render("该资源没有任何 Data 条目")
+		return "\n  " + styleMuted.Render("No Data entries found")
 	}
 	if dv.configKeyIdx >= len(entries) {
 		dv.configKeyIdx = len(entries) - 1
@@ -359,9 +354,8 @@ func (dv *detailView) renderConfigTab(width, height int) string {
 	leftW := minInt(maxInt(width/4, 22), 36)
 	rightW := maxInt(width-leftW-3, 20)
 
-	// Left: Key list
 	var leftLines []string
-	leftLines = append(leftLines, styleSubTitle.Render(padTrunc(" Keys (↑/↓ 切换)", leftW)))
+	leftLines = append(leftLines, styleSubTitle.Render(padTrunc(" Keys (Up/Down)", leftW)))
 	leftLines = append(leftLines, styleMuted.Render(strings.Repeat("─", leftW)))
 	for i, e := range entries {
 		if len(leftLines) >= height {
@@ -379,14 +373,13 @@ func (dv *detailView) renderConfigTab(width, height int) string {
 		leftLines = append(leftLines, strings.Repeat(" ", leftW))
 	}
 
-	// Right: Selected entry value
 	sel := entries[dv.configKeyIdx]
 	header := styleTitle.Render(" Key: " + sel.Key)
 	if sel.IsSecret {
 		if dv.revealSecret {
-			header += "  " + stylePillWarn.Render("明文已显示 (按 b 隐藏)")
+			header += "  " + stylePillWarn.Render("PLAINTEXT (press 'b' to mask)")
 		} else {
-			header += "  " + stylePillOff.Render("已脱敏 (按 b 显示 Base64 解码明文)")
+			header += "  " + stylePillOff.Render("MASKED (press 'b' to decode base64)")
 		}
 	}
 	valText := format.FormatConfigEntry(sel, dv.revealSecret, "")
@@ -405,7 +398,7 @@ func (dv *detailView) renderConfigTab(width, height int) string {
 func (dv *detailView) renderRelationsTab(width, height int) string {
 	rels := dv.detail.Relations
 	if len(rels) == 0 {
-		return "\n  " + styleMuted.Render("未检测到直接关联资源")
+		return "\n  " + styleMuted.Render("No directly related resources found")
 	}
 	if dv.relationIdx >= len(rels) {
 		dv.relationIdx = len(rels) - 1
@@ -414,8 +407,8 @@ func (dv *detailView) renderRelationsTab(width, height int) string {
 		dv.relationIdx = 0
 	}
 	var lines []string
-	lines = append(lines, styleMuted.Render(" 选中任意关联资源按 Enter 直接穿透跳转："))
-	lines = append(lines, " "+styleTableHeader.Render(padTrunc("关系", 20)+" "+padTrunc("类型", 16)+" "+padTrunc("目标资源", 34)+" 状态"))
+	lines = append(lines, styleMuted.Render(" Select any related resource and press Enter to jump directly:"))
+	lines = append(lines, " "+styleTableHeader.Render(padTrunc("RELATION", 20)+" "+padTrunc("KIND", 18)+" "+padTrunc("TARGET", 34)+" STATUS"))
 	lines = append(lines, styleMuted.Render(strings.Repeat("─", width)))
 	for i, r := range rels {
 		if len(lines) >= height {
@@ -427,9 +420,9 @@ func (dv *detailView) renderRelationsTab(width, height int) string {
 		}
 		row := fmt.Sprintf(" %s %s %s %s",
 			padTrunc(r.Relation, 20),
-			padTrunc(string(r.Kind), 16),
+			padTrunc(string(r.Kind), 18),
 			padTrunc(target, 34),
-			padTrunc(r.Status, maxInt(width-76, 10)),
+			padTrunc(r.Status, maxInt(width-78, 10)),
 		)
 		if i == dv.relationIdx {
 			lines = append(lines, styleSelectedRow.Render(row))

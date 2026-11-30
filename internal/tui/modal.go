@@ -18,8 +18,6 @@ const (
 	modalSelectContainer
 	modalConfirm
 	modalScale
-	modalPortForwardCreate
-	modalPortForwardList
 	modalCreateSA
 	modalBindSA
 	modalCanI
@@ -27,7 +25,7 @@ const (
 )
 
 type confirmAction struct {
-	actionType string // "delete", "force-delete", "restart", "cordon", "uncordon"
+	actionType string // "delete", "restart", "cordon", "uncordon"
 	kind       k8s.ResourceKind
 	namespace  string
 	name       string
@@ -45,16 +43,11 @@ type modalState struct {
 	input    string
 	inputErr string
 
-	// For container exec vs log picker
 	targetKind k8s.ResourceKind
 	targetNS   string
 	targetName string
 	forExec    bool
 
-	// Active port forward snapshot for modalPortForwardList
-	pfList []k8s.PortForwardSession
-
-	// RBAC modal state
 	canIResult  *k8s.PermissionCheckResult
 	tokenResult *k8s.SATokenResult
 }
@@ -81,7 +74,7 @@ func (m *modalState) openConfirm(title string, act confirmAction) {
 
 func (m *modalState) openScale(kind k8s.ResourceKind, ns, name string, currentReplicas string) {
 	m.kind = modalScale
-	m.title = fmt.Sprintf("扩缩容 %s/%s", ns, name)
+	m.title = fmt.Sprintf("Scale %s/%s", ns, name)
 	m.targetKind = kind
 	m.targetNS = ns
 	m.targetName = name
@@ -89,34 +82,9 @@ func (m *modalState) openScale(kind k8s.ResourceKind, ns, name string, currentRe
 	m.inputErr = ""
 }
 
-func (m *modalState) openPortForward(kind k8s.ResourceKind, ns, name string, defaultRemotePort int) {
-	m.kind = modalPortForwardCreate
-	m.title = fmt.Sprintf("本地端口转发 %s/%s", ns, name)
-	m.targetKind = kind
-	m.targetNS = ns
-	m.targetName = name
-	if defaultRemotePort > 0 {
-		localPort := defaultRemotePort
-		if localPort < 1024 {
-			localPort += 8000
-		}
-		m.input = fmt.Sprintf("%d:%d", localPort, defaultRemotePort)
-	} else {
-		m.input = "8080:80"
-	}
-	m.inputErr = ""
-}
-
-func (m *modalState) openPortForwardList(sessions []k8s.PortForwardSession) {
-	m.kind = modalPortForwardList
-	m.title = "活跃端口转发管理 (Port-Forward)"
-	m.pfList = sessions
-	m.cursor = 0
-}
-
 func (m *modalState) openCreateSA(defaultNS string) {
 	m.kind = modalCreateSA
-	m.title = "创建 ServiceAccount"
+	m.title = "Create ServiceAccount"
 	if defaultNS == "" || defaultNS == "all" {
 		defaultNS = "default"
 	}
@@ -126,7 +94,7 @@ func (m *modalState) openCreateSA(defaultNS string) {
 
 func (m *modalState) openBindSA(saNS, saName string) {
 	m.kind = modalBindSA
-	m.title = fmt.Sprintf("为 SA 授权绑定 (%s/%s)", saNS, saName)
+	m.title = fmt.Sprintf("Bind Role to SA (%s/%s)", saNS, saName)
 	m.targetNS = saNS
 	m.targetName = saName
 	m.input = fmt.Sprintf("ClusterRole/view %s", saNS)
@@ -138,9 +106,9 @@ func (m *modalState) openCanI(saNS, saName, defaultNS string) {
 	m.targetNS = saNS
 	m.targetName = saName
 	if saName != "" {
-		m.title = fmt.Sprintf("Can-I 权限校验 (SA: %s/%s)", saNS, saName)
+		m.title = fmt.Sprintf("Can-I Permission Check (SA: %s/%s)", saNS, saName)
 	} else {
-		m.title = "Can-I 权限校验 (当前 kubeconfig 用户)"
+		m.title = "Can-I Permission Check (Current User)"
 	}
 	nsHint := defaultNS
 	if nsHint == "" || nsHint == "all" {
@@ -153,7 +121,7 @@ func (m *modalState) openCanI(saNS, saName, defaultNS string) {
 
 func (m *modalState) openTokenResult(res *k8s.SATokenResult) {
 	m.kind = modalTokenResult
-	m.title = fmt.Sprintf("已签发 SA Token (%s/%s)", res.Namespace, res.Name)
+	m.title = fmt.Sprintf("Issued SA Token (%s/%s)", res.Namespace, res.Name)
 	m.tokenResult = res
 	m.inputErr = ""
 }
@@ -204,7 +172,7 @@ func (m *modalState) render(termW, termH int) string {
 		if len(lines) > maxH {
 			lines = lines[:maxH]
 		}
-		content = styleTitle.Render("k666s 快捷键帮助") + "  " + styleMuted.Render("(按 Esc / ? 关闭)") + "\n\n" +
+		content = styleTitle.Render("k666s Keyboard Shortcuts") + "  " + styleMuted.Render("(Esc / ? to close)") + "\n\n" +
 			strings.Join(lines, "\n")
 
 	case modalSelectContext, modalSelectNamespace, modalSelectContainer:
@@ -215,7 +183,7 @@ func (m *modalState) render(termW, termH int) string {
 		}
 		var b strings.Builder
 		b.WriteString(styleTitle.Render(m.title) + "\n")
-		b.WriteString(styleMuted.Render("输入关键词过滤: ") + styleTabActive.Render(m.filter+"█") + "\n")
+		b.WriteString(styleMuted.Render("Filter: ") + styleTabActive.Render(m.filter+"_") + "\n")
 		b.WriteString(styleMuted.Render(strings.Repeat("─", boxW-6)) + "\n")
 		maxItems := minInt(maxInt(termH-14, 6), 16)
 		start := 0
@@ -224,7 +192,7 @@ func (m *modalState) render(termW, termH int) string {
 		}
 		end := minInt(len(opts), start+maxItems)
 		if len(opts) == 0 {
-			b.WriteString(styleMuted.Render("  无匹配项\n"))
+			b.WriteString(styleMuted.Render("  No matching options\n"))
 		} else {
 			for i := start; i < end; i++ {
 				row := padTrunc("  "+opts[i], boxW-6)
@@ -235,94 +203,60 @@ func (m *modalState) render(termW, termH int) string {
 				}
 			}
 		}
-		b.WriteString("\n" + styleMuted.Render("Enter 确认选择  ·  Esc 取消"))
+		b.WriteString("\n" + styleMuted.Render("Enter: Select  |  Esc: Cancel"))
 		content = b.String()
 
 	case modalConfirm:
 		boxW = minInt(maxInt(termW/2, 48), 72)
-		content = styleErr.Render("⚠ "+m.title) + "\n\n" +
+		content = styleErr.Render("! "+m.title) + "\n\n" +
 			styleText.Render(m.confirm.message) + "\n\n" +
-			stylePillWarn.Render("y / Enter 确认执行") + "   " + stylePillOff.Render("n / Esc 取消")
+			stylePillWarn.Render("y / Enter: Confirm") + "   " + stylePillOff.Render("n / Esc: Cancel")
 
 	case modalScale:
 		boxW = 54
 		var b strings.Builder
 		b.WriteString(styleTitle.Render(m.title) + "\n\n")
-		b.WriteString(styleText.Render("请输入新的副本数 (Replicas): ") + styleTabActive.Render(m.input+"█") + "\n")
+		b.WriteString(styleText.Render("New Replicas: ") + styleTabActive.Render(m.input+"_") + "\n")
 		if m.inputErr != "" {
 			b.WriteString("\n" + styleErr.Render(m.inputErr) + "\n")
 		}
-		b.WriteString("\n" + styleMuted.Render("Enter 提交  ·  Esc 取消"))
-		content = b.String()
-
-	case modalPortForwardCreate:
-		boxW = 60
-		var b strings.Builder
-		b.WriteString(styleTitle.Render(m.title) + "\n\n")
-		b.WriteString(styleText.Render("端口映射 (本地端口:目标端口): ") + styleTabActive.Render(m.input+"█") + "\n")
-		b.WriteString(styleMuted.Render("例如 8080:80 将本地 127.0.0.1:8080 转发至容器/服务 80 端口") + "\n")
-		if m.inputErr != "" {
-			b.WriteString("\n" + styleErr.Render(m.inputErr) + "\n")
-		}
-		b.WriteString("\n" + styleMuted.Render("Enter 启动后台转发  ·  Esc 取消"))
-		content = b.String()
-
-	case modalPortForwardList:
-		boxW = minInt(maxInt(termW-14, 58), 86)
-		var b strings.Builder
-		b.WriteString(styleTitle.Render(m.title) + "\n")
-		b.WriteString(styleMuted.Render(strings.Repeat("─", boxW-6)) + "\n")
-		if len(m.pfList) == 0 {
-			b.WriteString(styleMuted.Render("  当前没有运行中的端口转发（在 Pod 或 Service 列表按 P 创建）\n"))
-		} else {
-			for i, s := range m.pfList {
-				line := fmt.Sprintf(" #%d  127.0.0.1:%d → %s/%s:%d  [%s]",
-					s.ID, s.LocalPort, s.Namespace, s.PodName, s.RemotePort, s.Status)
-				row := padTrunc(line, boxW-6)
-				if i == m.cursor {
-					b.WriteString(styleSelectedRow.Render(row) + "\n")
-				} else {
-					b.WriteString(styleOK.Render(row) + "\n")
-				}
-			}
-		}
-		b.WriteString("\n" + styleMuted.Render("d 停止选中转发  ·  a 停止全部  ·  Esc 关闭"))
+		b.WriteString("\n" + styleMuted.Render("Enter: Apply  |  Esc: Cancel"))
 		content = b.String()
 
 	case modalCreateSA:
 		boxW = 62
 		var b strings.Builder
 		b.WriteString(styleTitle.Render(m.title) + "\n\n")
-		b.WriteString(styleText.Render("输入 namespace/name: ") + styleTabActive.Render(m.input+"█") + "\n")
-		b.WriteString(styleMuted.Render("例如 default/ci-deployer 或直接输入名称（默认创建在当前命名空间）") + "\n")
+		b.WriteString(styleText.Render("Target (namespace/name): ") + styleTabActive.Render(m.input+"_") + "\n")
+		b.WriteString(styleMuted.Render("Example: default/ci-deployer (or just name for current namespace)") + "\n")
 		if m.inputErr != "" {
 			b.WriteString("\n" + styleErr.Render(m.inputErr) + "\n")
 		}
-		b.WriteString("\n" + styleMuted.Render("Enter 创建  ·  Esc 取消"))
+		b.WriteString("\n" + styleMuted.Render("Enter: Create  |  Esc: Cancel"))
 		content = b.String()
 
 	case modalBindSA:
-		boxW = 70
-		var b strings.Builder
-		b.WriteString(styleTitle.Render(m.title) + "\n\n")
-		b.WriteString(styleText.Render("角色与作用域: ") + styleTabActive.Render(m.input+"█") + "\n\n")
-		b.WriteString(styleMuted.Render("格式: [ClusterRole|Role]/<角色名> [命名空间 | *]") + "\n")
-		b.WriteString(styleMuted.Render("示例:") + "\n")
-		b.WriteString(styleMuted.Render("  ClusterRole/view default    → 仅在 default 命名空间只读 (RoleBinding)") + "\n")
-		b.WriteString(styleMuted.Render("  ClusterRole/edit *          → 全集群可读写 (ClusterRoleBinding)") + "\n")
-		b.WriteString(styleMuted.Render("  Role/my-role prod           → 绑定 prod 命名空间的自定义 Role") + "\n")
-		if m.inputErr != "" {
-			b.WriteString("\n" + styleErr.Render(m.inputErr) + "\n")
-		}
-		b.WriteString("\n" + styleMuted.Render("Enter 确认绑定  ·  Esc 取消"))
-		content = b.String()
-
-	case modalCanI:
 		boxW = 72
 		var b strings.Builder
 		b.WriteString(styleTitle.Render(m.title) + "\n\n")
-		b.WriteString(styleText.Render("权限查询 (<verb> <resource> [namespace]): ") + styleTabActive.Render(m.input+"█") + "\n")
-		b.WriteString(styleMuted.Render("示例: get pods default  |  list secrets prod  |  delete nodes *  |  create deployments default") + "\n")
+		b.WriteString(styleText.Render("Role & Scope: ") + styleTabActive.Render(m.input+"_") + "\n\n")
+		b.WriteString(styleMuted.Render("Format: [ClusterRole|Role]/<role-name> [namespace | *]") + "\n")
+		b.WriteString(styleMuted.Render("Examples:") + "\n")
+		b.WriteString(styleMuted.Render("  ClusterRole/view default  -> read-only in default ns (RoleBinding)") + "\n")
+		b.WriteString(styleMuted.Render("  ClusterRole/edit *        -> cluster-wide edit (ClusterRoleBinding)") + "\n")
+		b.WriteString(styleMuted.Render("  Role/my-role prod         -> bind custom Role in prod ns") + "\n")
+		if m.inputErr != "" {
+			b.WriteString("\n" + styleErr.Render(m.inputErr) + "\n")
+		}
+		b.WriteString("\n" + styleMuted.Render("Enter: Bind  |  Esc: Cancel"))
+		content = b.String()
+
+	case modalCanI:
+		boxW = 74
+		var b strings.Builder
+		b.WriteString(styleTitle.Render(m.title) + "\n\n")
+		b.WriteString(styleText.Render("Query (<verb> <resource> [ns]): ") + styleTabActive.Render(m.input+"_") + "\n")
+		b.WriteString(styleMuted.Render("Examples: get pods default | list secrets prod | delete nodes * | create deployments default") + "\n")
 		if m.inputErr != "" {
 			b.WriteString("\n" + styleErr.Render(m.inputErr) + "\n")
 		}
@@ -331,20 +265,20 @@ func (m *modalState) render(termW, termH int) string {
 			b.WriteString("\n" + styleMuted.Render(strings.Repeat("─", boxW-6)) + "\n")
 			nsDisp := r.Namespace
 			if nsDisp == "" {
-				nsDisp = "* (集群级)"
+				nsDisp = "* (cluster-wide)"
 			}
 			if r.Allowed {
-				b.WriteString(styleOK.Render("✓ ALLOWED (允许)") + "  ")
+				b.WriteString(styleOK.Render("OK: ALLOWED") + "  ")
 			} else {
-				b.WriteString(styleErr.Render("✗ DENIED (拒绝 / 403 Forbidden)") + "  ")
+				b.WriteString(styleErr.Render("NO: DENIED (403 Forbidden)") + "  ")
 			}
 			b.WriteString(styleText.Render(fmt.Sprintf("%s %s [ns=%s]", r.Verb, r.Resource, nsDisp)) + "\n")
-			b.WriteString(styleMuted.Render("主体: "+r.Subject) + "\n")
+			b.WriteString(styleMuted.Render("Subject: "+r.Subject) + "\n")
 			if r.Reason != "" {
-				b.WriteString(styleMuted.Render("原因: "+r.Reason) + "\n")
+				b.WriteString(styleMuted.Render("Reason:  "+r.Reason) + "\n")
 			}
 		}
-		b.WriteString("\n" + styleMuted.Render("Enter 执行校验（可连续修改测试）  ·  Esc 关闭"))
+		b.WriteString("\n" + styleMuted.Render("Enter: Run Check (stay open for more)  |  Esc: Close"))
 		content = b.String()
 
 	case modalTokenResult:
@@ -357,11 +291,11 @@ func (m *modalState) render(termW, termH int) string {
 			if len(preview) > 54 {
 				preview = preview[:32] + " ... " + preview[len(preview)-16:]
 			}
-			b.WriteString(styleOK.Render("✓ Token 签发成功 (24h 有效)") + "\n")
-			b.WriteString(styleMuted.Render("过期时间: ") + styleText.Render(m.tokenResult.ExpiresAt.Local().Format("2006-01-02 15:04:05")) + "\n")
-			b.WriteString(styleMuted.Render("JWT 预览: ") + styleText.Render(preview) + "\n\n")
-			b.WriteString(stylePillOn.Render("w 导出独立 kubeconfig 文件") + "   " + stylePillOff.Render("Esc 关闭") + "\n")
-			b.WriteString("\n" + styleMuted.Render(fmt.Sprintf("导出路径: ./kubeconfig-sa-%s-%s.yaml (权限 0600)", m.tokenResult.Namespace, m.tokenResult.Name)))
+			b.WriteString(styleOK.Render("OK: Token Issued (valid 24h)") + "\n")
+			b.WriteString(styleMuted.Render("Expires: ") + styleText.Render(m.tokenResult.ExpiresAt.Local().Format("2006-01-02 15:04:05")) + "\n")
+			b.WriteString(styleMuted.Render("JWT:     ") + styleText.Render(preview) + "\n\n")
+			b.WriteString(stylePillOn.Render("w: Export standalone kubeconfig") + "   " + stylePillOff.Render("Esc: Close") + "\n")
+			b.WriteString("\n" + styleMuted.Render(fmt.Sprintf("Output file: ./kubeconfig-sa-%s-%s.yaml (mode 0600)", m.tokenResult.Namespace, m.tokenResult.Name)))
 		}
 		if m.inputErr != "" {
 			b.WriteString("\n" + styleErr.Render(m.inputErr))

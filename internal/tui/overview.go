@@ -19,13 +19,12 @@ func renderOverview(width, height int, focused bool, snap *k8s.ClusterSnapshot, 
 	}
 
 	var lines []string
-	lines = append(lines, styleTitle.Render(" 集群概览 Overview")+"  "+styleMuted.Render("按 2 进入异常诊断 · 按 3 查看 Pods · 按 Tab 切换导航栏"))
+	lines = append(lines, styleTitle.Render(" Cluster Overview")+"  "+styleMuted.Render("[2] Health  [3] Pods  [9] ServiceAccounts  [Tab] Sidebar"))
 	lines = append(lines, styleMuted.Render(strings.Repeat("─", innerW)))
 
 	if snap == nil {
-		lines = append(lines, styleMuted.Render("  正在获取集群快照..."))
+		lines = append(lines, styleMuted.Render("  Fetching cluster snapshot..."))
 	} else {
-		// 1. Summary KPI cards
 		readyNodes := 0
 		for _, n := range snap.Nodes {
 			if st, _ := k8s.NodeStatusSummary(&n); strings.HasPrefix(st, "Ready") {
@@ -50,20 +49,19 @@ func renderOverview(width, height int, focused bool, snap *k8s.ClusterSnapshot, 
 		}
 
 		cardW := maxInt((innerW-6)/4, 16)
-		c1 := renderStatCard("节点 Nodes", fmt.Sprintf("%d / %d Ready", readyNodes, len(snap.Nodes)), readyNodes == len(snap.Nodes), cardW)
-		c2 := renderStatCard("Pods 状态", fmt.Sprintf("正常 %d · 待定 %d · 异常 %d", runPods, pendPods, errPods), errPods == 0 && pendPods == 0, cardW)
-		c3 := renderStatCard("工作负载 / 服务", fmt.Sprintf("Deploy %d · DS %d · Svc %d", len(snap.Deployments), len(snap.DaemonSets), len(snap.Services)), true, cardW)
-		c4 := renderStatCard("诊断结果", fmt.Sprintf("%d 项异常", issues), issues == 0, cardW)
+		c1 := renderStatCard("Nodes", fmt.Sprintf("%d / %d Ready", readyNodes, len(snap.Nodes)), readyNodes == len(snap.Nodes), cardW)
+		c2 := renderStatCard("Pods", fmt.Sprintf("OK:%d Pend:%d Err:%d", runPods, pendPods, errPods), errPods == 0 && pendPods == 0, cardW)
+		c3 := renderStatCard("Workloads / Net", fmt.Sprintf("Dep:%d DS:%d Svc:%d", len(snap.Deployments), len(snap.DaemonSets), len(snap.Services)), true, cardW)
+		c4 := renderStatCard("Diagnostics", fmt.Sprintf("%d Issue(s)", issues), issues == 0, cardW)
 		cardsRow := lipgloss.JoinHorizontal(lipgloss.Top, c1, " ", c2, " ", c3, " ", c4)
 		lines = append(lines, strings.Split(cardsRow, "\n")...)
 		lines = append(lines, "")
 
-		// 2. Nodes health & resource table
-		metricsNote := "容量概览（未检测到 metrics-server，已自动降级展示容量与 Pod 分布）"
+		metricsNote := "Capacity & Pod distribution (metrics-server not detected)"
 		if snap.HasMetrics {
-			metricsNote = "实时 CPU / 内存使用率（已接入 metrics-server）"
+			metricsNote = "Live CPU & Memory usage (metrics-server active)"
 		}
-		lines = append(lines, styleSubTitle.Render(" 节点状态与资源")+"  "+styleMuted.Render(metricsNote))
+		lines = append(lines, styleSubTitle.Render(" Nodes & Resources")+"  "+styleMuted.Render(metricsNote))
 		podCountByNode := map[string]int{}
 		for _, p := range snap.Pods {
 			if p.Spec.NodeName != "" {
@@ -88,7 +86,7 @@ func renderOverview(width, height int, focused bool, snap *k8s.ClusterSnapshot, 
 				if podCap > 0 {
 					podRatio = float64(podCnt) / float64(podCap)
 				}
-				usageStr = fmt.Sprintf("CPU %s · MEM %s · Pods %d/%d %s",
+				usageStr = fmt.Sprintf("CPU %s | MEM %s | Pods %d/%d %s",
 					k8s.FormatCPU(nm.CPUCapMilli),
 					k8s.FormatMem(nm.MemCapBytes),
 					podCnt, podCap,
@@ -104,8 +102,7 @@ func renderOverview(width, height int, focused bool, snap *k8s.ClusterSnapshot, 
 		}
 
 		lines = append(lines, "")
-		// 3. Recent warning events
-		lines = append(lines, styleSubTitle.Render(" 最近异常事件 (Warning Events)"))
+		lines = append(lines, styleSubTitle.Render(" Recent Warning Events"))
 		warnCnt := 0
 		for _, ev := range snap.Events {
 			if ev.Type != corev1.EventTypeWarning {
@@ -128,11 +125,10 @@ func renderOverview(width, height int, focused bool, snap *k8s.ClusterSnapshot, 
 			))
 		}
 		if warnCnt == 0 {
-			lines = append(lines, "  "+styleOK.Render("✓ 近期无 Warning 事件"))
+			lines = append(lines, "  "+styleOK.Render("OK: No recent Warning events"))
 		}
 	}
 
-	// Apply scroll
 	if scroll < 0 {
 		scroll = 0
 	}

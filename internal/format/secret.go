@@ -20,7 +20,7 @@ var (
 func FormatConfigEntry(entry k8s.ConfigEntry, revealSecret bool, search string) string {
 	if entry.IsSecret && !revealSecret {
 		b64Len := base64.StdEncoding.EncodedLen(len(entry.RawBytes))
-		return styleMasked.Render(fmt.Sprintf("••••••••••••••••  (已脱敏 · 原始 %d bytes / Base64 %d bytes · 按 b 键切换明文查看)", len(entry.RawBytes), b64Len))
+		return styleMasked.Render(fmt.Sprintf("****************  (Masked | raw %d bytes / base64 %d bytes | press 'b' to reveal)", len(entry.RawBytes), b64Len))
 	}
 
 	if entry.IsBinary {
@@ -28,7 +28,7 @@ func FormatConfigEntry(entry k8s.ConfigEntry, revealSecret bool, search string) 
 		if previewLen > 256 {
 			previewLen = 256
 		}
-		header := styleBinary.Render(fmt.Sprintf("[二进制数据 %d bytes — Hex 预览前 %d bytes]\n\n", len(entry.RawBytes), previewLen))
+		header := styleBinary.Render(fmt.Sprintf("[Binary data %d bytes - Hex preview of first %d bytes]\n\n", len(entry.RawBytes), previewLen))
 		return header + hex.Dump(entry.RawBytes[:previewLen])
 	}
 

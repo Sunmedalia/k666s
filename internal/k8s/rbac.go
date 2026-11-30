@@ -322,7 +322,7 @@ func (c *Client) getServiceAccountDetail(ctx context.Context, namespace, name st
 				Relation: "Granted ClusterRole",
 				Kind:     KindClusterRoles,
 				Name:     crb.RoleRef.Name,
-				Status:   "scope: * (全集群)",
+				Status:   "scope: * (cluster-wide)",
 				Health:   hl,
 			})
 			if cr, cerr := cs.RbacV1().ClusterRoles().Get(ctx, crb.RoleRef.Name, metav1.GetOptions{}); cerr == nil {
@@ -361,16 +361,16 @@ func (c *Client) getServiceAccountDetail(ctx context.Context, namespace, name st
 	detail.Relations = rels
 	detail.Sections = []DetailSection{
 		{
-			Title: "ServiceAccount 概览",
+			Title: "ServiceAccount Overview",
 			Items: []KeyValue{
 				{Key: "Name", Value: sa.Name},
 				{Key: "Namespace", Value: sa.Namespace},
 				{Key: "RBAC Subject", Value: fmt.Sprintf("system:serviceaccount:%s:%s", sa.Namespace, sa.Name)},
-				{Key: "Bindings / Rules", Value: fmt.Sprintf("%d 个绑定 · %d 条有效权限规则（切换 权限规则 Tab 查看明细）", bindingCount, len(rules)), Level: detail.Health},
+				{Key: "Bindings / Rules", Value: fmt.Sprintf("%d bindings | %d effective rules (switch to Rules tab)", bindingCount, len(rules)), Level: detail.Health},
 				{Key: "Automount Token", Value: autoMount},
 				{Key: "Secrets", Value: emptyDash(strings.Join(secNames, ", "))},
 				{Key: "ImagePullSecrets", Value: emptyDash(strings.Join(imgPulls, ", "))},
-				{Key: "快捷操作", Value: "按 B 绑定角色授权 · 按 T 签发短期 Token/导出 kubeconfig · 按 I 校验 Can-I 权限"},
+				{Key: "Quick Actions", Value: "B Bind Role | T Issue Token & Export kubeconfig | I Can-I Check"},
 				{Key: "Created", Value: formatTimestamp(sa.CreationTimestamp.Time)},
 			},
 		},
@@ -402,11 +402,11 @@ func (c *Client) getRoleDetail(ctx context.Context, namespace, name string) (*Re
 		Rules:     policyRulesToViews(role.Rules, role.Namespace, "Role/"+role.Name),
 		Sections: []DetailSection{
 			{
-				Title: "Role 概览",
+				Title: "Role Overview",
 				Items: []KeyValue{
 					{Key: "Name", Value: role.Name},
 					{Key: "Namespace", Value: role.Namespace},
-					{Key: "Rules", Value: fmt.Sprintf("%d 条规则 (%s)", len(role.Rules), summary), Level: hl},
+					{Key: "Rules", Value: fmt.Sprintf("%d rules (%s)", len(role.Rules), summary), Level: hl},
 					{Key: "Created", Value: formatTimestamp(role.CreationTimestamp.Time)},
 				},
 			},
@@ -451,10 +451,10 @@ func (c *Client) getClusterRoleDetail(ctx context.Context, name string) (*Resour
 		Rules:     policyRulesToViews(cr.Rules, "*", "ClusterRole/"+cr.Name),
 		Sections: []DetailSection{
 			{
-				Title: "ClusterRole 概览",
+				Title: "ClusterRole Overview",
 				Items: []KeyValue{
 					{Key: "Name", Value: cr.Name},
-					{Key: "Rules", Value: fmt.Sprintf("%d 条规则 (%s)", len(cr.Rules), summary), Level: hl},
+					{Key: "Rules", Value: fmt.Sprintf("%d rules (%s)", len(cr.Rules), summary), Level: hl},
 					{Key: "Created", Value: formatTimestamp(cr.CreationTimestamp.Time)},
 				},
 			},
@@ -504,7 +504,7 @@ func (c *Client) getRoleBindingDetail(ctx context.Context, namespace, name strin
 		RawObject: rb,
 		Sections: []DetailSection{
 			{
-				Title: "RoleBinding 概览",
+				Title: "RoleBinding Overview",
 				Items: []KeyValue{
 					{Key: "Name", Value: rb.Name},
 					{Key: "Namespace", Value: rb.Namespace},
@@ -573,7 +573,7 @@ func (c *Client) getClusterRoleBindingDetail(ctx context.Context, name string) (
 		RawObject: crb,
 		Sections: []DetailSection{
 			{
-				Title: "ClusterRoleBinding 概览",
+				Title: "ClusterRoleBinding Overview",
 				Items: []KeyValue{
 					{Key: "Name", Value: crb.Name},
 					{Key: "RoleRef", Value: crb.RoleRef.Kind + "/" + crb.RoleRef.Name, Level: hl},
@@ -615,7 +615,7 @@ func (c *Client) CreateServiceAccount(ctx context.Context, namespace, name strin
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return fmt.Errorf("ServiceAccount 名称不能为空")
+		return fmt.Errorf("ServiceAccount name cannot be empty")
 	}
 	sa := &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{
@@ -638,7 +638,7 @@ func (c *Client) BindServiceAccount(ctx context.Context, saNS, saName, roleKind,
 	}
 	roleName = strings.TrimSpace(roleName)
 	if roleName == "" {
-		return "", fmt.Errorf("角色名称不能为空")
+		return "", fmt.Errorf("role name cannot be empty")
 	}
 	cs := c.Clientset()
 	sub := rbacv1.Subject{
@@ -655,7 +655,7 @@ func (c *Client) BindServiceAccount(ctx context.Context, saNS, saName, roleKind,
 	bindingName := sanitizeBindingName(fmt.Sprintf("k666s-%s-%s", saName, roleName))
 	if scopeNS == "" || scopeNS == "*" || scopeNS == "cluster" {
 		if roleKind != "ClusterRole" {
-			return "", fmt.Errorf("全集群绑定只能引用 ClusterRole")
+			return "", fmt.Errorf("cluster-wide binding can only reference a ClusterRole")
 		}
 		crb := &rbacv1.ClusterRoleBinding{
 			ObjectMeta: metav1.ObjectMeta{
@@ -701,7 +701,7 @@ func (c *Client) CreateServiceAccountToken(ctx context.Context, namespace, name 
 	}
 	resp, err := c.Clientset().CoreV1().ServiceAccounts(namespace).CreateToken(ctx, name, tr, metav1.CreateOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("签发 SA Token 失败: %w", err)
+		return nil, fmt.Errorf("failed to issue SA token: %w", err)
 	}
 	return &SATokenResult{
 		Namespace: namespace,
@@ -714,11 +714,11 @@ func (c *Client) CreateServiceAccountToken(ctx context.Context, namespace, name 
 // ExportSAKubeconfig writes a self-contained kubeconfig file authenticated with the SA token.
 func (c *Client) ExportSAKubeconfig(res *SATokenResult) (string, error) {
 	if res == nil || res.Token == "" {
-		return "", fmt.Errorf("Token 为空，无法导出")
+		return "", fmt.Errorf("token is empty, cannot export")
 	}
 	rc := c.RestConfig()
 	if rc == nil {
-		return "", fmt.Errorf("未获取到集群连接配置")
+		return "", fmt.Errorf("cluster rest config unavailable")
 	}
 	caB64 := ""
 	if len(rc.CAData) > 0 {
@@ -772,7 +772,7 @@ func (c *Client) CheckPermission(ctx context.Context, saNS, saName, targetNS, ve
 	verb = strings.TrimSpace(strings.ToLower(verb))
 	resource = strings.TrimSpace(strings.ToLower(resource))
 	if verb == "" || resource == "" {
-		return nil, fmt.Errorf("请输入动作和资源，例如: get pods default")
+		return nil, fmt.Errorf("provide verb and resource, e.g.: get pods default")
 	}
 	if apiGroup == "" {
 		apiGroup = inferAPIGroup(resource)
@@ -802,7 +802,7 @@ func (c *Client) CheckPermission(ctx context.Context, saNS, saName, targetNS, ve
 		}
 		resp, err := cs.AuthorizationV1().SubjectAccessReviews().Create(ctx, sar, metav1.CreateOptions{})
 		if err != nil {
-			return nil, fmt.Errorf("SubjectAccessReview 失败: %w", err)
+			return nil, fmt.Errorf("SubjectAccessReview failed: %w", err)
 		}
 		return &PermissionCheckResult{
 			Subject:   user,
@@ -823,10 +823,10 @@ func (c *Client) CheckPermission(ctx context.Context, saNS, saName, targetNS, ve
 	}
 	resp, err := cs.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, ssar, metav1.CreateOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("SelfSubjectAccessReview 失败: %w", err)
+		return nil, fmt.Errorf("SelfSubjectAccessReview failed: %w", err)
 	}
 	return &PermissionCheckResult{
-		Subject:   "当前用户 (" + c.CurrentContext() + ")",
+		Subject:   "Current User (" + c.CurrentContext() + ")",
 		Namespace: targetNS,
 		Verb:      verb,
 		Resource:  resource,
@@ -938,7 +938,7 @@ func summarizePolicyRules(rules []rbacv1.PolicyRule) (string, bool) {
 	}
 	s := strings.Join(resList, ",")
 	if highRisk {
-		s = "[高危] " + s
+		s = "[HIGH] " + s
 	}
 	return s, highRisk
 }

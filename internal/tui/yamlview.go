@@ -48,7 +48,7 @@ func (yv *yamlView) toggleCompact() {
 func (yv *yamlView) regenerate() {
 	s, err := format.RenderObjectYAML(yv.rawObj, yv.compact)
 	if err != nil {
-		yv.rawYAML = fmt.Sprintf("# YAML 序列化失败: %v", err)
+		yv.rawYAML = fmt.Sprintf("# YAML marshal error: %v", err)
 	} else {
 		yv.rawYAML = s
 	}
@@ -97,13 +97,13 @@ func (yv *yamlView) render(width, height int, standalone bool, readOnly bool) st
 		yv.refreshContent()
 	}
 
-	modePill := stylePillOn.Render("精简 YAML (已隐藏 managedFields/status)")
+	modePill := stylePillOn.Render("COMPACT YAML (no managedFields/status)")
 	if !yv.compact {
-		modePill = stylePillWarn.Render("完整 YAML (含 status/managedFields)")
+		modePill = stylePillWarn.Render("FULL YAML (with status/managedFields)")
 	}
 	editHint := ""
 	if !readOnly {
-		editHint = "  " + styleKeyHint.Render("E") + styleKeyDesc.Render(" 编辑")
+		editHint = "  " + styleKeyHint.Render("E") + styleKeyDesc.Render(" Edit")
 	}
 
 	var top string
@@ -112,21 +112,21 @@ func (yv *yamlView) render(width, height int, standalone bool, readOnly bool) st
 		if yv.namespace != "" {
 			id = yv.namespace + "/" + yv.name
 		}
-		top = joinLeftRight(styleTitle.Render(fmt.Sprintf(" 配置 YAML [%s] %s", yv.kind, id)), modePill+editHint, innerW) + "\n"
+		top = joinLeftRight(styleTitle.Render(fmt.Sprintf(" YAML [%s] %s", yv.kind, id)), modePill+editHint, innerW) + "\n"
 	} else {
 		top = ""
 	}
 
 	var barLeft string
 	if yv.searching {
-		barLeft = " " + styleTabActive.Render("/ "+yv.search+"█")
+		barLeft = " " + styleTabActive.Render("/ "+yv.search+"_")
 	} else if yv.search != "" {
-		barLeft = " " + stylePillOn.Render(fmt.Sprintf("搜索: %s (%d 处匹配)", yv.search, yv.matchCount))
+		barLeft = " " + stylePillOn.Render(fmt.Sprintf("SEARCH: %s (%d matches)", yv.search, yv.matchCount))
 	} else {
 		if standalone {
-			barLeft = " " + styleMuted.Render("按 m 切换精简/完整 · 按 / 搜索 · ↑/↓/PgUp/PgDn 滚动")
+			barLeft = " " + styleMuted.Render("m: Toggle Compact/Full | /: Search | Up/Down/PgUp/PgDn: Scroll")
 		} else {
-			barLeft = " " + modePill + editHint + "  " + styleMuted.Render("(m 切换精简 · / 搜索)")
+			barLeft = " " + modePill + editHint + "  " + styleMuted.Render("(m: Compact | /: Search)")
 		}
 	}
 	pct := styleMuted.Render(fmt.Sprintf("%3.0f%%", yv.vp.ScrollPercent()*100))

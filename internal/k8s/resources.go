@@ -398,7 +398,7 @@ func (c *Client) ListResource(ctx context.Context, kind ResourceKind, namespace 
 		}
 		return buildClusterRoleBindingList(list.Items), nil
 	default:
-		return nil, fmt.Errorf("不支持的资源类型: %s", kind)
+		return nil, fmt.Errorf("unsupported resource kind: %s", kind)
 	}
 }
 
@@ -1202,7 +1202,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		}
 		detail.Sections = []DetailSection{
 			{
-				Title: "基本信息",
+				Title: "General Info",
 				Items: []KeyValue{
 					{Key: "Name", Value: pod.Name},
 					{Key: "Namespace", Value: pod.Namespace},
@@ -1240,7 +1240,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		detail.RawObject = dep
 		detail.Sections = []DetailSection{
 			{
-				Title: "基本信息",
+				Title: "General Info",
 				Items: []KeyValue{
 					{Key: "Name", Value: dep.Name},
 					{Key: "Namespace", Value: dep.Namespace},
@@ -1273,7 +1273,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		detail.RawObject = sts
 		detail.Sections = []DetailSection{
 			{
-				Title: "基本信息",
+				Title: "General Info",
 				Items: []KeyValue{
 					{Key: "Name", Value: sts.Name},
 					{Key: "Namespace", Value: sts.Namespace},
@@ -1301,7 +1301,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		detail.RawObject = ds
 		detail.Sections = []DetailSection{
 			{
-				Title: "基本信息",
+				Title: "General Info",
 				Items: []KeyValue{
 					{Key: "Name", Value: ds.Name},
 					{Key: "Namespace", Value: ds.Namespace},
@@ -1325,7 +1325,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		detail.RawObject = job
 		detail.Sections = []DetailSection{
 			{
-				Title: "基本信息",
+				Title: "General Info",
 				Items: []KeyValue{
 					{Key: "Name", Value: job.Name},
 					{Key: "Namespace", Value: job.Namespace},
@@ -1346,7 +1346,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		detail.RawObject = cj
 		detail.Sections = []DetailSection{
 			{
-				Title: "基本信息",
+				Title: "General Info",
 				Items: []KeyValue{
 					{Key: "Name", Value: cj.Name},
 					{Key: "Namespace", Value: cj.Namespace},
@@ -1380,7 +1380,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		}
 		detail.Sections = []DetailSection{
 			{
-				Title: "基本信息",
+				Title: "General Info",
 				Items: []KeyValue{
 					{Key: "Name", Value: svc.Name},
 					{Key: "Namespace", Value: svc.Namespace},
@@ -1438,14 +1438,14 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		}
 		detail.Sections = []DetailSection{
 			{
-				Title: "基本信息",
+				Title: "General Info",
 				Items: []KeyValue{
 					{Key: "Name", Value: ing.Name},
 					{Key: "Namespace", Value: ing.Namespace},
 					{Key: "Created", Value: formatTimestamp(ing.CreationTimestamp.Time)},
 				},
 			},
-			{Title: "路由规则", Items: ruleItems},
+			{Title: "Routing Rules", Items: ruleItems},
 		}
 		detail.Events = c.fetchObjectEvents(ctx, namespace, "Ingress", name)
 
@@ -1458,7 +1458,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		ready, notReady, addrs := summarizeEndpoints(ep)
 		detail.Sections = []DetailSection{
 			{
-				Title: "端点详情",
+				Title: "Endpoints Info",
 				Items: []KeyValue{
 					{Key: "Name", Value: ep.Name},
 					{Key: "Namespace", Value: ep.Namespace},
@@ -1492,7 +1492,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		detail.RawObject = np
 		detail.Sections = []DetailSection{
 			{
-				Title: "网络策略",
+				Title: "NetworkPolicy Info",
 				Items: []KeyValue{
 					{Key: "Name", Value: np.Name},
 					{Key: "Namespace", Value: np.Namespace},
@@ -1513,11 +1513,11 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		detail.ConfigEntries = extractConfigMapEntries(cm)
 		detail.Sections = []DetailSection{
 			{
-				Title: "ConfigMap 概览",
+				Title: "ConfigMap Overview",
 				Items: []KeyValue{
 					{Key: "Name", Value: cm.Name},
 					{Key: "Namespace", Value: cm.Namespace},
-					{Key: "Keys", Value: fmt.Sprintf("%d 项（切换 Config/YAML Tab 查看高亮内容）", len(detail.ConfigEntries))},
+					{Key: "Keys", Value: fmt.Sprintf("%d keys (open Config/YAML tab to inspect)", len(detail.ConfigEntries))},
 					{Key: "Created", Value: formatTimestamp(cm.CreationTimestamp.Time)},
 				},
 			},
@@ -1533,12 +1533,12 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		detail.ConfigEntries = extractSecretEntries(sec)
 		detail.Sections = []DetailSection{
 			{
-				Title: "Secret 概览",
+				Title: "Secret Overview",
 				Items: []KeyValue{
 					{Key: "Name", Value: sec.Name},
 					{Key: "Namespace", Value: sec.Namespace},
 					{Key: "Type", Value: string(sec.Type)},
-					{Key: "Keys", Value: fmt.Sprintf("%d 项（在 Config Tab 按 b 键一键切换 Base64 明文/掩码）", len(detail.ConfigEntries))},
+					{Key: "Keys", Value: fmt.Sprintf("%d keys (press 'b' in Config tab to toggle base64 decode)", len(detail.ConfigEntries))},
 					{Key: "Created", Value: formatTimestamp(sec.CreationTimestamp.Time)},
 				},
 			},
@@ -1557,7 +1557,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		}
 		detail.Sections = []DetailSection{
 			{
-				Title: "PVC 详情",
+				Title: "PVC Info",
 				Items: []KeyValue{
 					{Key: "Name", Value: pvc.Name},
 					{Key: "Namespace", Value: pvc.Namespace},
@@ -1586,7 +1586,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		detail.Status = string(pv.Status.Phase)
 		detail.Sections = []DetailSection{
 			{
-				Title: "PV 详情",
+				Title: "PV Info",
 				Items: []KeyValue{
 					{Key: "Name", Value: pv.Name},
 					{Key: "Status", Value: string(pv.Status.Phase)},
@@ -1605,7 +1605,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		detail.RawObject = sc
 		detail.Sections = []DetailSection{
 			{
-				Title: "StorageClass 详情",
+				Title: "StorageClass Info",
 				Items: []KeyValue{
 					{Key: "Name", Value: sc.Name},
 					{Key: "Provisioner", Value: sc.Provisioner},
@@ -1629,7 +1629,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		}
 		detail.Sections = []DetailSection{
 			{
-				Title: "节点概览",
+				Title: "Node Overview",
 				Items: []KeyValue{
 					{Key: "Name", Value: node.Name},
 					{Key: "Status", Value: status, Level: health},
@@ -1671,7 +1671,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		detail.Status = string(nsObj.Status.Phase)
 		detail.Sections = []DetailSection{
 			{
-				Title: "Namespace 详情",
+				Title: "Namespace Info",
 				Items: []KeyValue{
 					{Key: "Name", Value: nsObj.Name},
 					{Key: "Status", Value: string(nsObj.Status.Phase)},
@@ -1693,7 +1693,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		}
 		detail.Sections = []DetailSection{
 			{
-				Title: "事件详情",
+				Title: "Event Details",
 				Items: []KeyValue{
 					{Key: "Type", Value: ev.Type, Level: detail.Health},
 					{Key: "Reason", Value: ev.Reason},
@@ -1728,7 +1728,7 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 	case KindClusterRoleBindings:
 		return c.getClusterRoleBindingDetail(ctx, name)
 	default:
-		return nil, fmt.Errorf("暂不支持查看 %s 详情", kind)
+		return nil, fmt.Errorf("detail view not supported for %s", kind)
 	}
 
 	return detail, nil
@@ -1812,7 +1812,7 @@ func (c *Client) findPodRelations(ctx context.Context, pod *corev1.Pod) []Resour
 		Kind:      KindServiceAccounts,
 		Namespace: pod.Namespace,
 		Name:      saName,
-		Status:    "RBAC 身份",
+		Status:    "RBAC Identity",
 	})
 	for _, owner := range pod.OwnerReferences {
 		if rk, ok := InvolvedKindToResourceKind(owner.Kind); ok {
@@ -2295,14 +2295,14 @@ func nodeConditionsToKV(conds []corev1.NodeCondition) []KeyValue {
 
 func buildConditionsSection(title string, items []KeyValue) DetailSection {
 	if len(items) == 0 {
-		items = []KeyValue{{Key: "-", Value: "无"}}
+		items = []KeyValue{{Key: "-", Value: "None"}}
 	}
 	return DetailSection{Title: title, Items: items}
 }
 
 func buildMapSection(title string, m map[string]string) DetailSection {
 	if len(m) == 0 {
-		return DetailSection{Title: title, Items: []KeyValue{{Key: "-", Value: "无"}}}
+		return DetailSection{Title: title, Items: []KeyValue{{Key: "-", Value: "None"}}}
 	}
 	keys := make([]string, 0, len(m))
 	for k := range m {

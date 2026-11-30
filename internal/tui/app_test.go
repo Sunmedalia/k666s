@@ -1,9 +1,11 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"k666s/internal/diag"
@@ -11,6 +13,7 @@ import (
 )
 
 func samplePodList() *k8s.ResourceList {
+	now := time.Now()
 	return &k8s.ResourceList{
 		Kind: k8s.KindPods,
 		Columns: []k8s.TableColumn{
@@ -18,6 +21,7 @@ func samplePodList() *k8s.ResourceList {
 			{Title: "NAME", Weight: 30, Min: 16},
 			{Title: "READY", Weight: 8, Min: 6},
 			{Title: "STATUS", Weight: 16, Min: 10},
+			{Title: "RESTARTS", Weight: 9, Min: 8},
 		},
 		Items: []k8s.ResourceItem{
 			{
@@ -26,8 +30,9 @@ func samplePodList() *k8s.ResourceList {
 				Name:       "coredns-1",
 				Status:     "Running",
 				Health:     k8s.HealthOK,
-				Cells:      []string{"kube-system", "coredns-1", "1/1", "Running"},
+				Cells:      []string{"kube-system", "coredns-1", "1/1", "Running", "2"},
 				SearchText: "kube-system coredns-1 running",
+				CreatedAt:  now.Add(-2 * time.Hour),
 			},
 			{
 				Kind:       k8s.KindPods,
@@ -35,20 +40,64 @@ func samplePodList() *k8s.ResourceList {
 				Name:       "payments-crash",
 				Status:     "CrashLoopBackOff",
 				Health:     k8s.HealthError,
-				Cells:      []string{"prod", "payments-crash", "0/1", "CrashLoopBackOff"},
+				Cells:      []string{"prod", "payments-crash", "0/1", "CrashLoopBackOff", "15"},
 				SearchText: "prod payments-crash crashloopbackoff",
+				CreatedAt:  now.Add(-10 * time.Minute),
 			},
 		},
 	}
 }
 
-func TestAppNavigationSearchAndAbnormalFilter(t *testing.T) {
+func assertNoCJK(t *testing.T, s string) {
+	t.Helper()
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			t.Fatalf("TUI output must be English-only, found Han rune %q", r)
+		}
+	}
+}
+
+func TestSidebarOrderHasRBACAtBottom(t *testing.T) {
+	var hotkeys []string
+	for _, e := range navEntries {
+		if !e.isHeader && e.hotkey != "" {
+			hotkeys = append(hotkeys, e.hotkey)
+		}
+	}
+	want := "1,2,3,4,5,6,7,8,9"
+	if got := strings.Join(hotkeys, ","); got != want {
+		t.Fatalf("sidebar hotkeys not in numeric order: got %s, want %s", got, want)
+	}
+	last := navEntries[len(navEntries)-1]
+	if last.kind != k8s.KindClusterRoleBindings {
+		t.Fatalf("expected RBAC group at bottom of sidebar, last entry is %+v", last)
+	}
+}
+
+func TestAppNavigationSearchSortAndAbnormalFilter(t *testing.T) {
 	app := NewApp(nil, "all", 4*time.Second)
 	app.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
 	app.Update(listLoadedMsg{kind: k8s.KindPods, list: samplePodList()})
 
 	if len(app.table.filtered) != 2 {
 		t.Fatalf("expected 2 items, got %d", len(app.table.filtered))
+	}
+
+	// Cycle sort col to RESTARTS (index 4) and toggle DESC (O)
+	for i := 0; i < 4; i++ {
+		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'S'}})
+	}
+	if app.table.sortCol != 4 {
+		t.Fatalf("expected sortCol=4 (RESTARTS), got %d", app.table.sortCol)
+	}
+	// ASC numeric: 2 before 15
+	if app.table.filtered[0].Name != "coredns-1" {
+		t.Fatalf("expected coredns-1 (2 restarts) first in ASC, got %s", app.table.filtered[0].Name)
+	}
+	// Toggle DESC (O): 15 before 2
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}})
+	if app.table.filtered[0].Name != "payments-crash" {
+		t.Fatalf("expected payments-crash (15 restarts) first in DESC, got %s", app.table.filtered[0].Name)
 	}
 
 	// Toggle abnormal-only (!)
@@ -73,8 +122,8 @@ func TestAppNavigationSearchAndAbnormalFilter(t *testing.T) {
 		t.Fatalf("expected coredns-1 after search, got %+v", app.table.filtered)
 	}
 
-	// Render view should not panic and should include core UI markers
 	out := app.View()
+	assertNoCJK(t, out)
 	if !strings.Contains(out, "k666s") || !strings.Contains(out, "coredns-1") {
 		t.Errorf("rendered view missing expected elements")
 	}
@@ -89,7 +138,7 @@ func TestAppViewSwitchingAndHelpModal(t *testing.T) {
 			Findings: []diag.Finding{
 				{
 					Severity:   diag.SeverityCritical,
-					Category:   "镜像拉取失败",
+					Category:   "Image Pull",
 					Kind:       k8s.KindPods,
 					Namespace:  "prod",
 					Name:       "broken-web",
@@ -102,23 +151,24 @@ func TestAppViewSwitchingAndHelpModal(t *testing.T) {
 		},
 	})
 
-	// Press 2 -> Health diagnostics view
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
 	if app.activeKind != k8s.KindHealth {
 		t.Fatalf("expected KindHealth after pressing '2', got %s", app.activeKind)
 	}
 	v := app.View()
-	if !strings.Contains(v, "broken-web") || !strings.Contains(v, "镜像拉取失败") {
+	assertNoCJK(t, v)
+	if !strings.Contains(v, "broken-web") || !strings.Contains(v, "Image Pull") {
 		t.Errorf("health view missing diagnostic finding")
 	}
 
-	// Open and close Help modal
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 	if app.modal.kind != modalHelp {
 		t.Fatalf("expected modalHelp after pressing '?'")
 	}
-	if !strings.Contains(app.View(), "快捷键帮助") {
-		t.Errorf("help modal did not render help content")
+	hv := app.View()
+	assertNoCJK(t, hv)
+	if !strings.Contains(hv, "Keyboard Shortcuts") {
+		t.Errorf("help modal did not render English help content")
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	if app.modal.kind != modalNone {
@@ -126,7 +176,7 @@ func TestAppViewSwitchingAndHelpModal(t *testing.T) {
 	}
 }
 
-func TestDetailSecretMaskToggleAndConfirmModal(t *testing.T) {
+func TestDetailSecretMaskToggleAndRBACViews(t *testing.T) {
 	app := NewApp(nil, "default", 4*time.Second)
 	app.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
 
@@ -145,29 +195,19 @@ func TestDetailSecretMaskToggleAndConfirmModal(t *testing.T) {
 	}
 
 	maskedView := app.View()
+	assertNoCJK(t, maskedView)
 	if strings.Contains(maskedView, "my-secret-pass-999") {
 		t.Fatalf("secret value must be masked by default in TUI")
 	}
 
-	// Press 'b' to reveal secret plaintext
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
 	revealedView := app.View()
+	assertNoCJK(t, revealedView)
 	if !strings.Contains(revealedView, "my-secret-pass-999") {
 		t.Fatalf("secret value should appear after pressing 'b'")
 	}
-}
 
-func TestRBACViewsRulesTabAndCanIModal(t *testing.T) {
-	app := NewApp(nil, "default", 4*time.Second)
-	app.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
-
-	// Press '9' -> ServiceAccounts view
-	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'9'}})
-	if app.activeKind != k8s.KindServiceAccounts {
-		t.Fatalf("expected KindServiceAccounts after pressing '9', got %s", app.activeKind)
-	}
-
-	// Open Role detail -> should auto-focus tabRules
+	// Switch to Role detail -> auto-focus tabRules & Can-I modal
 	roleDetail := &k8s.ResourceDetail{
 		Kind:      k8s.KindRoles,
 		Namespace: "prod",
@@ -182,12 +222,12 @@ func TestRBACViewsRulesTabAndCanIModal(t *testing.T) {
 	if app.detail.activeTab() != tabRules {
 		t.Fatalf("expected Role detail to auto-focus tabRules, got %v", app.detail.activeTab())
 	}
-	view := app.View()
-	if !strings.Contains(view, "deployments") || !strings.Contains(view, "secrets") {
+	rv := app.View()
+	assertNoCJK(t, rv)
+	if !strings.Contains(rv, "deployments") || !strings.Contains(rv, "secrets") {
 		t.Errorf("Rules tab did not render policy rules")
 	}
 
-	// Press 'I' -> open Can-I modal and display result
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'I'}})
 	if app.modal.kind != modalCanI {
 		t.Fatalf("expected modalCanI after pressing 'I', got %v", app.modal.kind)
@@ -199,8 +239,71 @@ func TestRBACViewsRulesTabAndCanIModal(t *testing.T) {
 		Resource:  "pods",
 		Allowed:   true,
 	}})
-	canIView := app.View()
-	if !strings.Contains(canIView, "ALLOWED") || !strings.Contains(canIView, "ci-bot") {
+	cv := app.View()
+	assertNoCJK(t, cv)
+	if !strings.Contains(cv, "ALLOWED") || !strings.Contains(cv, "ci-bot") {
 		t.Errorf("Can-I modal did not render ALLOWED result")
+	}
+}
+
+func TestLogPaginationAndHighlightOnlySearch(t *testing.T) {
+	app := NewApp(nil, "default", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
+	app.mode = modeLogs
+	app.logs.open(k8s.KindPods, "default", "api-0", []string{"api"})
+	app.logs.resize(100, 17)
+
+	for i := 1; i <= 60; i++ {
+		text := fmt.Sprintf("info line %02d", i)
+		if i == 10 || i == 45 {
+			text = fmt.Sprintf("ERROR timeout line %02d", i)
+		}
+		app.logs.appendLine(k8s.LogLine{Timestamp: "10:00:00.000", Text: text})
+	}
+
+	// Verify pagination: first page -> next page -> prev page
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	p1, totalP, _, _, totalL := app.logs.pageInfo()
+	if p1 != 1 || totalP < 3 || totalL != 60 {
+		t.Fatalf("unexpected pagination state: page=%d/%d totalLines=%d", p1, totalP, totalL)
+	}
+
+	app.Update(tea.KeyMsg{Type: tea.KeyRight})
+	p2, _, _, _, _ := app.logs.pageInfo()
+	if p2 != 2 {
+		t.Fatalf("expected page 2 after Right arrow, got %d", p2)
+	}
+
+	app.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	pBack, _, _, _, _ := app.logs.pageInfo()
+	if pBack != 1 {
+		t.Fatalf("expected page 1 after Left arrow, got %d", pBack)
+	}
+
+	// Search must highlight ONLY and preserve all 60 lines (no filter-only hiding)
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	for _, r := range "timeout" {
+		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if len(app.logs.renderedLines) != 60 {
+		t.Fatalf("highlight-only search must preserve all 60 log lines, got %d", len(app.logs.renderedLines))
+	}
+	if len(app.logs.matchLines) != 2 {
+		t.Fatalf("expected 2 match hits for 'timeout', got %d", len(app.logs.matchLines))
+	}
+	if app.logs.matchIdx != 0 {
+		t.Fatalf("expected Enter to jump to first match (0), got %d", app.logs.matchIdx)
+	}
+	// Press 'n' -> jump to second match
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	if app.logs.matchIdx != 1 {
+		t.Fatalf("expected 'n' to jump to match 1, got %d", app.logs.matchIdx)
+	}
+
+	lv := app.View()
+	assertNoCJK(t, lv)
+	if !strings.Contains(lv, "PAGE ") || !strings.Contains(lv, "HIGHLIGHT: timeout (2/2)") {
+		t.Errorf("log view missing expected PAGE or HIGHLIGHT indicators")
 	}
 }

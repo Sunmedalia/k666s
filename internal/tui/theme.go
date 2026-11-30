@@ -37,12 +37,6 @@ var (
 			Bold(true).
 			Padding(0, 1)
 
-	stylePFBadge = lipgloss.NewStyle().
-			Background(colorAccent).
-			Foreground(colorBadgeText).
-			Bold(true).
-			Padding(0, 1)
-
 	styleHeaderBg = lipgloss.NewStyle().
 			Background(lipgloss.Color("#181825")).
 			Foreground(colorText)

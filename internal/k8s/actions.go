@@ -19,7 +19,7 @@ func (c *Client) Scale(ctx context.Context, kind ResourceKind, namespace, name s
 		return ErrReadOnly
 	}
 	if replicas < 0 {
-		return fmt.Errorf("副本数不能为负数")
+		return fmt.Errorf("replicas cannot be negative")
 	}
 	cs := c.Clientset()
 	switch kind {
@@ -40,7 +40,7 @@ func (c *Client) Scale(ctx context.Context, kind ResourceKind, namespace, name s
 		_, err = cs.AppsV1().StatefulSets(namespace).UpdateScale(ctx, name, scale, metav1.UpdateOptions{})
 		return err
 	default:
-		return fmt.Errorf("%s 不支持扩缩容", kind)
+		return fmt.Errorf("%s does not support scaling", kind)
 	}
 }
 
@@ -76,7 +76,7 @@ func (c *Client) RolloutRestart(ctx context.Context, kind ResourceKind, namespac
 		_, err = cs.AppsV1().DaemonSets(namespace).Patch(ctx, name, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{})
 		return err
 	default:
-		return fmt.Errorf("%s 不支持滚动重启", kind)
+		return fmt.Errorf("%s does not support rollout restart", kind)
 	}
 }
 
@@ -133,7 +133,7 @@ func (c *Client) Delete(ctx context.Context, kind ResourceKind, namespace, name 
 	case KindClusterRoleBindings:
 		return cs.RbacV1().ClusterRoleBindings().Delete(ctx, name, opts)
 	default:
-		return fmt.Errorf("不支持删除 %s 资源", kind)
+		return fmt.Errorf("delete is not supported for %s", kind)
 	}
 }
 
@@ -161,16 +161,16 @@ func (c *Client) ApplyYAML(ctx context.Context, kind ResourceKind, namespace, na
 	}
 	gvr, namespaced, ok := resourceKindToGVR(kind)
 	if !ok {
-		return fmt.Errorf("%s 不支持在线编辑更新", kind)
+		return fmt.Errorf("YAML edit is not supported for %s", kind)
 	}
 
 	jsonBytes, err := yaml.YAMLToJSON([]byte(yamlText))
 	if err != nil {
-		return fmt.Errorf("YAML 解析失败: %w", err)
+		return fmt.Errorf("YAML parse error: %w", err)
 	}
 	obj := &unstructured.Unstructured{}
 	if err := json.Unmarshal(jsonBytes, &obj.Object); err != nil {
-		return fmt.Errorf("对象反序列化失败: %w", err)
+		return fmt.Errorf("object unmarshal error: %w", err)
 	}
 	// Strip status so API server doesn't reject status mutations
 	delete(obj.Object, "status")
@@ -190,14 +190,14 @@ func (c *Client) ApplyYAML(ctx context.Context, kind ResourceKind, namespace, na
 	if obj.GetResourceVersion() == "" {
 		existing, err := resClient.Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			return fmt.Errorf("获取最新对象版本失败: %w", err)
+			return fmt.Errorf("failed to fetch current resourceVersion: %w", err)
 		}
 		obj.SetResourceVersion(existing.GetResourceVersion())
 	}
 
 	_, err = resClient.Update(ctx, obj, metav1.UpdateOptions{})
 	if err != nil {
-		return fmt.Errorf("提交更新失败: %w", err)
+		return fmt.Errorf("update failed: %w", err)
 	}
 	return nil
 }

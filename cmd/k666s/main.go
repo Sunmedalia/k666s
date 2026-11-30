@@ -28,8 +28,8 @@ func main() {
 
 	rootCmd := &cobra.Command{
 		Use:   "k666s",
-		Short: "简洁、全面的 Go Kubernetes 运维管理与故障排查 TUI 工具",
-		Long:  "k666s 是一款面向日常管理与故障定位的 Kubernetes 终端 TUI 工具，内置智能巡检、分色日志流、精简 YAML 与 Secret 可视化管理。",
+		Short: "Fast, clean Go TUI for Kubernetes management, RBAC, and troubleshooting",
+		Long:  "k666s is a single-binary Kubernetes terminal UI for cluster management, diagnostics, log viewing, YAML/Secret inspection, and SA/RBAC administration.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			client, err := k8s.NewClient(kubeconfig, ctxName, readOnly)
 			if err != nil {
@@ -38,21 +38,21 @@ func main() {
 			app := tui.NewApp(client, namespace, refresh)
 			p := tea.NewProgram(app, tea.WithAltScreen())
 			if _, err := p.Run(); err != nil {
-				return fmt.Errorf("TUI 运行异常: %w", err)
+				return fmt.Errorf("TUI runtime error: %w", err)
 			}
 			return nil
 		},
 	}
 
-	rootCmd.PersistentFlags().StringVar(&kubeconfig, "kubeconfig", "", "指定 kubeconfig 路径（默认遵循 $KUBECONFIG / ~/.kube/config）")
-	rootCmd.PersistentFlags().StringVar(&ctxName, "context", "", "指定 Kubernetes context 名称")
-	rootCmd.PersistentFlags().StringVarP(&namespace, "namespace", "n", "all", "初始命名空间（默认 all 查看全部命名空间）")
-	rootCmd.PersistentFlags().BoolVar(&readOnly, "readonly", false, "以只读排查模式启动，禁止所有集群变更操作")
-	rootCmd.PersistentFlags().DurationVar(&refresh, "refresh", 4*time.Second, "后台自动刷新间隔")
+	rootCmd.PersistentFlags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file (default: $KUBECONFIG or ~/.kube/config)")
+	rootCmd.PersistentFlags().StringVar(&ctxName, "context", "", "Kubernetes context name override")
+	rootCmd.PersistentFlags().StringVarP(&namespace, "namespace", "n", "all", "Initial namespace (default: all)")
+	rootCmd.PersistentFlags().BoolVar(&readOnly, "readonly", false, "Start in read-only mode (blocks all mutating operations)")
+	rootCmd.PersistentFlags().DurationVar(&refresh, "refresh", 4*time.Second, "Background auto-refresh interval")
 
 	doctorCmd := &cobra.Command{
 		Use:   "doctor",
-		Short: "执行非交互式集群健康巡检并输出根因排查报告",
+		Short: "Run non-interactive cluster health & RBAC diagnostics",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runDoctor(kubeconfig, ctxName, namespace)
 		},
@@ -60,7 +60,7 @@ func main() {
 
 	versionCmd := &cobra.Command{
 		Use:   "version",
-		Short: "输出 k666s 版本信息",
+		Short: "Print k666s version",
 		Run: func(cmd *cobra.Command, args []string) {
 			fmt.Printf("k666s %s\n", version)
 		},
@@ -69,7 +69,7 @@ func main() {
 	rootCmd.AddCommand(doctorCmd, versionCmd)
 
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintf(os.Stderr, "错误: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -84,7 +84,7 @@ func runDoctor(kubeconfig, ctxName, namespace string) error {
 
 	snap, err := client.FetchSnapshot(ctx, namespace)
 	if err != nil {
-		return fmt.Errorf("采集集群状态失败: %w", err)
+		return fmt.Errorf("failed to fetch cluster snapshot: %w", err)
 	}
 	rep := diag.Analyze(snap)
 
@@ -100,18 +100,18 @@ func runDoctor(kubeconfig, ctxName, namespace string) error {
 			readyNodes++
 		}
 	}
-	fmt.Println(titleStyle.Render("k666s 集群健康巡检报告"))
+	fmt.Println(titleStyle.Render("k666s Cluster Health & RBAC Diagnostics"))
 	fmt.Printf("  Context: %s  |  Version: %s  |  Namespace: %s\n", client.CurrentContext(), client.ServerVersion(), namespace)
 	fmt.Printf("  Nodes: %d/%d Ready  |  Pods: %d  |  Deployments: %d  |  Services: %d\n",
 		readyNodes, len(snap.Nodes), len(snap.Pods), len(snap.Deployments), len(snap.Services))
 	fmt.Println(mutedStyle.Render(strings.Repeat("─", 76)))
 
 	if len(rep.Findings) == 0 {
-		fmt.Println(okStyle.Render("✓ " + rep.Summary()))
+		fmt.Println(okStyle.Render("OK: " + rep.Summary()))
 		return nil
 	}
 
-	fmt.Println(errStyle.Render("▲ " + rep.Summary()))
+	fmt.Println(errStyle.Render("! " + rep.Summary()))
 	fmt.Println()
 	for i, f := range rep.Findings {
 		sev := warnStyle.Render("[" + f.Severity.String() + "]")
@@ -120,9 +120,9 @@ func runDoctor(kubeconfig, ctxName, namespace string) error {
 		} else if f.Severity == diag.SeverityInfo {
 			sev = mutedStyle.Render("[" + f.Severity.String() + "]")
 		}
-		fmt.Printf("%d. %s %s  %s — %s\n", i+1, sev, titleStyle.Render(f.Category), f.TargetID(), f.Title)
-		fmt.Printf("   根因: %s\n", f.RootCause)
-		fmt.Printf("   建议: %s\n\n", okStyle.Render(f.Suggestion))
+		fmt.Printf("%d. %s %s  %s - %s\n", i+1, sev, titleStyle.Render(f.Category), f.TargetID(), f.Title)
+		fmt.Printf("   Root Cause: %s\n", f.RootCause)
+		fmt.Printf("   Suggestion: %s\n\n", okStyle.Render(f.Suggestion))
 	}
 	return nil
 }

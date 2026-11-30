@@ -56,15 +56,15 @@ type Report struct {
 	InfoCount     int
 }
 
-// Summary returns a short Chinese status line.
+// Summary returns a concise English status summary.
 func (r *Report) Summary() string {
 	if len(r.Findings) == 0 {
-		return "集群健康：未发现异常问题"
+		return "Cluster Healthy: no issues detected"
 	}
-	return fmt.Sprintf("发现 %d 项异常（严重 %d / 警告 %d / 提示 %d）", len(r.Findings), r.CriticalCount, r.WarningCount, r.InfoCount)
+	return fmt.Sprintf("Found %d issue(s) (Critical: %d, Warning: %d, Info: %d)", len(r.Findings), r.CriticalCount, r.WarningCount, r.InfoCount)
 }
 
-// Analyze inspects a ClusterSnapshot and produces sorted, deduplicated diagnostics.
+// Analyze inspects a ClusterSnapshot and produces sorted diagnostics.
 func Analyze(snap *k8s.ClusterSnapshot) *Report {
 	rep := &Report{}
 	if snap == nil {
@@ -137,7 +137,6 @@ func containsFold(s, sub string) bool {
 	if len(s) < len(sub) {
 		return false
 	}
-	// ASCII case-insensitive check sufficient for K8s reason strings
 	for i := 0; i <= len(s)-len(sub); i++ {
 		match := true
 		for j := 0; j < len(sub); j++ {

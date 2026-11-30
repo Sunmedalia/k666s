@@ -16,11 +16,11 @@ type navEntry struct {
 }
 
 var navEntries = []navEntry{
-	{isHeader: true, title: "概览与排查"},
-	{title: "Overview 概览", kind: k8s.KindOverview, hotkey: "1"},
-	{title: "Health 诊断", kind: k8s.KindHealth, hotkey: "2"},
+	{isHeader: true, title: "OVERVIEW & DIAG"},
+	{title: "Overview", kind: k8s.KindOverview, hotkey: "1"},
+	{title: "Health", kind: k8s.KindHealth, hotkey: "2"},
 
-	{isHeader: true, title: "工作负载"},
+	{isHeader: true, title: "WORKLOADS"},
 	{title: "Pods", kind: k8s.KindPods, hotkey: "3"},
 	{title: "Deployments", kind: k8s.KindDeployments, hotkey: "4"},
 	{title: "StatefulSets", kind: k8s.KindStatefulSets},
@@ -28,30 +28,30 @@ var navEntries = []navEntry{
 	{title: "Jobs", kind: k8s.KindJobs},
 	{title: "CronJobs", kind: k8s.KindCronJobs},
 
-	{isHeader: true, title: "网络"},
+	{isHeader: true, title: "NETWORK"},
 	{title: "Services", kind: k8s.KindServices, hotkey: "5"},
 	{title: "Ingresses", kind: k8s.KindIngresses},
 	{title: "Endpoints", kind: k8s.KindEndpoints},
 	{title: "NetworkPolicies", kind: k8s.KindNetworkPolicies},
 
-	{isHeader: true, title: "配置与存储"},
+	{isHeader: true, title: "CONFIG & STORAGE"},
 	{title: "ConfigMaps", kind: k8s.KindConfigMaps, hotkey: "6"},
 	{title: "Secrets", kind: k8s.KindSecrets},
 	{title: "PVCs", kind: k8s.KindPVCs},
 	{title: "PVs", kind: k8s.KindPVs},
 	{title: "StorageClasses", kind: k8s.KindStorageClasses},
 
-	{isHeader: true, title: "权限与认证 (RBAC)"},
+	{isHeader: true, title: "CLUSTER & EVENTS"},
+	{title: "Nodes", kind: k8s.KindNodes, hotkey: "7"},
+	{title: "Namespaces", kind: k8s.KindNamespaces},
+	{title: "Events", kind: k8s.KindEvents, hotkey: "8"},
+
+	{isHeader: true, title: "RBAC & AUTH"},
 	{title: "ServiceAccounts", kind: k8s.KindServiceAccounts, hotkey: "9"},
 	{title: "Roles", kind: k8s.KindRoles},
 	{title: "ClusterRoles", kind: k8s.KindClusterRoles},
 	{title: "RoleBindings", kind: k8s.KindRoleBindings},
 	{title: "ClusterRoleBinds", kind: k8s.KindClusterRoleBindings},
-
-	{isHeader: true, title: "集群与事件"},
-	{title: "Nodes", kind: k8s.KindNodes, hotkey: "7"},
-	{title: "Namespaces", kind: k8s.KindNamespaces},
-	{title: "Events", kind: k8s.KindEvents, hotkey: "8"},
 }
 
 type sidebarModel struct {
@@ -60,7 +60,6 @@ type sidebarModel struct {
 }
 
 func newSidebarModel() sidebarModel {
-	// Default selection: Pods
 	idx := indexOfKind(k8s.KindPods)
 	if idx < 0 {
 		idx = 1
@@ -114,7 +113,6 @@ func (s *sidebarModel) render(width, height int, focused bool, activeKind k8s.Re
 		return ""
 	}
 
-	// Calculate scroll window so active cursor is always visible
 	start := 0
 	if s.cursor >= innerH {
 		start = s.cursor - innerH + 2
@@ -132,16 +130,13 @@ func (s *sidebarModel) render(width, height int, focused bool, activeKind k8s.Re
 		}
 		label := e.title
 		if e.kind == k8s.KindHealth && issueCount > 0 {
-			label = fmt.Sprintf("Health 诊断 (%d)", issueCount)
+			label = fmt.Sprintf("Health (%d)", issueCount)
 		}
 		prefix := "  "
 		if e.kind == activeKind {
-			prefix = "▸ "
+			prefix = "> "
 		}
-		hk := ""
-		if e.hotkey != "" {
-			hk = e.hotkey
-		}
+		hk := e.hotkey
 		avail := innerW - 2
 		if hk != "" {
 			avail -= 2

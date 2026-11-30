@@ -99,7 +99,7 @@ func (c *Client) StreamLogs(ctx context.Context, opts LogOptions, out chan<- Log
 			return err
 		}
 		if len(pods.Items) == 0 {
-			emitLine(ctx, out, LogLine{IsSystem: true, Text: "未找到该工作负载下正在运行的 Pod"})
+			emitLine(ctx, out, LogLine{IsSystem: true, Text: "No running pods found for this workload"})
 			return nil
 		}
 		for _, p := range pods.Items {
@@ -116,11 +116,11 @@ func (c *Client) StreamLogs(ctx context.Context, opts LogOptions, out chan<- Log
 		}
 
 	default:
-		return fmt.Errorf("资源类型 %s 不支持日志查看", opts.Kind)
+		return fmt.Errorf("logs not supported for resource kind %s", opts.Kind)
 	}
 
 	if len(targets) == 0 {
-		emitLine(ctx, out, LogLine{IsSystem: true, Text: "未找到可读取日志的容器"})
+		emitLine(ctx, out, LogLine{IsSystem: true, Text: "No containers found for log streaming"})
 		return nil
 	}
 
@@ -152,7 +152,7 @@ func (c *Client) StreamLogs(ctx context.Context, opts LogOptions, out chan<- Log
 				emitLine(ctx, out, LogLine{
 					Source:   t.label,
 					IsSystem: true,
-					Text:     fmt.Sprintf("[读取日志失败: %v]", err),
+					Text:     fmt.Sprintf("[log stream failed: %v]", err),
 				})
 				errMu.Lock()
 				if firstErr == nil {
@@ -175,7 +175,7 @@ func (c *Client) StreamLogs(ctx context.Context, opts LogOptions, out chan<- Log
 				}
 				if rerr != nil {
 					if rerr != io.EOF && ctx.Err() == nil {
-						emitLine(ctx, out, LogLine{Source: t.label, IsSystem: true, Text: fmt.Sprintf("[日志流中断: %v]", rerr)})
+						emitLine(ctx, out, LogLine{Source: t.label, IsSystem: true, Text: fmt.Sprintf("[log stream interrupted: %v]", rerr)})
 					}
 					return
 				}
@@ -214,7 +214,7 @@ func (c *Client) workloadSelector(ctx context.Context, kind ResourceKind, namesp
 		sel = d.Spec.Selector
 	}
 	if sel == nil {
-		return "", fmt.Errorf("未找到工作负载 Selector")
+		return "", fmt.Errorf("workload selector is empty")
 	}
 	s, err := metav1.LabelSelectorAsSelector(sel)
 	if err != nil {

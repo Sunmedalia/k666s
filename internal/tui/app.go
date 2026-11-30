@@ -291,7 +291,7 @@ func (a *App) setToast(msg string, isErr bool) {
 }
 
 func (a *App) mainPaneDims() (sideW, mainW, bodyH int) {
-	bodyH = maxInt(a.height-3, 8) // 2 header + 1 footer
+	bodyH = maxInt(a.height-3, 8)
 	if a.sidebar.collapsed || a.mode != modeMain || a.width < 88 {
 		return 0, a.width, bodyH
 	}
@@ -315,7 +315,6 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		cmds := []tea.Cmd{a.tickCmd()}
-		// Pause background list refreshes while typing or viewing a modal
 		if a.modal.kind == modalNone && !a.table.searching && !a.logs.searching && !a.yaml.searching {
 			cmds = append(cmds, a.fetchSnapshotCmd())
 			if a.mode == modeMain && a.activeKind != k8s.KindOverview && a.activeKind != k8s.KindHealth {
@@ -327,7 +326,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case snapshotLoadedMsg:
 		a.loading = false
 		if msg.err != nil {
-			a.setToast("集群同步失败: "+msg.err.Error(), true)
+			a.setToast("Cluster sync failed: "+msg.err.Error(), true)
 			return a, nil
 		}
 		a.snapshot = msg.snap
@@ -339,7 +338,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case listLoadedMsg:
 		a.loading = false
 		if msg.err != nil {
-			a.setToast("加载列表失败: "+msg.err.Error(), true)
+			a.setToast("List load failed: "+msg.err.Error(), true)
 			return a, nil
 		}
 		if msg.kind == a.activeKind {
@@ -357,7 +356,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case detailLoadedMsg:
 		a.loading = false
 		if msg.err != nil {
-			a.setToast("加载详情失败: "+msg.err.Error(), true)
+			a.setToast("Detail load failed: "+msg.err.Error(), true)
 			return a, nil
 		}
 		if msg.toYAML {
@@ -378,12 +377,12 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case containersLoadedMsg:
 		if msg.err != nil {
-			a.setToast("获取容器列表失败: "+msg.err.Error(), true)
+			a.setToast("Failed to list containers: "+msg.err.Error(), true)
 			return a, nil
 		}
 		if msg.forExec {
 			if len(msg.containers) == 0 {
-				a.setToast("该 Pod 没有可用容器", true)
+				a.setToast("No containers found in pod", true)
 				return a, nil
 			}
 			if len(msg.containers) == 1 {
@@ -393,7 +392,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.modal.targetNS = msg.namespace
 			a.modal.targetName = msg.name
 			a.modal.forExec = true
-			a.modal.openSelect(modalSelectContainer, "选择要进入终端的容器", msg.containers, msg.containers[0])
+			a.modal.openSelect(modalSelectContainer, "Select Container for Exec", msg.containers, msg.containers[0])
 			return a, nil
 		}
 		a.prevMode = a.mode
@@ -425,9 +424,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case execFinishedMsg:
 		if msg.err != nil {
-			a.setToast("容器终端退出: "+msg.err.Error(), true)
+			a.setToast("Exec exited: "+msg.err.Error(), true)
 		} else {
-			a.setToast("已退出容器终端并返回 k666s", false)
+			a.setToast("Returned from container shell", false)
 		}
 		return a, nil
 
@@ -451,17 +450,17 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case editorFinishedMsg:
 		defer os.Remove(msg.tempFile)
 		if msg.err != nil {
-			a.setToast("编辑器退出异常: "+msg.err.Error(), true)
+			a.setToast("Editor error: "+msg.err.Error(), true)
 			return a, nil
 		}
 		editedBytes, err := os.ReadFile(msg.tempFile)
 		if err != nil {
-			a.setToast("读取编辑文件失败: "+err.Error(), true)
+			a.setToast("Failed to read edited file: "+err.Error(), true)
 			return a, nil
 		}
 		edited := strings.TrimSpace(string(editedBytes))
 		if edited == "" || edited == strings.TrimSpace(msg.origYAML) {
-			a.setToast("配置未修改，已跳过提交", false)
+			a.setToast("No changes detected; skipped update", false)
 			return a, nil
 		}
 		return a, func() tea.Msg {
@@ -470,7 +469,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if err := a.client.ApplyYAML(ctx, msg.kind, msg.namespace, msg.name, edited); err != nil {
 				return actionResultMsg{err: err}
 			}
-			return actionResultMsg{msg: fmt.Sprintf("已更新 %s/%s 配置", msg.kind, msg.name)}
+			return actionResultMsg{msg: fmt.Sprintf("Updated %s/%s", msg.kind, msg.name)}
 		}
 
 	case tea.KeyMsg:
@@ -482,18 +481,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	k := msg.String()
 
-	// Always allow Ctrl+C clean exit
 	if k == "ctrl+c" {
 		a.cleanup()
 		return a, tea.Quit
 	}
 
-	// 1. Active modal intercepts all keys
 	if a.modal.kind != modalNone {
 		return a.handleModalKey(msg)
 	}
 
-	// 2. Active inline search input intercepts keys
 	if a.mode == modeMain && a.table.searching {
 		return a.handleTableSearchKey(msg)
 	}
@@ -507,7 +503,6 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.handleYAMLSearchKey(msg, &a.detail.yaml)
 	}
 
-	// 3. Global shortcuts
 	switch k {
 	case "?":
 		a.modal.kind = modalHelp
@@ -519,18 +514,8 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		a.exitSubMode()
 		return a, nil
-	case "F":
-		if a.mode != modeLogs {
-			var list []k8s.PortForwardSession
-			if a.client != nil && a.client.PortForwards != nil {
-				list = a.client.PortForwards.List()
-			}
-			a.modal.openPortForwardList(list)
-			return a, nil
-		}
 	}
 
-	// 4. Route by active view mode
 	switch a.mode {
 	case modeLogs:
 		return a.handleLogViewKey(msg)
@@ -558,9 +543,6 @@ func (a *App) exitSubMode() {
 
 func (a *App) cleanup() {
 	a.logs.stop()
-	if a.client != nil && a.client.PortForwards != nil {
-		a.client.PortForwards.StopAll()
-	}
 }
 
 func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -568,7 +550,6 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	_, _, bodyH := a.mainPaneDims()
 	visRows := maxInt(bodyH-5, 4)
 
-	// Quick view jump 1-8
 	switch k {
 	case "1":
 		return a, a.switchKind(k8s.KindOverview)
@@ -613,20 +594,19 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	case "n":
 		opts := append([]string{"all"}, a.namespaces...)
-		a.modal.openSelect(modalSelectNamespace, "切换 Namespace", opts, a.namespace)
+		a.modal.openSelect(modalSelectNamespace, "Switch Namespace", opts, a.namespace)
 		return a, nil
 	case "c":
 		if a.client != nil {
-			a.modal.openSelect(modalSelectContext, "切换 Kubernetes Context", a.client.Contexts(), a.client.CurrentContext())
+			a.modal.openSelect(modalSelectContext, "Switch Kubernetes Context", a.client.Contexts(), a.client.CurrentContext())
 		}
 		return a, nil
 	case "r":
 		a.loading = true
-		a.setToast("正在刷新集群数据...", false)
+		a.setToast("Refreshing cluster data...", false)
 		return a, tea.Batch(a.fetchSnapshotCmd(), a.fetchListCmd(a.activeKind), a.fetchNamespacesCmd())
 	}
 
-	// Sidebar navigation when sidebar is focused
 	if a.focus == focusSidebar {
 		switch k {
 		case "up", "k":
@@ -642,7 +622,6 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 
-	// Main pane: Overview
 	if a.activeKind == k8s.KindOverview {
 		switch k {
 		case "up", "k":
@@ -657,7 +636,6 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 
-	// Main pane: Health diagnostics
 	if a.activeKind == k8s.KindHealth {
 		switch k {
 		case "up", "k":
@@ -673,7 +651,7 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if f := a.health.selected(); f != nil && f.Kind.SupportsLogs() {
 				return a, a.fetchContainersCmd(f.Kind, f.Namespace, f.Name, false)
 			}
-			a.setToast("当前选中的异常对象不支持日志查看", true)
+			a.setToast("Selected finding does not support logs", true)
 		}
 		return a, nil
 	}
@@ -686,15 +664,22 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		a.table.move(1, visRows)
 	case "pgup", "ctrl+u":
 		a.table.move(-visRows/2, visRows)
-	case "pgdown", "ctrl+d":
-		if k == "ctrl+d" {
-			return a.promptDeleteSelected()
-		}
+	case "pgdown":
 		a.table.move(visRows/2, visRows)
+	case "ctrl+d":
+		return a.promptDeleteSelected()
 	case "g":
 		a.table.gotoTop()
 	case "G":
 		a.table.gotoBottom(visRows)
+	case "S":
+		if lbl := a.table.cycleSortCol(); lbl != "" {
+			a.setToast("Sorted by "+lbl, false)
+		}
+	case "O":
+		if lbl := a.table.toggleSortOrder(); lbl != "" {
+			a.setToast("Sort order: "+lbl, false)
+		}
 	case "/":
 		a.table.searching = true
 	case "esc":
@@ -719,7 +704,7 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "l":
 		if sel := a.table.selected(); sel != nil {
 			if !sel.Kind.SupportsLogs() {
-				a.setToast("当前资源不支持日志查看（支持 Pod / Deployment / StatefulSet / DaemonSet）", true)
+				a.setToast("Logs are supported for Pods, Deployments, StatefulSets, and DaemonSets", true)
 				return a, nil
 			}
 			return a, a.fetchContainersCmd(sel.Kind, sel.Namespace, sel.Name, false)
@@ -730,14 +715,6 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return a, nil
 			}
 			return a, a.fetchContainersCmd(sel.Kind, sel.Namespace, sel.Name, true)
-		}
-	case "P":
-		if sel := a.table.selected(); sel != nil && sel.Kind.SupportsPortForward() {
-			if a.isReadOnlyBlocked() {
-				return a, nil
-			}
-			a.modal.openPortForward(sel.Kind, sel.Namespace, sel.Name, 80)
-			return a, nil
 		}
 	case "s":
 		if sel := a.table.selected(); sel != nil && sel.Kind.SupportsScale() {
@@ -763,12 +740,12 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if a.isReadOnlyBlocked() {
 				return a, nil
 			}
-			a.modal.openConfirm("确认滚动重启", confirmAction{
+			a.modal.openConfirm("Confirm Rollout Restart", confirmAction{
 				actionType: "restart",
 				kind:       sel.Kind,
 				namespace:  sel.Namespace,
 				name:       sel.Name,
-				message:    fmt.Sprintf("即将触发 %s %s/%s 的滚动重启 (Rollout Restart)，是否继续？", sel.Kind, sel.Namespace, sel.Name),
+				message:    fmt.Sprintf("Trigger rollout restart for %s %s/%s?", sel.Kind, sel.Namespace, sel.Name),
 			})
 			return a, nil
 		}
@@ -779,12 +756,12 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			isCordoned := strings.Contains(sel.Status, "SchedulingDisabled")
 			act := "cordon"
-			title := "确认封锁节点调度 (Cordon)"
-			desc := fmt.Sprintf("即将禁止新 Pod 调度到节点 %s，已有 Pod 不受影响，是否继续？", sel.Name)
+			title := "Confirm Node Cordon"
+			desc := fmt.Sprintf("Mark node %s unschedulable (existing pods remain running)?", sel.Name)
 			if isCordoned {
 				act = "uncordon"
-				title = "确认恢复节点调度 (Uncordon)"
-				desc = fmt.Sprintf("即将恢复节点 %s 接收新 Pod 调度，是否继续？", sel.Name)
+				title = "Confirm Node Uncordon"
+				desc = fmt.Sprintf("Restore scheduling on node %s?", sel.Name)
 			}
 			a.modal.openConfirm(title, confirmAction{
 				actionType: act,
@@ -834,7 +811,7 @@ func (a *App) promptDeleteSelected() (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 	if sel.Kind == k8s.KindEvents || sel.Kind == k8s.KindEndpoints || sel.Kind == k8s.KindNodes {
-		a.setToast("安全保护：不支持直接删除 "+string(sel.Kind), true)
+		a.setToast("Protected: cannot delete "+string(sel.Kind), true)
 		return a, nil
 	}
 	if a.isReadOnlyBlocked() {
@@ -844,12 +821,12 @@ func (a *App) promptDeleteSelected() (tea.Model, tea.Cmd) {
 	if sel.Namespace != "" {
 		target = sel.Namespace + "/" + sel.Name
 	}
-	a.modal.openConfirm("危险操作：确认删除资源", confirmAction{
+	a.modal.openConfirm("Confirm Resource Deletion", confirmAction{
 		actionType: "delete",
 		kind:       sel.Kind,
 		namespace:  sel.Namespace,
 		name:       sel.Name,
-		message:    fmt.Sprintf("即将永久删除 %s [%s]，此操作不可撤销，确认继续？", sel.Kind.DisplayName(), target),
+		message:    fmt.Sprintf("Permanently delete %s [%s]? This action cannot be undone.", sel.Kind.DisplayName(), target),
 	})
 	return a, nil
 }
@@ -863,6 +840,7 @@ func (a *App) switchKind(kind k8s.ResourceKind) tea.Cmd {
 	a.table.search = ""
 	a.table.searching = false
 	a.table.abnormalOnly = false
+	a.table.resetSort()
 	a.table.cursor = 0
 	a.table.offset = 0
 	a.overviewScr = 0
@@ -896,18 +874,6 @@ func (a *App) handleDetailViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return a, nil
 			}
 			return a, a.fetchContainersCmd(a.detail.detail.Kind, a.detail.detail.Namespace, a.detail.detail.Name, true)
-		}
-	case "P":
-		if a.detail.detail != nil && a.detail.detail.Kind.SupportsPortForward() {
-			if a.isReadOnlyBlocked() {
-				return a, nil
-			}
-			defPort := 80
-			if len(a.detail.detail.DefaultPorts) > 0 {
-				defPort = int(a.detail.detail.DefaultPorts[0])
-			}
-			a.modal.openPortForward(a.detail.detail.Kind, a.detail.detail.Namespace, a.detail.detail.Name, defPort)
-			return a, nil
 		}
 	case "B":
 		if a.detail.detail != nil && a.detail.detail.Kind == k8s.KindServiceAccounts {
@@ -1013,12 +979,35 @@ func (a *App) handleLogViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		if a.logs.search != "" {
 			a.logs.search = ""
-			a.logs.filterOnly = false
 			a.logs.rebuildContent()
 			return a, nil
 		}
 		a.exitSubMode()
 		return a, nil
+	// Pagination keys
+	case "left", "pgup", "[", "b":
+		a.logs.prevPage()
+		return a, nil
+	case "right", "pgdown", "]", " ":
+		a.logs.nextPage()
+		return a, nil
+	case "g":
+		a.logs.firstPage()
+		return a, nil
+	case "G":
+		a.logs.lastPage()
+		return a, nil
+	// Highlight search & match jump
+	case "/":
+		a.logs.searching = true
+		return a, nil
+	case "n":
+		a.logs.jumpMatch(1)
+		return a, nil
+	case "N":
+		a.logs.jumpMatch(-1)
+		return a, nil
+	// Stream & formatting controls
 	case "f":
 		a.logs.follow = !a.logs.follow
 		a.logs.autoScroll = a.logs.follow
@@ -1032,7 +1021,7 @@ func (a *App) handleLogViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "t":
 		a.logs.cycleTail()
 		return a, a.startLogStreamCmd()
-	case "j":
+	case "J":
 		a.logs.prettyJSON = !a.logs.prettyJSON
 		a.logs.rebuildContent()
 		return a, nil
@@ -1040,36 +1029,21 @@ func (a *App) handleLogViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		a.logs.wrap = !a.logs.wrap
 		a.logs.rebuildContent()
 		return a, nil
-	case "/":
-		a.logs.searching = true
-		return a, nil
-	case "F":
-		a.logs.filterOnly = !a.logs.filterOnly
-		a.logs.rebuildContent()
-		return a, nil
 	case "S":
 		fname, err := a.logs.exportToFile()
 		if err != nil {
-			a.setToast("导出日志失败: "+err.Error(), true)
+			a.setToast("Export failed: "+err.Error(), true)
 		} else {
-			a.setToast("已导出日志到 ./"+fname, false)
+			a.setToast("Saved logs to ./"+fname, false)
 		}
 		return a, nil
-	case "g":
-		a.logs.autoScroll = false
-		a.logs.vp.GotoTop()
-		return a, nil
-	case "G":
-		a.logs.autoScroll = true
-		a.logs.vp.GotoBottom()
-		return a, nil
 	default:
-		if k == "up" || k == "pgup" {
+		if k == "up" || k == "k" {
 			a.logs.autoScroll = false
 		}
 		var cmd tea.Cmd
 		a.logs.vp, cmd = a.logs.vp.Update(msg)
-		if a.logs.vp.AtBottom() {
+		if a.logs.vp.AtBottom() && a.logs.follow {
 			a.logs.autoScroll = true
 		}
 		return a, cmd
@@ -1136,6 +1110,10 @@ func (a *App) handleLogSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyEnter:
 		a.logs.searching = false
+		a.logs.matchIdx = -1
+		if len(a.logs.matchLines) > 0 {
+			a.logs.jumpMatch(1)
+		}
 	case tea.KeyEsc:
 		a.logs.searching = false
 		a.logs.search = ""
@@ -1225,17 +1203,17 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			switch mk {
 			case modalSelectNamespace:
 				a.namespace = chosen
-				a.setToast("已切换 Namespace → "+chosen, false)
+				a.setToast("Switched namespace -> "+chosen, false)
 				a.loading = true
 				return a, tea.Batch(a.fetchSnapshotCmd(), a.fetchListCmd(a.activeKind))
 			case modalSelectContext:
 				if a.client != nil {
 					if err := a.client.SwitchContext(chosen); err != nil {
-						a.setToast("切换 Context 失败: "+err.Error(), true)
+						a.setToast("Switch context failed: "+err.Error(), true)
 						return a, nil
 					}
 					a.namespace = "all"
-					a.setToast("已切换集群 Context → "+chosen, false)
+					a.setToast("Switched context -> "+chosen, false)
 					a.loading = true
 					return a, tea.Batch(a.fetchSnapshotCmd(), a.fetchListCmd(a.activeKind), a.fetchNamespacesCmd())
 				}
@@ -1259,7 +1237,7 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case tea.KeyEnter:
 			v, err := strconv.Atoi(strings.TrimSpace(a.modal.input))
 			if err != nil || v < 0 {
-				a.modal.inputErr = "请输入有效的非负整数"
+				a.modal.inputErr = "Enter a valid non-negative integer"
 				return a, nil
 			}
 			kind, ns, name := a.modal.targetKind, a.modal.targetNS, a.modal.targetName
@@ -1270,84 +1248,13 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				if err := a.client.Scale(ctx, kind, ns, name, int32(v)); err != nil {
 					return actionResultMsg{err: err}
 				}
-				return actionResultMsg{msg: fmt.Sprintf("已将 %s/%s 副本数调整为 %d", ns, name, v)}
+				return actionResultMsg{msg: fmt.Sprintf("Scaled %s/%s to %d replicas", ns, name, v)}
 			}
 		case tea.KeyRunes:
 			for _, r := range msg.Runes {
 				if r >= '0' && r <= '9' {
 					a.modal.input += string(r)
 				}
-			}
-		}
-		return a, nil
-
-	case modalPortForwardCreate:
-		switch msg.Type {
-		case tea.KeyEsc:
-			a.modal.close()
-		case tea.KeyBackspace:
-			if len(a.modal.input) > 0 {
-				a.modal.input = a.modal.input[:len(a.modal.input)-1]
-			}
-		case tea.KeyEnter:
-			parts := strings.Split(strings.TrimSpace(a.modal.input), ":")
-			if len(parts) != 2 {
-				a.modal.inputErr = "格式应为 本地端口:目标端口，例如 8080:80"
-				return a, nil
-			}
-			lp, err1 := strconv.Atoi(parts[0])
-			rp, err2 := strconv.Atoi(parts[1])
-			if err1 != nil || err2 != nil || lp <= 0 || rp <= 0 {
-				a.modal.inputErr = "请输入合法的端口号 (1-65535)"
-				return a, nil
-			}
-			kind, ns, name := a.modal.targetKind, a.modal.targetNS, a.modal.targetName
-			a.modal.close()
-			return a, func() tea.Msg {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				sess, err := a.client.PortForwards.Start(ctx, kind, ns, name, lp, rp)
-				if err != nil {
-					return actionResultMsg{err: err}
-				}
-				return actionResultMsg{msg: fmt.Sprintf("端口转发已启动: 127.0.0.1:%d → %s:%d (按 F 管理)", sess.LocalPort, sess.PodName, sess.RemotePort)}
-			}
-		case tea.KeyRunes:
-			for _, r := range msg.Runes {
-				if (r >= '0' && r <= '9') || r == ':' {
-					a.modal.input += string(r)
-				}
-			}
-		}
-		return a, nil
-
-	case modalPortForwardList:
-		switch k {
-		case "esc", "q":
-			a.modal.close()
-		case "up", "k":
-			if a.modal.cursor > 0 {
-				a.modal.cursor--
-			}
-		case "down", "j":
-			if a.modal.cursor < len(a.modal.pfList)-1 {
-				a.modal.cursor++
-			}
-		case "d", "x":
-			if a.client != nil && a.modal.cursor >= 0 && a.modal.cursor < len(a.modal.pfList) {
-				id := a.modal.pfList[a.modal.cursor].ID
-				a.client.PortForwards.Stop(id)
-				a.modal.pfList = a.client.PortForwards.List()
-				if a.modal.cursor >= len(a.modal.pfList) {
-					a.modal.cursor = maxInt(0, len(a.modal.pfList)-1)
-				}
-				a.setToast(fmt.Sprintf("已停止端口转发 #%d", id), false)
-			}
-		case "a":
-			if a.client != nil {
-				a.client.PortForwards.StopAll()
-				a.modal.pfList = nil
-				a.setToast("已停止全部后台端口转发", false)
 			}
 		}
 		return a, nil
@@ -1371,7 +1278,7 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				ns = "default"
 			}
 			if name == "" {
-				a.modal.inputErr = "请输入有效的 ServiceAccount 名称"
+				a.modal.inputErr = "ServiceAccount name cannot be empty"
 				return a, nil
 			}
 			a.modal.close()
@@ -1381,7 +1288,7 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				if err := a.client.CreateServiceAccount(ctx, ns, name); err != nil {
 					return actionResultMsg{err: err}
 				}
-				return actionResultMsg{msg: fmt.Sprintf("已创建 ServiceAccount %s/%s", ns, name)}
+				return actionResultMsg{msg: fmt.Sprintf("Created ServiceAccount %s/%s", ns, name)}
 			}
 		case tea.KeyRunes:
 			a.modal.input += msg.String()
@@ -1400,7 +1307,7 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case tea.KeyEnter:
 			fields := strings.Fields(strings.TrimSpace(a.modal.input))
 			if len(fields) == 0 {
-				a.modal.inputErr = "请输入角色与作用域，例如: ClusterRole/view default"
+				a.modal.inputErr = "Enter role and scope, e.g.: ClusterRole/view default"
 				return a, nil
 			}
 			roleKind, roleName := "ClusterRole", fields[0]
@@ -1421,7 +1328,7 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				if err != nil {
 					return actionResultMsg{err: err}
 				}
-				return actionResultMsg{msg: fmt.Sprintf("已授权绑定 %s → %s/%s", created, saNS, saName)}
+				return actionResultMsg{msg: fmt.Sprintf("Bound %s -> %s/%s", created, saNS, saName)}
 			}
 		case tea.KeyRunes, tea.KeySpace:
 			a.modal.input += msg.String()
@@ -1440,7 +1347,7 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case tea.KeyEnter:
 			fields := strings.Fields(strings.TrimSpace(a.modal.input))
 			if len(fields) < 2 {
-				a.modal.inputErr = "请输入: <verb> <resource> [namespace]，例如 get pods default"
+				a.modal.inputErr = "Format: <verb> <resource> [namespace], e.g.: get pods default"
 				return a, nil
 			}
 			verb, resource := fields[0], fields[1]
@@ -1450,7 +1357,7 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			saNS, saName := a.modal.targetNS, a.modal.targetName
 			if a.client == nil {
-				a.modal.inputErr = "离线模式下无法执行 SubjectAccessReview"
+				a.modal.inputErr = "Offline mode: cannot run SubjectAccessReview"
 				return a, nil
 			}
 			return a, func() tea.Msg {
@@ -1472,11 +1379,11 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if a.client != nil && a.modal.tokenResult != nil {
 				fname, err := a.client.ExportSAKubeconfig(a.modal.tokenResult)
 				if err != nil {
-					a.modal.inputErr = "导出失败: " + err.Error()
+					a.modal.inputErr = "Export failed: " + err.Error()
 					return a, nil
 				}
 				a.modal.close()
-				a.setToast("已导出独立 kubeconfig → ./"+fname, false)
+				a.setToast("Exported kubeconfig -> ./"+fname, false)
 			}
 		}
 		return a, nil
@@ -1496,24 +1403,24 @@ func (a *App) executeConfirmedAction(act confirmAction) tea.Cmd {
 			if err := a.client.Delete(ctx, act.kind, act.namespace, act.name, false); err != nil {
 				return actionResultMsg{err: err}
 			}
-			return actionResultMsg{msg: fmt.Sprintf("已删除 %s %s", act.kind, act.name)}
+			return actionResultMsg{msg: fmt.Sprintf("Deleted %s %s", act.kind, act.name)}
 		case "restart":
 			if err := a.client.RolloutRestart(ctx, act.kind, act.namespace, act.name); err != nil {
 				return actionResultMsg{err: err}
 			}
-			return actionResultMsg{msg: fmt.Sprintf("已触发滚动重启 %s/%s", act.namespace, act.name)}
+			return actionResultMsg{msg: fmt.Sprintf("Triggered rollout restart for %s/%s", act.namespace, act.name)}
 		case "cordon":
 			if err := a.client.SetNodeUnschedulable(ctx, act.name, true); err != nil {
 				return actionResultMsg{err: err}
 			}
-			return actionResultMsg{msg: fmt.Sprintf("节点 %s 已禁止调度 (Cordon)", act.name)}
+			return actionResultMsg{msg: fmt.Sprintf("Cordoned node %s", act.name)}
 		case "uncordon":
 			if err := a.client.SetNodeUnschedulable(ctx, act.name, false); err != nil {
 				return actionResultMsg{err: err}
 			}
-			return actionResultMsg{msg: fmt.Sprintf("节点 %s 已恢复调度 (Uncordon)", act.name)}
+			return actionResultMsg{msg: fmt.Sprintf("Uncordoned node %s", act.name)}
 		default:
-			return actionResultMsg{err: fmt.Errorf("未知操作: %s", act.actionType)}
+			return actionResultMsg{err: fmt.Errorf("unknown action: %s", act.actionType)}
 		}
 	}
 }
@@ -1522,7 +1429,7 @@ func (a *App) issueSATokenCmd(ns, name string) tea.Cmd {
 	if a.client == nil {
 		return nil
 	}
-	a.setToast(fmt.Sprintf("正在为 %s/%s 签发短期 Token...", ns, name), false)
+	a.setToast(fmt.Sprintf("Issuing short-lived token for %s/%s...", ns, name), false)
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -1557,7 +1464,7 @@ func (a *App) launchEditorCmd(kind k8s.ResourceKind, ns, name, yamlContent strin
 	}
 	tmp, err := os.CreateTemp("", fmt.Sprintf("k666s-%s-%s-*.yaml", kind, name))
 	if err != nil {
-		a.setToast("创建临时编辑文件失败: "+err.Error(), true)
+		a.setToast("Failed to create temp file: "+err.Error(), true)
 		return nil
 	}
 	if yamlContent == "" && a.detail.detail != nil {
@@ -1590,24 +1497,21 @@ func (a *App) isReadOnlyBlocked() bool {
 // View renders the entire TUI screen.
 func (a *App) View() string {
 	if a.width < 40 || a.height < 12 {
-		return styleWarn.Render("终端窗口过小，请放大窗口以获得最佳体验")
+		return styleWarn.Render("Terminal window too small; please resize to at least 40x12")
 	}
 
 	if a.modal.kind != modalNone {
 		return a.modal.render(a.width, a.height)
 	}
 
-	ctxName, ver, readOnly, pfCnt := "offline", "", false, 0
+	ctxName, ver, readOnly := "offline", "", false
 	if a.client != nil {
 		ctxName = a.client.CurrentContext()
 		ver = a.client.ServerVersion()
 		readOnly = a.client.ReadOnly()
-		if a.client.PortForwards != nil {
-			pfCnt = a.client.PortForwards.ActiveCount()
-		}
 	}
 
-	header := renderHeader(a.width, ctxName, ver, a.namespace, readOnly, pfCnt, a.snapshot, a.report, a.lastRefresh, a.loading)
+	header := renderHeader(a.width, ctxName, ver, a.namespace, readOnly, a.snapshot, a.report, a.lastRefresh, a.loading)
 	sideW, mainW, bodyH := a.mainPaneDims()
 
 	var body string
@@ -1640,7 +1544,6 @@ func (a *App) View() string {
 		}
 	}
 
-	// Footer: contextual hints on left + toast notification on right
 	curKind := a.activeKind
 	if a.mode == modeDetail && a.detail.detail != nil {
 		curKind = a.detail.detail.Kind

@@ -16,7 +16,6 @@ func renderHeader(
 	serverVer string,
 	namespace string,
 	readOnly bool,
-	pfCount int,
 	snap *k8s.ClusterSnapshot,
 	report *diag.Report,
 	lastRefresh time.Time,
@@ -36,18 +35,14 @@ func renderHeader(
 	if readOnly {
 		left1 += "  " + styleReadOnly.Render("READ-ONLY")
 	}
-	if pfCount > 0 {
-		left1 += "  " + stylePFBadge.Render(fmt.Sprintf("PF:%d", pfCount))
-	}
 
-	refreshBadge := styleMuted.Render("↻ ready")
+	refreshBadge := styleMuted.Render("ready")
 	if loading {
-		refreshBadge = lipgloss.NewStyle().Foreground(colorCyan).Render("↻ syncing...")
+		refreshBadge = lipgloss.NewStyle().Foreground(colorCyan).Render("syncing...")
 	} else if !lastRefresh.IsZero() {
-		refreshBadge = styleMuted.Render("↻ " + lastRefresh.Format("15:04:05"))
+		refreshBadge = styleMuted.Render("sync " + lastRefresh.Format("15:04:05"))
 	}
 
-	// Line 2: compact health bar
 	var stats []string
 	if snap != nil {
 		readyNodes := 0
@@ -79,21 +74,21 @@ func renderHeader(
 		stats = append(stats, styleMuted.Render("Deploy:")+styleText.Render(fmt.Sprintf("%d", len(snap.Deployments))))
 		stats = append(stats, styleMuted.Render("Svc:")+styleText.Render(fmt.Sprintf("%d", len(snap.Services))))
 	} else {
-		stats = append(stats, styleMuted.Render("正在连接集群..."))
+		stats = append(stats, styleMuted.Render("Connecting to cluster..."))
 	}
 
 	if report != nil {
 		if len(report.Findings) == 0 {
-			stats = append(stats, styleOK.Render("● 集群健康"))
+			stats = append(stats, styleOK.Render("● Healthy"))
 		} else if report.CriticalCount > 0 {
-			stats = append(stats, styleErr.Render(fmt.Sprintf("▲ %d 异常 (严重:%d 警告:%d) [按 2 排查]", len(report.Findings), report.CriticalCount, report.WarningCount)))
+			stats = append(stats, styleErr.Render(fmt.Sprintf("▲ %d Issues (Crit:%d Warn:%d) [2:Health]", len(report.Findings), report.CriticalCount, report.WarningCount)))
 		} else {
-			stats = append(stats, styleWarn.Render(fmt.Sprintf("▲ %d 警告 [按 2 排查]", len(report.Findings))))
+			stats = append(stats, styleWarn.Render(fmt.Sprintf("▲ %d Warnings [2:Health]", len(report.Findings))))
 		}
 	}
 
 	line1 := joinLeftRight(left1, refreshBadge, width)
-	line2 := joinLeftRight(strings.Join(stats, "   "), styleMuted.Render("[?]帮助  [n]命名空间  [c]集群  [q]退出"), width)
+	line2 := joinLeftRight(strings.Join(stats, "   "), styleMuted.Render("[?]Help  [n]Namespace  [c]Context  [q]Quit"), width)
 
 	return styleHeaderBg.Width(width).Render(line1) + "\n" + styleHeaderBg.Width(width).Render(line2)
 }

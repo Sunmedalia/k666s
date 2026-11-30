@@ -63,26 +63,27 @@ func (hv *healthView) render(width, height int, focused bool) string {
 		return ""
 	}
 
-	summary := "正在扫描集群健康状态..."
+	summary := "Scanning cluster health..."
 	if hv.report != nil {
 		summary = hv.report.Summary()
 	}
 
 	var lines []string
-	lines = append(lines, styleTitle.Render(" 智能异常诊断 Health")+"  "+styleMuted.Render(summary))
+	lines = append(lines, styleTitle.Render(" Health Diagnostics")+"  "+styleMuted.Render(summary))
 	lines = append(lines, styleMuted.Render(strings.Repeat("─", innerW)))
 
 	if hv.report == nil {
-		lines = append(lines, styleMuted.Render("  正在分析集群状态..."))
+		lines = append(lines, styleMuted.Render("  Analyzing cluster state..."))
 	} else if len(hv.report.Findings) == 0 {
 		lines = append(lines, "")
-		lines = append(lines, "  "+styleOK.Render("✓ 恭喜！当前范围内所有节点、Pod、工作负载与 Service 均运行健康。"))
+		lines = append(lines, "  "+styleOK.Render("OK: All nodes, pods, workloads, services, and RBAC bindings look healthy."))
 		lines = append(lines, "")
-		lines = append(lines, styleMuted.Render("  已自动巡检项："))
-		lines = append(lines, styleMuted.Render("   • 节点 Ready 与资源压力 (Disk/Memory/PID/Network)"))
-		lines = append(lines, styleMuted.Render("   • Pod 调度失败 Pending / 镜像拉取失败 / OOMKilled / CrashLoopBackOff / 高频重启"))
-		lines = append(lines, styleMuted.Render("   • Deployment / StatefulSet / DaemonSet 副本就绪率"))
-		lines = append(lines, styleMuted.Render("   • Service 后端 Endpoints 空洞检测"))
+		lines = append(lines, styleMuted.Render("  Active Checks:"))
+		lines = append(lines, styleMuted.Render("   - Node Ready & Pressure (Disk / Memory / PID / Network)"))
+		lines = append(lines, styleMuted.Render("   - Pod Pending / ImagePull / OOMKilled / CrashLoopBackOff / High Restarts"))
+		lines = append(lines, styleMuted.Render("   - Deployment / StatefulSet / DaemonSet replica readiness"))
+		lines = append(lines, styleMuted.Render("   - Service empty Endpoints detection"))
+		lines = append(lines, styleMuted.Render("   - RBAC dangling RoleRef / missing SA / cluster-admin & default SA exposure"))
 	} else {
 		detailPaneH := 6
 		listH := maxInt(innerH-detailPaneH-4, 3)
@@ -93,12 +94,11 @@ func (hv *healthView) render(width, height int, focused bool) string {
 			hv.offset = hv.cursor
 		}
 
-		// Column header
 		lines = append(lines, " "+styleTableHeader.Render(
 			padTrunc("LEVEL", 10)+" "+
-				padTrunc("分类", 16)+" "+
-				padTrunc("目标资源", 30)+" "+
-				padTrunc("诊断结论", maxInt(innerW-62, 14)),
+				padTrunc("CATEGORY", 18)+" "+
+				padTrunc("TARGET", 30)+" "+
+				padTrunc("DIAGNOSIS", maxInt(innerW-64, 14)),
 		))
 
 		end := minInt(len(hv.report.Findings), hv.offset+listH)
@@ -106,9 +106,9 @@ func (hv *healthView) render(width, height int, focused bool) string {
 			f := hv.report.Findings[i]
 			row := fmt.Sprintf(" %s %s %s %s",
 				padTrunc(f.Severity.String(), 10),
-				padTrunc(f.Category, 16),
+				padTrunc(f.Category, 18),
 				padTrunc(f.TargetID(), 30),
-				padTrunc(f.Title, maxInt(innerW-62, 14)),
+				padTrunc(f.Title, maxInt(innerW-64, 14)),
 			)
 			if i == hv.cursor && focused {
 				lines = append(lines, styleSelectedRow.Render(row))
@@ -128,16 +128,15 @@ func (hv *healthView) render(width, height int, focused bool) string {
 			lines = append(lines, "")
 		}
 
-		// Bottom Root Cause & Suggestion Card
 		lines = append(lines, styleMuted.Render(strings.Repeat("─", innerW)))
 		if sel := hv.selected(); sel != nil {
 			sevStyle := styleWarn
 			if sel.Severity == diag.SeverityCritical {
 				sevStyle = styleErr
 			}
-			lines = append(lines, " "+sevStyle.Render("["+sel.Severity.String()+"] "+sel.Category)+"  "+styleTitle.Render(sel.TargetID())+"  "+styleMuted.Render("(Enter 跳详情 · l 看日志)"))
-			lines = append(lines, " "+styleSubTitle.Render("根因分析: ")+styleText.Render(padTrunc(sel.RootCause, maxInt(innerW-12, 20))))
-			lines = append(lines, " "+styleOK.Render("排查建议: ")+styleText.Render(padTrunc(sel.Suggestion, maxInt(innerW-12, 20))))
+			lines = append(lines, " "+sevStyle.Render("["+sel.Severity.String()+"] "+sel.Category)+"  "+styleTitle.Render(sel.TargetID())+"  "+styleMuted.Render("(Enter: Details | l: Logs)"))
+			lines = append(lines, " "+styleSubTitle.Render("Root Cause: ")+styleText.Render(padTrunc(sel.RootCause, maxInt(innerW-14, 20))))
+			lines = append(lines, " "+styleOK.Render("Suggestion: ")+styleText.Render(padTrunc(sel.Suggestion, maxInt(innerW-14, 20))))
 		}
 	}
 

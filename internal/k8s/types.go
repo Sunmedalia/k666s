@@ -10,7 +10,7 @@ import (
 )
 
 // ErrReadOnly is returned when a mutating operation is attempted in read-only mode.
-var ErrReadOnly = errors.New("当前处于只读模式 (--readonly)，已禁止变更操作")
+var ErrReadOnly = errors.New("read-only mode (--readonly) is enabled; mutating actions are blocked")
 
 // ResourceKind identifies a view or Kubernetes resource type in k666s.
 type ResourceKind string
@@ -57,9 +57,9 @@ func (k ResourceKind) IsNamespaced() bool {
 func (k ResourceKind) DisplayName() string {
 	switch k {
 	case KindOverview:
-		return "集群概览 Overview"
+		return "Overview"
 	case KindHealth:
-		return "异常诊断 Health"
+		return "Health Diagnostics"
 	case KindPods:
 		return "Pods"
 	case KindDeployments:
@@ -129,11 +129,6 @@ func (k ResourceKind) SupportsScale() bool {
 // SupportsRestart returns true if rollout restart is supported.
 func (k ResourceKind) SupportsRestart() bool {
 	return k == KindDeployments || k == KindStatefulSets || k == KindDaemonSets
-}
-
-// SupportsPortForward returns true if port-forward can target this resource kind.
-func (k ResourceKind) SupportsPortForward() bool {
-	return k == KindPods || k == KindServices
 }
 
 // HealthLevel represents visual severity for statuses.

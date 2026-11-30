@@ -2,6 +2,8 @@ package tui
 
 import (
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -9,22 +11,61 @@ import (
 )
 
 type tableView struct {
-	list          *k8s.ResourceList
-	filtered      []k8s.ResourceItem
-	cursor        int
-	offset        int
-	search        string
-	searching     bool
-	abnormalOnly  bool
+	list         *k8s.ResourceList
+	filtered     []k8s.ResourceItem
+	cursor       int
+	offset       int
+	search       string
+	searching    bool
+	abnormalOnly bool
+	sortCol      int
+	sortDesc     bool
+}
+
+func (tv *tableView) resetSort() {
+	tv.sortCol = 0
+	tv.sortDesc = false
+}
+
+func (tv *tableView) cycleSortCol() string {
+	if tv.list == nil || len(tv.list.Columns) == 0 {
+		return ""
+	}
+	tv.sortCol = (tv.sortCol + 1) % len(tv.list.Columns)
+	tv.applyFilter()
+	return tv.sortLabel()
+}
+
+func (tv *tableView) toggleSortOrder() string {
+	tv.sortDesc = !tv.sortDesc
+	tv.applyFilter()
+	return tv.sortLabel()
+}
+
+func (tv *tableView) sortLabel() string {
+	if tv.list == nil || len(tv.list.Columns) == 0 {
+		return ""
+	}
+	colIdx := tv.sortCol
+	if colIdx < 0 || colIdx >= len(tv.list.Columns) {
+		colIdx = 0
+	}
+	arrow := "ASC ▲"
+	if tv.sortDesc {
+		arrow = "DESC ▼"
+	}
+	return fmt.Sprintf("%s %s", tv.list.Columns[colIdx].Title, arrow)
 }
 
 func (tv *tableView) setData(list *k8s.ResourceList) {
-	// Remember selected item across refreshes so cursor doesn't jump
 	var prevNS, prevName string
 	if sel := tv.selected(); sel != nil {
 		prevNS, prevName = sel.Namespace, sel.Name
 	}
 	tv.list = list
+	if tv.list != nil && tv.sortCol >= len(tv.list.Columns) {
+		tv.sortCol = 0
+	}
 	tv.applyFilter()
 	if prevName != "" {
 		for i, it := range tv.filtered {
@@ -57,6 +98,9 @@ func (tv *tableView) applyFilter() {
 		}
 		out = append(out, it)
 	}
+
+	tv.sortItems(out)
+
 	tv.filtered = out
 	if tv.cursor >= len(tv.filtered) {
 		tv.cursor = maxInt(0, len(tv.filtered)-1)
@@ -64,6 +108,92 @@ func (tv *tableView) applyFilter() {
 	if tv.offset > tv.cursor {
 		tv.offset = tv.cursor
 	}
+}
+
+func (tv *tableView) sortItems(items []k8s.ResourceItem) {
+	if tv.list == nil || len(tv.list.Columns) == 0 || len(items) <= 1 {
+		return
+	}
+	colIdx := tv.sortCol
+	if colIdx < 0 || colIdx >= len(tv.list.Columns) {
+		colIdx = 0
+	}
+	colTitle := strings.ToUpper(tv.list.Columns[colIdx].Title)
+
+	sort.SliceStable(items, func(i, j int) bool {
+		cmp := compareItemsByCol(items[i], items[j], colIdx, colTitle)
+		if cmp == 0 {
+			cmp = strings.Compare(strings.ToLower(items[i].Name), strings.ToLower(items[j].Name))
+		}
+		if tv.sortDesc {
+			return cmp > 0
+		}
+		return cmp < 0
+	})
+}
+
+func compareItemsByCol(a, b k8s.ResourceItem, colIdx int, colTitle string) int {
+	// Timestamp-backed columns sort accurately by CreatedAt
+	if colTitle == "AGE" || colTitle == "LAST-SEEN" {
+		if a.CreatedAt.Equal(b.CreatedAt) {
+			return 0
+		}
+		// Smaller age = newer CreatedAt; ASC age means youngest first (CreatedAt newer)
+		if a.CreatedAt.After(b.CreatedAt) {
+			return -1
+		}
+		return 1
+	}
+
+	va, vb := "", ""
+	if colIdx < len(a.Cells) {
+		va = a.Cells[colIdx]
+	}
+	if colIdx < len(b.Cells) {
+		vb = b.Cells[colIdx]
+	}
+
+	// Numeric-aware comparison for counts/restarts/ready ratios
+	if na, okA := parseSortNum(va); okA {
+		if nb, okB := parseSortNum(vb); okB {
+			if na < nb {
+				return -1
+			}
+			if na > nb {
+				return 1
+			}
+			return 0
+		}
+	}
+
+	la, lb := strings.ToLower(va), strings.ToLower(vb)
+	if la < lb {
+		return -1
+	}
+	if la > lb {
+		return 1
+	}
+	return 0
+}
+
+func parseSortNum(s string) (float64, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "-" {
+		return 0, false
+	}
+	// Strip trailing annotations like "0 (!)"
+	if idx := strings.IndexByte(s, ' '); idx > 0 {
+		s = s[:idx]
+	}
+	// Support ratios like "2/3" -> compare numerator
+	if idx := strings.IndexByte(s, '/'); idx > 0 {
+		s = s[:idx]
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 func (tv *tableView) selected() *k8s.ResourceItem {
@@ -135,20 +265,23 @@ func (tv *tableView) render(width, height int, focused bool, kind k8s.ResourceKi
 		totalCount = len(tv.list.Items)
 	}
 	titleLeft := styleTitle.Render(fmt.Sprintf(" %s", kind.DisplayName())) +
-		styleMuted.Render(fmt.Sprintf(" (%s · %d/%d)", nsLabel, len(tv.filtered), totalCount))
+		styleMuted.Render(fmt.Sprintf(" (%s | %d/%d)", nsLabel, len(tv.filtered), totalCount))
 
 	var badges []string
+	if lbl := tv.sortLabel(); lbl != "" {
+		badges = append(badges, stylePillOff.Render("SORT:"+lbl))
+	}
 	if tv.abnormalOnly {
-		badges = append(badges, stylePillWarn.Render("! 仅看异常"))
+		badges = append(badges, stylePillWarn.Render("! ABNORMAL"))
 	}
 	if tv.searching {
-		badges = append(badges, styleTabActive.Render("/ "+tv.search+"█"))
+		badges = append(badges, styleTabActive.Render("/ "+tv.search+"_"))
 	} else if tv.search != "" {
 		badges = append(badges, stylePillOn.Render("/ "+tv.search))
 	}
 	topBar := joinLeftRight(titleLeft, strings.Join(badges, " "), innerW)
 
-	bodyH := innerH - 3 // topBar + colHeader + divider
+	bodyH := innerH - 3
 	if bodyH < 1 {
 		bodyH = 1
 	}
@@ -158,22 +291,30 @@ func (tv *tableView) render(width, height int, focused bool, kind k8s.ResourceKi
 	lines = append(lines, topBar)
 
 	if tv.list == nil {
-		lines = append(lines, styleMuted.Render("  正在加载资源列表..."))
+		lines = append(lines, styleMuted.Render("  Loading resources..."))
 	} else {
 		colWidths := computeColWidths(tv.list.Columns, innerW-2)
 		headerCells := make([]string, len(tv.list.Columns))
 		for i, col := range tv.list.Columns {
-			headerCells[i] = padTrunc(col.Title, colWidths[i])
+			title := col.Title
+			if i == tv.sortCol {
+				if tv.sortDesc {
+					title += " ▼"
+				} else {
+					title += " ▲"
+				}
+			}
+			headerCells[i] = padTrunc(title, colWidths[i])
 		}
 		lines = append(lines, " "+styleTableHeader.Render(strings.Join(headerCells, " ")))
 		lines = append(lines, styleMuted.Render(strings.Repeat("─", innerW)))
 
 		if len(tv.filtered) == 0 {
-			msg := "  当前范围内没有资源"
+			msg := "  No resources found in current scope"
 			if tv.abnormalOnly {
-				msg = "  太棒了！当前范围内没有异常资源（按 ! 恢复显示全部）"
+				msg = "  All clear! No abnormal resources found (press '!' to show all)"
 			} else if tv.search != "" {
-				msg = fmt.Sprintf("  未匹配到包含 %q 的资源（按 Esc 清空搜索）", tv.search)
+				msg = fmt.Sprintf("  No matches for %q (press Esc to clear filter)", tv.search)
 			}
 			lines = append(lines, styleMuted.Render(msg))
 		} else {
@@ -210,7 +351,6 @@ func renderTableRow(it k8s.ResourceItem, colWidths []int, selected bool) string 
 	if selected {
 		return styleSelectedRow.Render(raw)
 	}
-	// Colorize unhealthy rows subtly while keeping healthy rows crisp
 	switch it.Health {
 	case k8s.HealthError:
 		return lipgloss.NewStyle().Foreground(colorRed).Render(raw)
@@ -246,7 +386,6 @@ func computeColWidths(cols []k8s.TableColumn, totalWidth int) []int {
 		widths[i] = w
 		used += w
 	}
-	// Shrink widest columns if sum exceeds avail
 	for used > avail {
 		widestIdx := 0
 		for i := 1; i < n; i++ {
@@ -260,7 +399,6 @@ func computeColWidths(cols []k8s.TableColumn, totalWidth int) []int {
 		widths[widestIdx]--
 		used--
 	}
-	// Distribute remaining slack to the widest column (usually NAME or MESSAGE)
 	if used < avail {
 		widestIdx := 0
 		for i := 1; i < n; i++ {

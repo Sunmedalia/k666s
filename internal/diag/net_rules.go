@@ -21,13 +21,13 @@ func analyzeWorkloads(snap *k8s.ClusterSnapshot) []Finding {
 			}
 			out = append(out, Finding{
 				Severity:   sev,
-				Category:   "工作负载副本不足",
+				Category:   "Workload Degraded",
 				Kind:       k8s.KindDeployments,
 				Namespace:  d.Namespace,
 				Name:       d.Name,
 				Title:      fmt.Sprintf("Deployment Ready %d/%d", d.Status.ReadyReplicas, desired),
-				RootCause:  fmt.Sprintf("期望 %d 个副本，当前仅 %d 个就绪（Updated %d / Available %d）", desired, d.Status.ReadyReplicas, d.Status.UpdatedReplicas, d.Status.AvailableReplicas),
-				Suggestion: "按 Enter 进入详情查看 Relations 关联的异常 Pod，或按 l 直接聚合查看该 Deployment 日志",
+				RootCause:  fmt.Sprintf("Desired %d replicas, only %d ready (Updated %d / Available %d)", desired, d.Status.ReadyReplicas, d.Status.UpdatedReplicas, d.Status.AvailableReplicas),
+				Suggestion: "Press Enter to inspect related Pods in Relations tab, or press 'l' for aggregated logs",
 			})
 		}
 	}
@@ -43,13 +43,13 @@ func analyzeWorkloads(snap *k8s.ClusterSnapshot) []Finding {
 			}
 			out = append(out, Finding{
 				Severity:   sev,
-				Category:   "工作负载副本不足",
+				Category:   "Workload Degraded",
 				Kind:       k8s.KindStatefulSets,
 				Namespace:  s.Namespace,
 				Name:       s.Name,
 				Title:      fmt.Sprintf("StatefulSet Ready %d/%d", s.Status.ReadyReplicas, desired),
-				RootCause:  fmt.Sprintf("期望 %d 个副本，当前仅 %d 个就绪", desired, s.Status.ReadyReplicas),
-				Suggestion: "检查关联 Pod 状态及 PVC 是否成功 Bound",
+				RootCause:  fmt.Sprintf("Desired %d replicas, only %d ready", desired, s.Status.ReadyReplicas),
+				Suggestion: "Inspect related Pods and verify PersistentVolumeClaims are Bound",
 			})
 		}
 	}
@@ -57,13 +57,13 @@ func analyzeWorkloads(snap *k8s.ClusterSnapshot) []Finding {
 		if ds.Status.DesiredNumberScheduled > 0 && ds.Status.NumberReady < ds.Status.DesiredNumberScheduled {
 			out = append(out, Finding{
 				Severity:   SeverityWarning,
-				Category:   "工作负载副本不足",
+				Category:   "Workload Degraded",
 				Kind:       k8s.KindDaemonSets,
 				Namespace:  ds.Namespace,
 				Name:       ds.Name,
 				Title:      fmt.Sprintf("DaemonSet Ready %d/%d", ds.Status.NumberReady, ds.Status.DesiredNumberScheduled),
-				RootCause:  fmt.Sprintf("期望在 %d 个节点运行，当前仅 %d 个节点就绪", ds.Status.DesiredNumberScheduled, ds.Status.NumberReady),
-				Suggestion: "检查未就绪节点上的 DaemonSet Pod 日志与事件",
+				RootCause:  fmt.Sprintf("Desired on %d nodes, only %d ready", ds.Status.DesiredNumberScheduled, ds.Status.NumberReady),
+				Suggestion: "Inspect unready DaemonSet pod logs and events",
 			})
 		}
 	}
@@ -90,19 +90,19 @@ func analyzeServices(svcs []corev1.Service, eps []corev1.Endpoints) []Finding {
 			}
 		}
 		if ready == 0 {
-			cause := "未匹配到任何 Ready 状态的后端 Pod（Selector 标签不匹配或后端 Pod 不存在）"
+			cause := "No ready backend Pods matched (selector mismatch or no running Pods)"
 			if notReady > 0 {
-				cause = fmt.Sprintf("匹配到 %d 个后端 Pod，但全部处于 NotReady 状态", notReady)
+				cause = fmt.Sprintf("Matched %d backend Pods, but all are NotReady", notReady)
 			}
 			out = append(out, Finding{
 				Severity:   SeverityWarning,
-				Category:   "服务无可用后端",
+				Category:   "Service NoEndpoints",
 				Kind:       k8s.KindServices,
 				Namespace:  svc.Namespace,
 				Name:       svc.Name,
-				Title:      fmt.Sprintf("Service Endpoints 为空 (NotReady: %d)", notReady),
+				Title:      fmt.Sprintf("Empty Endpoints (NotReady: %d)", notReady),
 				RootCause:  cause,
-				Suggestion: "按 Enter 检查 Service Selector 标签与目标 Pod Labels 及 ReadinessProbe 状态",
+				Suggestion: "Press Enter to verify Service selector labels against Pod labels and readinessProbe",
 			})
 		}
 	}

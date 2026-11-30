@@ -28,8 +28,6 @@ type Client struct {
 	dynamicClient dynamic.Interface
 	metricsClient *metricsv.Clientset
 	serverVersion string
-
-	PortForwards *PortForwardManager
 }
 
 // NewClient initializes a Kubernetes client from kubeconfig and optional context override.
@@ -38,7 +36,6 @@ func NewClient(kubeconfigPath, contextOverride string, readOnly bool) (*Client, 
 		kubeconfigPath: kubeconfigPath,
 		readOnly:       readOnly,
 	}
-	c.PortForwards = NewPortForwardManager(c)
 	if err := c.loadContext(contextOverride); err != nil {
 		return nil, err
 	}
@@ -63,23 +60,23 @@ func (c *Client) loadContext(contextOverride string) error {
 	clientCfg := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, overrides)
 	rawCfg, err := clientCfg.RawConfig()
 	if err != nil {
-		return fmt.Errorf("读取 kubeconfig 失败: %w", err)
+		return fmt.Errorf("failed to load kubeconfig: %w", err)
 	}
 
 	activeCtx := rawCfg.CurrentContext
 	if contextOverride != "" {
 		if _, ok := rawCfg.Contexts[contextOverride]; !ok {
-			return fmt.Errorf("未找到指定的 context: %q", contextOverride)
+			return fmt.Errorf("context not found: %q", contextOverride)
 		}
 		activeCtx = contextOverride
 	}
 	if activeCtx == "" {
-		return fmt.Errorf("kubeconfig 未设置 current-context，请使用 --context 指定")
+		return fmt.Errorf("no current-context in kubeconfig; use --context to specify one")
 	}
 
 	restCfg, err := clientCfg.ClientConfig()
 	if err != nil {
-		return fmt.Errorf("构建 Kubernetes 客户端配置失败: %w", err)
+		return fmt.Errorf("failed to build rest config: %w", err)
 	}
 	restCfg.Timeout = 15 * time.Second
 	restCfg.QPS = 50
@@ -87,11 +84,11 @@ func (c *Client) loadContext(contextOverride string) error {
 
 	cs, err := kubernetes.NewForConfig(restCfg)
 	if err != nil {
-		return fmt.Errorf("初始化 clientset 失败: %w", err)
+		return fmt.Errorf("failed to init clientset: %w", err)
 	}
 	dyn, err := dynamic.NewForConfig(restCfg)
 	if err != nil {
-		return fmt.Errorf("初始化 dynamic client 失败: %w", err)
+		return fmt.Errorf("failed to init dynamic client: %w", err)
 	}
 	mc, _ := metricsv.NewForConfig(restCfg)
 
@@ -118,11 +115,8 @@ func (c *Client) loadContext(contextOverride string) error {
 	return nil
 }
 
-// SwitchContext hot-switches to another kubeconfig context and stops active port-forwards.
+// SwitchContext hot-switches to another kubeconfig context.
 func (c *Client) SwitchContext(contextName string) error {
-	if c.PortForwards != nil {
-		c.PortForwards.StopAll()
-	}
 	return c.loadContext(contextName)
 }
 

@@ -97,7 +97,7 @@ func TestAnalyzeClusterSnapshot(t *testing.T) {
 	for _, f := range rep.Findings {
 		seen[f.Category] = true
 	}
-	for _, want := range []string{"节点异常", "节点资源压力", "内存溢出 OOM", "镜像拉取失败", "Pod 调度失败", "工作负载副本不足", "服务无可用后端"} {
+	for _, want := range []string{"Node NotReady", "Node Pressure", "OOMKilled", "Image Pull", "Pod Scheduling", "Workload Degraded", "Service NoEndpoints"} {
 		if !seen[want] {
 			t.Errorf("missing expected finding category %q in %+v", want, rep.Findings)
 		}
@@ -193,7 +193,7 @@ func TestAnalyzeRBACRisks(t *testing.T) {
 	for _, f := range rep.Findings {
 		seen[f.Category] = true
 	}
-	for _, want := range []string{"RBAC 悬空绑定", "RBAC 主体缺失", "RBAC 权限过宽", "RBAC 高危权限"} {
+	for _, want := range []string{"RBAC DanglingRef", "RBAC MissingSA", "RBAC OverPrivileged", "RBAC ClusterAdmin"} {
 		if !seen[want] {
 			t.Errorf("missing expected RBAC finding %q in %+v", want, rep.Findings)
 		}

@@ -57,7 +57,7 @@ func (e *PodExecCommand) Run() error {
 		stderr = os.Stderr
 	}
 
-	fmt.Fprintf(stdout, "\r\n正在连接容器终端 %s/%s (%s) ... 输入 exit 返回 k666s\r\n", e.namespace, e.podName, e.container)
+	fmt.Fprintf(stdout, "\r\nConnecting to container %s/%s (%s) ... type 'exit' to return to k666s\r\n", e.namespace, e.podName, e.container)
 
 	fd := int(os.Stdin.Fd())
 	isTTY := term.IsTerminal(fd)
@@ -87,7 +87,7 @@ func (e *PodExecCommand) Run() error {
 
 	exec, err := remotecommand.NewSPDYExecutor(e.client.RestConfig(), "POST", req.URL())
 	if err != nil {
-		return fmt.Errorf("创建容器终端连接失败: %w", err)
+		return fmt.Errorf("failed to create SPDY executor: %w", err)
 	}
 
 	sizeQueue := newTermSizeQueue(fd, isTTY)

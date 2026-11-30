@@ -11,7 +11,6 @@ import (
 func analyzeRBAC(snap *k8s.ClusterSnapshot) []Finding {
 	var out []Finding
 
-	// Build lookup maps (only validate references when the corresponding list was fetched)
 	roleSet := make(map[string]bool, len(snap.Roles))
 	for _, r := range snap.Roles {
 		roleSet[r.Namespace+"/"+r.Name] = true
@@ -26,33 +25,31 @@ func analyzeRBAC(snap *k8s.ClusterSnapshot) []Finding {
 	}
 	allNS := snap.Namespace == "" || snap.Namespace == "all" || snap.Namespace == "*"
 
-	// 1. Check RoleBindings
 	for _, rb := range snap.RoleBindings {
 		if isSystemRBAC(rb.Namespace, rb.Name) {
 			continue
 		}
-		// Dangling RoleRef
 		if rb.RoleRef.Kind == "Role" && len(snap.Roles) > 0 && !roleSet[rb.Namespace+"/"+rb.RoleRef.Name] {
 			out = append(out, Finding{
 				Severity:   SeverityWarning,
-				Category:   "RBAC 悬空绑定",
+				Category:   "RBAC DanglingRef",
 				Kind:       k8s.KindRoleBindings,
 				Namespace:  rb.Namespace,
 				Name:       rb.Name,
-				Title:      fmt.Sprintf("引用的 Role/%s 不存在", rb.RoleRef.Name),
-				RootCause:  fmt.Sprintf("RoleBinding %s/%s 指向的 Role/%s 在当前命名空间中不存在，授权无效", rb.Namespace, rb.Name, rb.RoleRef.Name),
-				Suggestion: "创建对应的 Role 或按 E 修正 RoleBinding 中的 roleRef.name",
+				Title:      fmt.Sprintf("Missing Role/%s", rb.RoleRef.Name),
+				RootCause:  fmt.Sprintf("RoleBinding %s/%s references missing Role/%s", rb.Namespace, rb.Name, rb.RoleRef.Name),
+				Suggestion: "Create the missing Role or press 'E' to fix roleRef.name",
 			})
 		} else if rb.RoleRef.Kind == "ClusterRole" && len(snap.ClusterRoles) > 0 && !crSet[rb.RoleRef.Name] {
 			out = append(out, Finding{
 				Severity:   SeverityWarning,
-				Category:   "RBAC 悬空绑定",
+				Category:   "RBAC DanglingRef",
 				Kind:       k8s.KindRoleBindings,
 				Namespace:  rb.Namespace,
 				Name:       rb.Name,
-				Title:      fmt.Sprintf("引用的 ClusterRole/%s 不存在", rb.RoleRef.Name),
-				RootCause:  fmt.Sprintf("RoleBinding %s/%s 指向的 ClusterRole/%s 不存在，授权无效", rb.Namespace, rb.Name, rb.RoleRef.Name),
-				Suggestion: "核对 ClusterRole 名称或删除失效的 RoleBinding",
+				Title:      fmt.Sprintf("Missing ClusterRole/%s", rb.RoleRef.Name),
+				RootCause:  fmt.Sprintf("RoleBinding %s/%s references missing ClusterRole/%s", rb.Namespace, rb.Name, rb.RoleRef.Name),
+				Suggestion: "Verify ClusterRole name or delete the stale RoleBinding",
 			})
 		}
 
@@ -64,53 +61,49 @@ func analyzeRBAC(snap *k8s.ClusterSnapshot) []Finding {
 			if sns == "" {
 				sns = rb.Namespace
 			}
-			// Check missing SA (when in same namespace or viewing all namespaces)
 			if len(snap.ServiceAccounts) > 0 && (allNS || sns == snap.Namespace) && !saSet[sns+"/"+sub.Name] {
 				out = append(out, Finding{
 					Severity:   SeverityWarning,
-					Category:   "RBAC 主体缺失",
+					Category:   "RBAC MissingSA",
 					Kind:       k8s.KindRoleBindings,
 					Namespace:  rb.Namespace,
 					Name:       rb.Name,
-					Title:      fmt.Sprintf("绑定的 SA %s/%s 不存在", sns, sub.Name),
-					RootCause:  fmt.Sprintf("RoleBinding %s/%s 授权给了不存在的 ServiceAccount %s/%s", rb.Namespace, rb.Name, sns, sub.Name),
-					Suggestion: "在 ServiceAccounts 视图按 a 创建对应 SA，或清理该无效绑定",
+					Title:      fmt.Sprintf("Missing SA %s/%s", sns, sub.Name),
+					RootCause:  fmt.Sprintf("RoleBinding %s/%s grants permissions to nonexistent ServiceAccount %s/%s", rb.Namespace, rb.Name, sns, sub.Name),
+					Suggestion: "Press '9' then 'a' to create the ServiceAccount or remove the invalid binding",
 				})
 			}
-			// Overly permissive default SA
 			if sub.Name == "default" && isHighPrivilegeRoleName(rb.RoleRef.Name) {
 				out = append(out, Finding{
 					Severity:   SeverityWarning,
-					Category:   "RBAC 权限过宽",
+					Category:   "RBAC OverPrivileged",
 					Kind:       k8s.KindServiceAccounts,
 					Namespace:  sns,
 					Name:       sub.Name,
-					Title:      fmt.Sprintf("default SA 绑定了高危角色 %s", rb.RoleRef.Name),
-					RootCause:  fmt.Sprintf("默认 ServiceAccount (%s/default) 通过 RoleBinding/%s 获得了 %s 权限，同命名空间所有未指定 SA 的 Pod 都会继承该权限", sns, rb.Name, rb.RoleRef.Name),
-					Suggestion: "建议为业务创建专用 ServiceAccount 并遵循最小权限原则",
+					Title:      fmt.Sprintf("default SA bound to %s", rb.RoleRef.Name),
+					RootCause:  fmt.Sprintf("Default ServiceAccount %s/default receives %s via RoleBinding/%s", sns, rb.RoleRef.Name, rb.Name),
+					Suggestion: "Create a dedicated least-privilege ServiceAccount instead of elevating default SA",
 				})
 			}
 		}
 	}
 
-	// 2. Check ClusterRoleBindings
 	for _, crb := range snap.ClusterRoleBindings {
 		if isSystemRBAC("", crb.Name) {
 			continue
 		}
-		// Only inspect CRBs relevant to selected namespace when namespace-filtered
 		if !allNS && !crbTouchesNamespace(crb.Subjects, snap.Namespace) {
 			continue
 		}
 		if len(snap.ClusterRoles) > 0 && !crSet[crb.RoleRef.Name] {
 			out = append(out, Finding{
 				Severity:   SeverityWarning,
-				Category:   "RBAC 悬空绑定",
+				Category:   "RBAC DanglingRef",
 				Kind:       k8s.KindClusterRoleBindings,
 				Name:       crb.Name,
-				Title:      fmt.Sprintf("引用的 ClusterRole/%s 不存在", crb.RoleRef.Name),
-				RootCause:  fmt.Sprintf("ClusterRoleBinding %s 指向的 ClusterRole/%s 不存在", crb.Name, crb.RoleRef.Name),
-				Suggestion: "核对 ClusterRole 名称或删除失效的 ClusterRoleBinding",
+				Title:      fmt.Sprintf("Missing ClusterRole/%s", crb.RoleRef.Name),
+				RootCause:  fmt.Sprintf("ClusterRoleBinding %s references missing ClusterRole/%s", crb.Name, crb.RoleRef.Name),
+				Suggestion: "Verify ClusterRole name or remove the stale ClusterRoleBinding",
 			})
 		}
 
@@ -121,24 +114,24 @@ func analyzeRBAC(snap *k8s.ClusterSnapshot) []Finding {
 			if !isSystemNS(sub.Namespace) && crb.RoleRef.Name == "cluster-admin" {
 				out = append(out, Finding{
 					Severity:   SeverityWarning,
-					Category:   "RBAC 高危权限",
+					Category:   "RBAC ClusterAdmin",
 					Kind:       k8s.KindClusterRoleBindings,
 					Name:       crb.Name,
-					Title:      fmt.Sprintf("非系统 SA %s/%s 拥有 cluster-admin", sub.Namespace, sub.Name),
-					RootCause:  fmt.Sprintf("ClusterRoleBinding %s 将集群最高权限 cluster-admin 授予了 %s/%s", crb.Name, sub.Namespace, sub.Name),
-					Suggestion: "按 Enter 检查该绑定，生产环境建议降级为最小权限自定义 Role/ClusterRole",
+					Title:      fmt.Sprintf("Non-system SA %s/%s has cluster-admin", sub.Namespace, sub.Name),
+					RootCause:  fmt.Sprintf("ClusterRoleBinding %s grants cluster-admin to %s/%s", crb.Name, sub.Namespace, sub.Name),
+					Suggestion: "Press Enter to review binding and restrict to least-privilege Role/ClusterRole",
 				})
 			}
 			if sub.Name == "default" && !isSystemNS(sub.Namespace) && isHighPrivilegeRoleName(crb.RoleRef.Name) {
 				out = append(out, Finding{
 					Severity:   SeverityWarning,
-					Category:   "RBAC 权限过宽",
+					Category:   "RBAC OverPrivileged",
 					Kind:       k8s.KindServiceAccounts,
 					Namespace:  sub.Namespace,
 					Name:       sub.Name,
-					Title:      fmt.Sprintf("default SA 拥有集群级角色 %s", crb.RoleRef.Name),
-					RootCause:  fmt.Sprintf("默认 SA %s/default 通过 ClusterRoleBinding/%s 获得了全集群 %s 权限", sub.Namespace, crb.Name, crb.RoleRef.Name),
-					Suggestion: "移除 default SA 的集群级高危绑定，改用专用 ServiceAccount",
+					Title:      fmt.Sprintf("default SA bound to cluster role %s", crb.RoleRef.Name),
+					RootCause:  fmt.Sprintf("Default SA %s/default receives cluster-wide %s via ClusterRoleBinding/%s", sub.Namespace, crb.RoleRef.Name, crb.Name),
+					Suggestion: "Remove cluster-wide privileges from default SA and use a dedicated ServiceAccount",
 				})
 			}
 		}
