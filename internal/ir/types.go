@@ -88,7 +88,7 @@ func (f IRFinding) TargetID() string {
 	return f.Name
 }
 
-// TimelineEvent represents a chronological change or alert across clusters.
+// TimelineEvent represents a chronological change, audit action, or runtime alert across clusters.
 type TimelineEvent struct {
 	Time        time.Time        `json:"time"`
 	Cluster     string           `json:"cluster"`
@@ -100,6 +100,14 @@ type TimelineEvent struct {
 	Severity    Severity         `json:"severity"`
 	SeverityStr string           `json:"severityLabel"`
 	Detail      string           `json:"detail"`
+	Actor       string           `json:"actor,omitempty"`
+	SourceIP    string           `json:"sourceIP,omitempty"`
+	UserAgent   string           `json:"userAgent,omitempty"`
+	Verb        string           `json:"verb,omitempty"`
+	StatusCode  int              `json:"statusCode,omitempty"`
+	AuditID     string           `json:"auditID,omitempty"`
+	MITRE       string           `json:"mitre,omitempty"`
+	Tags        []string         `json:"tags,omitempty"`
 }
 
 // TargetID returns namespace/name or name.

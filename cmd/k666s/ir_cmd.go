@@ -258,77 +258,251 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 
 	// 3. k666s ir timeline
 	var (
-		tlSince time.Duration
-		tlLimit int
+		tlSince        time.Duration
+		tlLimit        int
+		tlAuditLog     string
+		tlAuditOnly    bool
+		tlFormat       string
+		tlOut          string
+		tlActor        string
+		tlSource       string
+		tlNormalEvents bool
 	)
 	timelineCmd := &cobra.Command{
 		Use:   "timeline",
-		Short: "Show unified forensic timeline of workload, RBAC, webhook, and warning events",
+		Short: "Show or export correlated forensic timeline (control plane, managedFields, Events, offline Audit Logs)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			mc, err := buildMC(true)
-			if err != nil {
-				return err
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-			defer cancel()
+			var snapEvents []ir.TimelineEvent
+			if !tlAuditOnly {
+				mc, err := buildMC(true)
+				if err != nil {
+					return err
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				defer cancel()
 
-			rep := ir.ScanMultiCluster(ctx, mc, *namespace, tlSince)
+				rep := ir.ScanMultiCluster(ctx, mc, *namespace, tlSince)
+				snapEvents = rep.Timeline
+				_ = tlNormalEvents // reserved for extended live snapshot options
+			}
+
+			var auditEvents []ir.TimelineEvent
+			if strings.TrimSpace(tlAuditLog) != "" {
+				var sinceCutoff time.Time
+				if tlSince > 0 {
+					sinceCutoff = time.Now().UTC().Add(-tlSince)
+				}
+				aEvs, _, stats, aerr := ir.ImportAuditLogs(tlAuditLog, ir.AuditImportOptions{
+					Namespace: *namespace,
+					Actor:     tlActor,
+					Since:     sinceCutoff,
+				})
+				if aerr != nil {
+					return aerr
+				}
+				auditEvents = aEvs
+				if tlFormat == "table" && tlOut == "" {
+					fmt.Printf("Audit Log imported: %d file(s), %d lines, %d matched events (%d HTTP 403)\n",
+						stats.FilesScanned, stats.LinesRead, stats.Matched, stats.Forbidden403)
+				}
+			}
+
+			merged := ir.MergeAndCorrelateTimeline(snapEvents, auditEvents, nil, nil)
+			merged = ir.FilterTimeline(merged, tlActor, tlSource, *namespace)
+
+			fmtLower := strings.ToLower(strings.TrimSpace(tlFormat))
+			if tlOut != "" || (fmtLower != "" && fmtLower != "table") {
+				if fmtLower == "" || fmtLower == "table" {
+					fmtLower = "timesketch"
+				}
+				data, saved, err := ir.ExportTimeline(merged, fmtLower, tlOut)
+				if err != nil {
+					return err
+				}
+				if saved != "" {
+					fmt.Printf("OK: Exported %d timeline event(s) (%s) -> %s\n", len(merged), fmtLower, saved)
+				} else {
+					fmt.Print(string(data))
+				}
+				return nil
+			}
+
 			titleStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#89b4fa")).Bold(true)
 			mutedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#6c7086"))
-			fmt.Println(titleStyle.Render(fmt.Sprintf("k666s Forensic Timeline (window=%s, events=%d)", tlSince, len(rep.Timeline))))
-			fmt.Println(mutedStyle.Render(strings.Repeat("─", 96)))
-			if len(rep.Timeline) == 0 {
+			fmt.Println(titleStyle.Render(fmt.Sprintf("k666s Forensic Timeline (window=%s, events=%d)", tlSince, len(merged))))
+			fmt.Println(mutedStyle.Render(strings.Repeat("─", 104)))
+			if len(merged) == 0 {
 				fmt.Println("No timeline events found in window.")
 				return nil
 			}
-			maxRows := len(rep.Timeline)
+			maxRows := len(merged)
 			if tlLimit > 0 && tlLimit < maxRows {
 				maxRows = tlLimit
 			}
-			for _, ev := range rep.Timeline[:maxRows] {
-				fmt.Printf("%s  %-14s  %-12s  %-14s  %-28s  %s\n",
+			for _, ev := range merged[:maxRows] {
+				actorStr := ""
+				if ev.Actor != "" {
+					actorStr = " [" + ev.Actor + "]"
+				}
+				fmt.Printf("%s  %-14s  %-12s  %-16s  %-26s  %s%s\n",
 					ev.Time.Local().Format("2006-01-02 15:04:05"),
-					ev.Cluster, ev.Source, ev.Action, ev.TargetID(), ev.Detail)
+					ev.Cluster, ev.Source, ev.Action, ev.TargetID(), ev.Detail, actorStr)
 			}
 			return nil
 		},
 	}
 	timelineCmd.Flags().DurationVar(&tlSince, "since", 24*time.Hour, "Lookback window (0 = all)")
-	timelineCmd.Flags().IntVar(&tlLimit, "limit", 50, "Max timeline rows to print")
+	timelineCmd.Flags().IntVar(&tlLimit, "limit", 50, "Max timeline rows to print in table mode")
+	timelineCmd.Flags().StringVar(&tlAuditLog, "audit-log", "", "Offline Kubernetes audit log file, directory, or .gz archive to correlate")
+	timelineCmd.Flags().BoolVar(&tlAuditOnly, "audit-only", false, "Analyze --audit-log completely offline without connecting to a cluster")
+	timelineCmd.Flags().StringVar(&tlFormat, "format", "table", "Output format: table, timesketch, ecs, csv, json, md")
+	timelineCmd.Flags().StringVarP(&tlOut, "output", "o", "", "Write exported timeline to file path")
+	timelineCmd.Flags().StringVar(&tlActor, "actor", "", "Filter timeline events by actor/username substring")
+	timelineCmd.Flags().StringVar(&tlSource, "source", "", "Filter timeline events by source (AuditLog, Pod, Event, RuntimeAlert, etc.)")
+	timelineCmd.Flags().BoolVar(&tlNormalEvents, "include-normal-events", false, "Include high-value Normal K8s Events (Started/Pulled/Killing)")
 
 	// 4. k666s ir collect <namespace/pod>
-	var collectOutDir string
+	var (
+		collectOutDir            string
+		collectCaseID            string
+		collectEphemeralFallback bool
+		collectDebugImage        string
+		collectDebugProfile      string
+		collectIncludeFSDiff     bool
+		collectProbeImage        string
+		collectProbeNS           string
+		collectAuditLog          string
+		collectArchive           bool
+	)
 	collectCmd := &cobra.Command{
 		Use:   "collect <namespace/pod>",
-		Short: "Preserve Pod YAML, logs, events, effective RBAC, live /proc snapshot, and SHA256SUMS",
+		Short: "Preserve Chain-of-Custody Pod evidence bundle (YAML, owner chain, logs, RBAC, redacted config meta, image digests, /proc, optional FS diff & tar.gz)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			needsMutate := collectEphemeralFallback || collectIncludeFSDiff
+			if needsMutate && *readOnly {
+				return k8s.ErrReadOnly
+			}
 			ns, pod, err := splitNSTarget(args[0], *namespace)
 			if err != nil {
 				return err
 			}
-			client, err := k8s.NewClient(*kubeconfig, *ctxName, true)
+			cfg, err := ir.LoadIRConfig(irConfigPath)
 			if err != nil {
 				return err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			probeNS := collectProbeNS
+			if !cmd.Flags().Changed("probe-namespace") && cfg.ProbeNamespace != "" {
+				probeNS = cfg.ProbeNamespace
+			}
+			opts := ir.CollectEvidenceOptions{
+				OutDir:            collectOutDir,
+				CaseID:            collectCaseID,
+				K666sVersion:      version,
+				EphemeralFallback: collectEphemeralFallback,
+				DebugImage:        cfg.ResolveDebugImage(collectDebugImage, cmd.Flags().Changed("debug-image")),
+				DebugProfile:      collectDebugProfile,
+				IncludeFSDiff:     collectIncludeFSDiff,
+				ProbeImage:        cfg.ResolveProbeImage(collectProbeImage, cmd.Flags().Changed("probe-image")),
+				ProbeNamespace:    probeNS,
+				AuditLogPath:      collectAuditLog,
+				Archive:           collectArchive,
+			}
+
+			printManifest := func(man *ir.EvidenceManifest) {
+				fmt.Printf("OK: [%s] Collected %d evidence artifact(s) with SHA256SUMS -> %s\n", man.Cluster, len(man.Files), man.BundleDir)
+				if man.ArchivePath != "" {
+					fmt.Printf("  ARCHIVE: %s (sha256=%s...)\n", man.ArchivePath, man.ArchiveSHA256[:16])
+				}
+				for f, h := range man.Files {
+					fmt.Printf("  %s  %s\n", h[:16]+"...", f)
+				}
+				for _, w := range man.Warnings {
+					fmt.Printf("  WARN: %s\n", w)
+				}
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
 
-			man, err := ir.CollectPodEvidence(ctx, client, ns, pod, collectOutDir)
+			if allContexts || len(contexts) > 0 {
+				mc, err := buildMC(!needsMutate)
+				if err != nil {
+					return err
+				}
+				errs := mc.ForEachCluster(ctx, 4, 45*time.Second, func(cctx context.Context, cluster string, cl *k8s.Client) error {
+					man, cerr := ir.CollectPodEvidenceWithOptions(cctx, cl, ns, pod, opts)
+					if cerr != nil {
+						return cerr
+					}
+					printManifest(man)
+					return nil
+				})
+				if len(errs) > 0 {
+					for _, ce := range errs {
+						fmt.Printf("  [%s] ERROR: %v\n", ce.Cluster, ce.Err)
+					}
+					return fmt.Errorf("%d cluster(s) failed evidence collection", len(errs))
+				}
+				return nil
+			}
+
+			client, err := k8s.NewClient(*kubeconfig, *ctxName, !needsMutate)
 			if err != nil {
 				return err
 			}
-			fmt.Printf("OK: Collected %d evidence artifact(s) with SHA256SUMS -> %s\n", len(man.Files), man.BundleDir)
-			for f, h := range man.Files {
-				fmt.Printf("  %s  %s\n", h[:16]+"...", f)
+			man, err := ir.CollectPodEvidenceWithOptions(ctx, client, ns, pod, opts)
+			if err != nil {
+				return err
 			}
-			for _, w := range man.Warnings {
-				fmt.Printf("  WARN: %s\n", w)
-			}
+			printManifest(man)
 			return nil
 		},
 	}
 	collectCmd.Flags().StringVarP(&collectOutDir, "output", "o", "ir-evidence", "Base directory for evidence bundles")
+	collectCmd.Flags().StringVar(&collectCaseID, "case-id", "", "Incident/Case identifier recorded in Chain-of-Custody manifest.json")
+	collectCmd.Flags().BoolVar(&collectEphemeralFallback, "ephemeral-fallback", false, "Opt-in: use ephemeral debug container if target container lacks /bin/sh (blocked in --readonly)")
+	collectCmd.Flags().StringVar(&collectDebugImage, "debug-image", ir.DefaultDebugImage, "Debug container image for --ephemeral-fallback")
+	collectCmd.Flags().StringVar(&collectDebugProfile, "debug-profile", k8s.DebugProfileAuto, "Ephemeral debug SecurityContext profile (auto|forensic)")
+	collectCmd.Flags().BoolVar(&collectIncludeFSDiff, "include-fs-diff", false, "Opt-in: launch read-only node probe to capture container OverlayFS upperdir modified files & SHA256 (blocked in --readonly)")
+	collectCmd.Flags().StringVar(&collectProbeImage, "probe-image", ir.DefaultProbeImage, "Probe image for --include-fs-diff")
+	collectCmd.Flags().StringVar(&collectProbeNS, "probe-namespace", ir.DefaultProbeNamespace, "Probe namespace for --include-fs-diff")
+	collectCmd.Flags().StringVar(&collectAuditLog, "audit-log", "", "Optional offline K8s Audit Log file/dir to correlate into bundle timeline")
+	collectCmd.Flags().BoolVar(&collectArchive, "archive", false, "Package bundle into immutable .tar.gz with .tar.gz.sha256 checksum")
+
+	// 4b. k666s ir verify <bundle-dir-or-tar.gz>
+	verifyCmd := &cobra.Command{
+		Use:   "verify <bundle-dir-or-tar.gz>",
+		Short: "Offline-verify cryptographic Chain-of-Custody integrity of a forensic evidence bundle or .tar.gz archive",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			res, err := ir.VerifyEvidenceBundle(args[0])
+			if err != nil {
+				return err
+			}
+			if res.Valid {
+				fmt.Printf("OK: Forensic bundle integrity VERIFIED (%d artifact(s) matched SHA256SUMS + manifest.json): %s\n", res.CheckedFiles, res.BundlePath)
+				if res.ArchiveSHA256OK != nil && *res.ArchiveSHA256OK {
+					fmt.Println("  Archive .sha256 sidecar: MATCHED")
+				}
+				return nil
+			}
+			fmt.Printf("TAMPERED / INVALID forensic bundle: %s\n", res.BundlePath)
+			for _, f := range res.TamperedFiles {
+				fmt.Printf("  TAMPERED: %s\n", f)
+			}
+			for _, f := range res.MissingFiles {
+				fmt.Printf("  MISSING:  %s\n", f)
+			}
+			for _, f := range res.ExtraFiles {
+				fmt.Printf("  EXTRA:    %s\n", f)
+			}
+			for _, e := range res.Errors {
+				fmt.Printf("  ERROR:    %s\n", e)
+			}
+			return fmt.Errorf("evidence bundle verification failed")
+		},
+	}
 
 	// 5. k666s ir quarantine <namespace/pod>
 	var (
@@ -344,44 +518,75 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 			if err != nil {
 				return err
 			}
+			qopts := k8s.QuarantineOptions{
+				DetachFromServices: quarDetachLabels,
+				CNINativeDeny:      quarCNINativeDeny,
+			}
+			printQuarResult := func(cluster string, res *k8s.QuarantineResult) {
+				verifyTag := "UNVERIFIED (review warnings)"
+				if res.Verified {
+					verifyTag = "VERIFIED"
+				}
+				prefix := ""
+				if cluster != "" {
+					prefix = "[" + cluster + "] "
+				}
+				fmt.Printf("OK: %sQuarantined %s/%s with deny-all NetworkPolicy/%s [CNI=%s | %s]\n",
+					prefix, res.Namespace, res.PodName, res.PolicyName, res.CNIType, verifyTag)
+				if len(res.ConflictingPolicies) > 0 {
+					fmt.Printf("  CONFLICT: Same-namespace allow NetworkPolicies matching Pod: %s\n", strings.Join(res.ConflictingPolicies, ", "))
+				}
+				if len(res.DetachedLabels) > 0 {
+					fmt.Printf("  DETACHED: Backed up & stripped %d business label(s) (reversible via 'k666s ir unquarantine')\n", len(res.DetachedLabels))
+				}
+				if res.OwnerWarning != "" {
+					fmt.Printf("  OWNER:    %s\n", res.OwnerWarning)
+				}
+				if res.CNINativePolicy != "" {
+					fmt.Printf("  NATIVE:   Applied explicit CNI deny policy %s\n", res.CNINativePolicy)
+				}
+				if res.CNIWarning != "" {
+					fmt.Printf("  WARN:     %s\n", res.CNIWarning)
+				}
+				if res.ConntrackWarning != "" {
+					fmt.Printf("  NOTE:     %s\n", res.ConntrackWarning)
+				}
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			defer cancel()
+
+			if allContexts || len(contexts) > 0 {
+				mc, err := buildMC(*readOnly)
+				if err != nil {
+					return err
+				}
+				errs := mc.ForEachCluster(ctx, 4, 20*time.Second, func(cctx context.Context, cluster string, cl *k8s.Client) error {
+					res, qerr := cl.QuarantinePodWithOptions(cctx, ns, pod, qopts)
+					if qerr != nil {
+						return qerr
+					}
+					printQuarResult(cluster, res)
+					return nil
+				})
+				if len(errs) > 0 {
+					for _, ce := range errs {
+						fmt.Printf("  [%s] ERROR: %v\n", ce.Cluster, ce.Err)
+					}
+					return fmt.Errorf("%d cluster(s) failed quarantine", len(errs))
+				}
+				return nil
+			}
+
 			client, err := k8s.NewClient(*kubeconfig, *ctxName, *readOnly)
 			if err != nil {
 				return err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-
-			res, err := client.QuarantinePodWithOptions(ctx, ns, pod, k8s.QuarantineOptions{
-				DetachFromServices: quarDetachLabels,
-				CNINativeDeny:      quarCNINativeDeny,
-			})
+			res, err := client.QuarantinePodWithOptions(ctx, ns, pod, qopts)
 			if err != nil {
 				return err
 			}
-			verifyTag := "UNVERIFIED (review warnings)"
-			if res.Verified {
-				verifyTag = "VERIFIED"
-			}
-			fmt.Printf("OK: Quarantined %s/%s with deny-all NetworkPolicy/%s [CNI=%s | %s]\n",
-				res.Namespace, res.PodName, res.PolicyName, res.CNIType, verifyTag)
-			if len(res.ConflictingPolicies) > 0 {
-				fmt.Printf("  CONFLICT: Same-namespace allow NetworkPolicies matching Pod: %s\n", strings.Join(res.ConflictingPolicies, ", "))
-			}
-			if len(res.DetachedLabels) > 0 {
-				fmt.Printf("  DETACHED: Backed up & stripped %d business label(s) (reversible via 'k666s ir unquarantine')\n", len(res.DetachedLabels))
-			}
-			if res.OwnerWarning != "" {
-				fmt.Printf("  OWNER:    %s\n", res.OwnerWarning)
-			}
-			if res.CNINativePolicy != "" {
-				fmt.Printf("  NATIVE:   Applied explicit CNI deny policy %s\n", res.CNINativePolicy)
-			}
-			if res.CNIWarning != "" {
-				fmt.Printf("  WARN:     %s\n", res.CNIWarning)
-			}
-			if res.ConntrackWarning != "" {
-				fmt.Printf("  NOTE:     %s\n", res.ConntrackWarning)
-			}
+			printQuarResult("", res)
 			return nil
 		},
 	}
@@ -391,20 +596,41 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 	// 6. k666s ir unquarantine <namespace/pod>
 	unquarantineCmd := &cobra.Command{
 		Use:   "unquarantine <namespace/pod>",
-		Short: "Remove quarantine label and deny-all NetworkPolicy from a Pod",
+		Short: "Remove quarantine label, restore detached business labels, and delete quarantine policies",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ns, pod, err := splitNSTarget(args[0], *namespace)
 			if err != nil {
 				return err
 			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			if allContexts || len(contexts) > 0 {
+				mc, err := buildMC(*readOnly)
+				if err != nil {
+					return err
+				}
+				errs := mc.ForEachCluster(ctx, 4, 15*time.Second, func(cctx context.Context, cluster string, cl *k8s.Client) error {
+					if uerr := cl.UnquarantinePod(cctx, ns, pod); uerr != nil {
+						return uerr
+					}
+					fmt.Printf("OK: [%s] Unquarantined %s/%s\n", cluster, ns, pod)
+					return nil
+				})
+				if len(errs) > 0 {
+					for _, ce := range errs {
+						fmt.Printf("  [%s] ERROR: %v\n", ce.Cluster, ce.Err)
+					}
+					return fmt.Errorf("%d cluster(s) failed unquarantine", len(errs))
+				}
+				return nil
+			}
+
 			client, err := k8s.NewClient(*kubeconfig, *ctxName, *readOnly)
 			if err != nil {
 				return err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-
 			if err := client.UnquarantinePod(ctx, ns, pod); err != nil {
 				return err
 			}
@@ -423,12 +649,34 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 			if err != nil {
 				return err
 			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			if allContexts || len(contexts) > 0 {
+				mc, err := buildMC(*readOnly)
+				if err != nil {
+					return err
+				}
+				errs := mc.ForEachCluster(ctx, 4, 15*time.Second, func(cctx context.Context, cluster string, cl *k8s.Client) error {
+					if serr := cl.SuspendCronJob(cctx, ns, name, true); serr != nil {
+						return serr
+					}
+					fmt.Printf("OK: [%s] Suspended CronJob %s/%s\n", cluster, ns, name)
+					return nil
+				})
+				if len(errs) > 0 {
+					for _, ce := range errs {
+						fmt.Printf("  [%s] ERROR: %v\n", ce.Cluster, ce.Err)
+					}
+					return fmt.Errorf("%d cluster(s) failed suspend", len(errs))
+				}
+				return nil
+			}
+
 			client, err := k8s.NewClient(*kubeconfig, *ctxName, *readOnly)
 			if err != nil {
 				return err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
 			if err := client.SuspendCronJob(ctx, ns, name, true); err != nil {
 				return err
 			}
@@ -545,7 +793,7 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 	}
 	rulesCmd.AddCommand(rulesListCmd, rulesValidateCmd)
 
-	irCmd.AddCommand(scanCmd, huntCmd, timelineCmd, collectCmd, quarantineCmd, unquarantineCmd, suspendCmd, cleanupCmd, rulesCmd)
+	irCmd.AddCommand(scanCmd, huntCmd, timelineCmd, collectCmd, verifyCmd, quarantineCmd, unquarantineCmd, suspendCmd, cleanupCmd, rulesCmd)
 	return irCmd
 }
 
