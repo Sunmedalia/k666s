@@ -1,6 +1,9 @@
 package diag
 
 import (
+	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -290,5 +293,174 @@ func TestNoFalsePositivesOnCustomNodeConditionAndRecoveredOldOOM(t *testing.T) {
 	rep := Analyze(snap)
 	if len(rep.Findings) != 0 {
 		t.Fatalf("expected 0 false positive findings on custom positive node condition & old recovered OOM, got %+v", rep.Findings)
+	}
+	if rep.Score() != 100 || rep.Grade() != "A" {
+		t.Fatalf("expected score 100/A for healthy cluster, got %d/%s", rep.Score(), rep.Grade())
+	}
+}
+
+type panickingAnalyzer struct{}
+
+func (p *panickingAnalyzer) ID() string          { return "zzz-panicker" }
+func (p *panickingAnalyzer) Description() string { return "intentionally panics for isolation test" }
+func (p *panickingAnalyzer) Rules() []RuleMeta {
+	return []RuleMeta{{
+		ID:              "K6D-TEST-999",
+		Name:            "Panic Test",
+		Pillar:          PillarAvailability,
+		DefaultSeverity: SeverityCritical,
+		DefaultWeight:   5,
+		MinProfile:      ProfileTriage,
+	}}
+}
+func (p *panickingAnalyzer) RequiredResources() []ResourceKey { return nil }
+func (p *panickingAnalyzer) OptionalResources() []ResourceKey { return nil }
+func (p *panickingAnalyzer) Analyze(_ context.Context, _ *AnalysisContext) (AnalyzerResult, error) {
+	panic("simulated analyzer crash")
+}
+
+func TestEnginePanicIsolationAndRegistry(t *testing.T) {
+	reg := DefaultRegistry()
+	reg.Register(&panickingAnalyzer{})
+
+	if _, ok := reg.Get("node"); !ok {
+		t.Fatalf("expected built-in node analyzer in registry")
+	}
+	if rm, ok := reg.RuleByID("K6D-AVAIL-001"); !ok || rm.Pillar != PillarAvailability {
+		t.Fatalf("expected K6D-AVAIL-001 in registry, got %+v (%v)", rm, ok)
+	}
+
+	eng := NewEngine(reg, WithProfile(ProfileTriage), WithCluster("test-ctx"))
+	snap := &k8s.ClusterSnapshot{
+		Nodes: []corev1.Node{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-down"},
+				Status: corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse, Message: "kubelet down"}},
+				},
+			},
+		},
+	}
+
+	rep := eng.Run(context.Background(), snap)
+	if rep.CriticalCount != 1 {
+		t.Fatalf("expected healthy analyzers to still produce 1 critical finding despite panicking analyzer, got %d", rep.CriticalCount)
+	}
+	foundPanicWarn := false
+	for _, w := range rep.Warnings {
+		if strings.Contains(w, "recovered from panic") && strings.Contains(w, "zzz-panicker") {
+			foundPanicWarn = true
+			break
+		}
+	}
+	if !foundPanicWarn {
+		t.Fatalf("expected warning recording analyzer panic recovery, got %v", rep.Warnings)
+	}
+	if rep.Findings[0].Cluster != "test-ctx" || rep.Findings[0].RuleID != "K6D-AVAIL-001" {
+		t.Fatalf("unexpected finding metadata: %+v", rep.Findings[0])
+	}
+	if strings.Contains(rep.Findings[0].Suggestion, "Press '") {
+		t.Errorf("Suggestion should remain CLI-agnostic (no TUI hotkey), got %q", rep.Findings[0].Suggestion)
+	}
+}
+
+func TestScorecardBoundariesAndCriticalCaps(t *testing.T) {
+	// 1. Empty snapshot -> 100 / A
+	emptyRep := Analyze(nil)
+	if emptyRep.Score() != 100 || emptyRep.Grade() != "A" {
+		t.Fatalf("expected empty report score 100/A, got %d/%s", emptyRep.Score(), emptyRep.Grade())
+	}
+
+	// 2. Large cluster (100 healthy pods) + 1 critical availability failure -> capped at 79 (C), NOT 99 (A)
+	pods := make([]corev1.Pod, 100)
+	for i := range pods {
+		pods[i] = corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: fmt.Sprintf("web-%03d", i)},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{
+					{Name: "app", Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+				},
+			},
+		}
+	}
+	pods[0].Status.ContainerStatuses[0] = corev1.ContainerStatus{
+		Name:         "app",
+		RestartCount: 10,
+		State:        corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+	}
+	rep1 := Analyze(&k8s.ClusterSnapshot{Pods: pods})
+	if rep1.Scorecard.Overall > 79 || !rep1.Scorecard.Capped || rep1.Grade() != "C" {
+		t.Fatalf("expected single critical availability failure in large cluster to cap at 79/C, got score=%d grade=%s capped=%v",
+			rep1.Scorecard.Overall, rep1.Grade(), rep1.Scorecard.Capped)
+	}
+
+	// 3. >= 5 independent critical availability failures -> capped at 59 (F)
+	for i := 0; i < 6; i++ {
+		pods[i].Status.ContainerStatuses[0] = corev1.ContainerStatus{
+			Name:         "app",
+			RestartCount: 10,
+			State:        corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+		}
+	}
+	rep5 := Analyze(&k8s.ClusterSnapshot{Pods: pods})
+	if rep5.Scorecard.Overall > 59 || !rep5.Scorecard.Capped || rep5.Grade() != "F" {
+		t.Fatalf("expected >=5 critical availability failures to cap at 59/F, got score=%d grade=%s capped=%v",
+			rep5.Scorecard.Overall, rep5.Grade(), rep5.Scorecard.Capped)
+	}
+
+	// 4. Suppressed findings do not deduct score
+	sc := ComputeScorecard(nil, []Finding{
+		{RuleID: "K6D-AVAIL-006", Pillar: PillarAvailability, Severity: SeverityCritical, Kind: k8s.KindPods, Weight: 9},
+	}, []CheckStat{
+		{RuleID: "K6D-AVAIL-006", Pillar: PillarAvailability, Kind: k8s.KindPods, Evaluated: 10, Weight: 9},
+	}, nil)
+	if sc.Overall != 100 || sc.Grade != "A" {
+		t.Fatalf("expected suppressed findings not to reduce score, got %d/%s", sc.Overall, sc.Grade)
+	}
+	if sc.Pillars[0].Suppressed != 1 {
+		t.Fatalf("expected Suppressed=1 on Availability pillar, got %d", sc.Pillars[0].Suppressed)
+	}
+}
+
+func TestEngineFiltersAndRuleOverrides(t *testing.T) {
+	snap := &k8s.ClusterSnapshot{
+		Nodes: []corev1.Node{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-1"},
+				Spec:       corev1.NodeSpec{Unschedulable: true},
+				Status: corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse, Message: "down"}},
+				},
+			},
+		},
+		Services: []corev1.Service{
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "svc-a"},
+				Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP, Selector: map[string]string{"app": "missing"}},
+			},
+		},
+	}
+
+	// Filter only Network pillar
+	netRep := DefaultEngine(WithProfile(ProfileTriage), WithPillars(PillarNetwork)).Run(context.Background(), snap)
+	if len(netRep.Findings) != 1 || netRep.Findings[0].RuleID != "K6D-NET-001" {
+		t.Fatalf("expected only K6D-NET-001 with Network pillar filter, got %+v", netRep.Findings)
+	}
+
+	// Exclude K6D-AVAIL-001 and upgrade K6D-REL-010 to Warning via override
+	ovRep := DefaultEngine(
+		WithProfile(ProfileTriage),
+		WithExcludeRules("K6D-AVAIL-001"),
+		WithRuleOverrides(map[string]RuleOverride{
+			"K6D-REL-010": {Action: RuleActionWarning, Weight: 6},
+			"K6D-NET-001": {Action: RuleActionIgnore},
+		}),
+	).Run(context.Background(), snap)
+	if len(ovRep.Findings) != 1 {
+		t.Fatalf("expected 1 finding after exclude+ignore overrides, got %+v", ovRep.Findings)
+	}
+	if ovRep.Findings[0].RuleID != "K6D-REL-010" || ovRep.Findings[0].Severity != SeverityWarning || ovRep.Findings[0].Weight != 6 {
+		t.Fatalf("unexpected overridden finding: %+v", ovRep.Findings[0])
 	}
 }

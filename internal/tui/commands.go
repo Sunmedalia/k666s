@@ -19,6 +19,8 @@ import (
 	"sigs.k8s.io/yaml"
 	"k666s/internal/config"
 	"k666s/internal/diag"
+	"k666s/internal/diag/explain"
+	diagfmt "k666s/internal/diag/format"
 	"k666s/internal/format"
 	"k666s/internal/ir"
 	"k666s/internal/k8s"
@@ -55,7 +57,12 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		cmds := []tea.Cmd{a.tickCmd()}
 		if a.isRootView() && !a.modal.IsOpen() && !a.table.CapturingInput() {
 			if a.activeKind != k8s.KindIR && a.activeKind != k8s.KindRBACAudit {
-				cmds = append(cmds, a.fetchSnapshotCmd())
+				if a.activeKind == k8s.KindHealth && !a.health.Tier2Loading() &&
+					time.Since(a.diagTier2At) >= 30*time.Second && time.Since(a.diagTier2ErrAt) >= 30*time.Second {
+					cmds = append(cmds, a.fetchDiagSnapshotCmd())
+				} else {
+					cmds = append(cmds, a.fetchSnapshotCmd())
+				}
 				if a.activeKind != k8s.KindOverview && a.activeKind != k8s.KindHealth && (a.activeMeta != nil || !isSnapshotBackedKind(a.activeKind)) {
 					cmds = append(cmds, a.fetchActiveListCmd())
 				}
@@ -159,8 +166,57 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		if a.ctx.StaleScope(msg.Seq) {
 			return nil
 		}
+		a.applyCachedExplanations(msg.Report)
 		a.ctx.Report = msg.Report
 		a.health.SetReport(msg.Report)
+		return nil
+
+	case appctx.DiagSnapshotLoadedMsg:
+		if a.ctx.StaleScope(msg.Seq) {
+			a.health.SetTier2Loading(false)
+			return nil
+		}
+		a.ctx.Loading = false
+		a.health.SetTier2Loading(false)
+		if msg.Err != nil {
+			a.diagTier2ErrAt = time.Now()
+			a.setToast("Diagnostics Tier 2 sync failed: "+msg.Err.Error(), true)
+			return nil
+		}
+		a.diagSnapshot = msg.DiagSnap
+		if msg.DiagSnap != nil && msg.DiagSnap.ClusterSnapshot != nil {
+			a.ctx.Snapshot = msg.DiagSnap.ClusterSnapshot
+		}
+		a.diagTier2At = time.Now()
+		a.diagTier2ErrAt = time.Time{}
+		a.health.SetTier2Loaded(true)
+		a.applyCachedExplanations(msg.Report)
+		a.ctx.Report = msg.Report
+		a.health.SetReport(msg.Report)
+		a.ctx.LastRefresh = time.Now()
+		return nil
+
+	case appctx.HealthExplainLoadedMsg:
+		if msg.Err != nil {
+			if !a.modal.SetHealthExplainResult(msg.RuleID, msg.TargetID, msg.Container, msg.Title, "", msg.Err.Error()) {
+				a.setToast("AI Explain failed: "+msg.Err.Error(), true)
+			}
+			return nil
+		}
+		if msg.Exp != nil {
+			key := findingExplainKey(msg.RuleID, msg.Cluster, msg.TargetID, msg.Container, msg.Title)
+			a.healthExplanations[key] = msg.Exp
+			if a.ctx.Report != nil {
+				for i := range a.ctx.Report.Findings {
+					f := &a.ctx.Report.Findings[i]
+					if matchesExplainTarget(f, msg.RuleID, msg.Cluster, msg.TargetID, msg.Container, msg.Title) {
+						f.Explanation = msg.Exp
+					}
+				}
+				a.health.SetReport(a.ctx.Report)
+			}
+			a.modal.SetHealthExplainResult(msg.RuleID, msg.TargetID, msg.Container, msg.Title, formatAIExplanation(msg.Exp), "")
+		}
 		return nil
 
 	case appctx.SnapshotLoadedMsg:
@@ -173,10 +229,26 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		a.ctx.Snapshot = msg.Snap
-		a.ctx.Report = msg.Report
 		if msg.Snap != nil {
 			a.ctx.Warnings = msg.Snap.Warnings
 		}
+		if a.diagSnapshot != nil && a.diagSnapshot.Tier2Loaded && msg.Snap != nil && time.Since(a.diagTier2At) < 30*time.Second {
+			a.diagSnapshot.ClusterSnapshot = msg.Snap
+			a.ctx.LastRefresh = time.Now()
+			if a.isRootView() && isSnapshotBackedKind(a.activeKind) {
+				if list, ok := k8s.BuildListFromSnapshot(msg.Snap, a.activeKind, a.ctx.Namespace); ok {
+					a.enrichSAListWithRBAC(list)
+					a.table.SetData(list)
+				}
+			}
+			cmds := []tea.Cmd{a.scheduleDebouncedDiagCmd(msg.Snap, a.ctx.ScopeGen)}
+			if a.rbac.Report() == nil {
+				cmds = append(cmds, a.scheduleDebouncedRBACCmd(msg.Snap, a.ctx.ScopeGen))
+			}
+			return batchCmds(cmds)
+		}
+		a.applyCachedExplanations(msg.Report)
+		a.ctx.Report = msg.Report
 		a.health.SetReport(msg.Report)
 		if a.isRootView() && isSnapshotBackedKind(a.activeKind) {
 			if list, ok := k8s.BuildListFromSnapshot(msg.Snap, a.activeKind, a.ctx.Namespace); ok {
@@ -274,6 +346,11 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		a.ctx.Report = nil
 		a.ctx.RBACReport = nil
 		a.ctx.Warnings = nil
+		a.diagSnapshot = nil
+		a.diagTier2At = time.Time{}
+		a.diagTier2ErrAt = time.Time{}
+		a.health.SetTier2Loaded(false)
+		a.health.SetTier2Loading(false)
 		a.table.ClearList()
 		a.ir.ClearReport()
 		a.rbac.ClearReport()
@@ -369,7 +446,7 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			a.focus.Push(focus.AreaModal)
 			return nil
 		}
-		a.logs.Open(msg.Kind, msg.Namespace, msg.Name, msg.Containers)
+		a.logs.OpenWithContainer(msg.Kind, msg.Namespace, msg.Name, msg.Containers, msg.PreferredContainer)
 		a.logs.SetStreamTarget(msg.Cluster, msg.Client)
 		a.logs.Resize(a.ctx.Width, a.ctx.Height-3)
 		a.router.Push(a.logs, a.ctx)
@@ -645,10 +722,10 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		return a.fetchDetailTargetCmd(msg.Kind, msg.GVR, msg.Namespaced, msg.IsCRD, msg.Namespace, msg.Name, true, false)
 
 	case appctx.OpenLogsMsg:
-		return a.fetchContainersForClusterCmd(msg.Cluster, msg.Kind, msg.Namespace, msg.Name, false)
+		return a.fetchContainersForClusterWithPreferredCmd(msg.Cluster, msg.Kind, msg.Namespace, msg.Name, msg.PreferredContainer, false)
 
 	case appctx.OpenExecMsg:
-		return a.fetchContainersForClusterCmd("", msg.Kind, msg.Namespace, msg.Name, true)
+		return a.fetchContainersForClusterWithPreferredCmd("", msg.Kind, msg.Namespace, msg.Name, "", true)
 
 	case appctx.JumpRelationMsg:
 		if msg.Ref == nil {
@@ -923,6 +1000,11 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		a.ctx.Namespace = msg.Namespace
 		a.ctx.RBACReport = nil
 		a.rbac.ClearReport()
+		a.diagSnapshot = nil
+		a.diagTier2At = time.Time{}
+		a.diagTier2ErrAt = time.Time{}
+		a.health.SetTier2Loaded(false)
+		a.health.SetTier2Loading(false)
 		a.setToast("Switched namespace -> "+msg.Namespace, false)
 		if a.ctx.Store != nil {
 			cmds := []tea.Cmd{a.startWatchScopeCmd()}
@@ -930,6 +1012,8 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 				cmds = append(cmds, a.fetchIRScanCmd())
 			} else if a.activeKind == k8s.KindRBACAudit {
 				cmds = append(cmds, a.fetchRBACAuditCmd())
+			} else if a.activeKind == k8s.KindHealth {
+				cmds = append(cmds, a.fetchDiagSnapshotCmd())
 			} else if a.activeMeta != nil || !isSnapshotBackedKind(a.activeKind) {
 				a.table.ClearList()
 				cmds = append(cmds, a.fetchActiveListCmd())
@@ -944,11 +1028,97 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		if a.activeKind == k8s.KindRBACAudit {
 			return tea.Batch(a.fetchSnapshotCmd(), a.fetchRBACAuditCmd())
 		}
+		if a.activeKind == k8s.KindHealth {
+			return a.fetchDiagSnapshotCmd()
+		}
 		cmds := []tea.Cmd{a.fetchSnapshotCmd()}
 		if a.activeMeta != nil || !isSnapshotBackedKind(a.activeKind) {
 			cmds = append(cmds, a.fetchActiveListCmd())
 		}
 		return tea.Batch(cmds...)
+
+	case appctx.CycleHealthProfileMsg:
+		a.setToast("Health profile -> "+strings.ToUpper(string(msg.Profile)), false)
+		a.reanalyzeLocal()
+		return nil
+
+	case appctx.OpenHealthExportModalMsg:
+		a.modal.OpenHealthExport()
+		a.focus.Push(focus.AreaModal)
+		return nil
+
+	case appctx.ExportHealthReportMsg:
+		if a.ctx.Report == nil {
+			a.setToast("No diagnostic report available to export", true)
+			return nil
+		}
+		repCopy := diag.WrapSingleReport(a.ctx.Report)
+		fmtName := msg.Format
+		return a.tasks.Run("health-export", 10*time.Second, func(_ context.Context, _ uint64) tea.Msg {
+			ext := fmtName
+			if fmtName == "junit" {
+				ext = "xml"
+			}
+			fname := fmt.Sprintf("k666s-health-%s.%s", time.Now().Format("20060102-150405"), ext)
+			saved, err := diagfmt.ExportToFile(repCopy, fmtName, fname, diagfmt.FormatOptions{
+				ShowSuppressed: true,
+				NoColor:        true,
+			})
+			if err != nil {
+				return appctx.ToastMsg{Text: "Export failed: " + err.Error(), IsErr: true}
+			}
+			return appctx.ToastMsg{Text: "Exported health report -> ./" + saved, IsErr: false}
+		})
+
+	case appctx.OpenHealthJumpModalMsg:
+		a.modal.OpenHealthJump(msg.Finding)
+		a.focus.Push(focus.AreaModal)
+		return nil
+
+	case appctx.OpenHealthIgnoreModalMsg:
+		a.modal.OpenHealthIgnore(msg.Finding)
+		a.focus.Push(focus.AreaModal)
+		return nil
+
+	case appctx.MuteHealthFindingMsg:
+		f := msg.Finding
+		ex := diag.ExcludeRule{
+			Name:   "session-mute-" + strings.ToLower(f.RuleID),
+			Rules:  []string{f.RuleID},
+			Reason: "Muted in current TUI session",
+		}
+		if f.Namespace != "" {
+			ex.Namespaces = []string{f.Namespace}
+		}
+		if f.Kind != "" {
+			ex.Kinds = []string{string(f.Kind)}
+		}
+		if f.Name != "" {
+			ex.Names = []string{f.Name}
+		}
+		a.diagSessionExcludes = append(a.diagSessionExcludes, ex)
+		a.reanalyzeLocal()
+		a.setToast(fmt.Sprintf("Muted %s on %s for this session", f.RuleID, f.TargetID()), false)
+		return nil
+
+	case appctx.OpenHealthExplainModalMsg:
+		if msg.Finding == nil {
+			return nil
+		}
+		f := *msg.Finding
+		if f.Explanation != nil && f.Explanation.Summary != "" {
+			a.modal.OpenHealthExplain(&f, false, formatAIExplanation(f.Explanation), "")
+			a.focus.Push(focus.AreaModal)
+			return nil
+		}
+		if a.diagConfig == nil || a.diagConfig.LoadedFromLocal || !a.diagConfig.Explain.Enabled {
+			a.modal.OpenHealthExplain(&f, false, "", "AI Explain is opt-in and disabled by default.\nConfigure explain settings in ~/.config/k666s/diag.yaml (not repo-local ./.k666s-diag.yaml) or run 'k666s doctor --explain --explain-endpoint ... --explain-model ...'.")
+			a.focus.Push(focus.AreaModal)
+			return nil
+		}
+		a.modal.OpenHealthExplain(&f, true, "", "")
+		a.focus.Push(focus.AreaModal)
+		return a.runHealthExplainCmd(f)
 
 	case appctx.SwitchContextMsg:
 		if a.ctx.Client == nil {
@@ -1003,11 +1173,22 @@ func waitWatchBatchCmd(gen uint64, ch <-chan store.WatchBatch) tea.Cmd {
 	}
 }
 
-// scheduleDebouncedDiagCmd runs diag.Analyze asynchronously after a 500ms debounce window
+// scheduleDebouncedDiagCmd runs the diagnostic engine asynchronously after a 500ms debounce window
 // so bursty Informer watch batches never block the main UI render loop.
 func (a *App) scheduleDebouncedDiagCmd(snap *k8s.ClusterSnapshot, seq uint64) tea.Cmd {
 	if snap == nil {
 		return nil
+	}
+	eng := a.diagEngine
+	if eng == nil {
+		eng = diag.DefaultEngine()
+	}
+	opts := a.BuildDiagRunOptions()
+	var diagSnapCopy *k8s.DiagSnapshot
+	if a.diagSnapshot != nil && a.diagSnapshot.Tier2Loaded {
+		cp := *a.diagSnapshot
+		cp.ClusterSnapshot = snap
+		diagSnapCopy = &cp
 	}
 	return a.tasks.Run("diag-analyze", 10*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
 		timer := time.NewTimer(500 * time.Millisecond)
@@ -1017,7 +1198,12 @@ func (a *App) scheduleDebouncedDiagCmd(snap *k8s.ClusterSnapshot, seq uint64) te
 			return nil
 		case <-timer.C:
 		}
-		rep := diag.Analyze(snap)
+		var rep *diag.Report
+		if diagSnapCopy != nil {
+			rep = eng.RunDiag(ctx, diagSnapCopy, opts...)
+		} else {
+			rep = eng.Run(ctx, snap, opts...)
+		}
 		return appctx.DiagAnalyzedMsg{Seq: seq, Report: rep}
 	})
 }
@@ -1037,8 +1223,25 @@ func (a *App) refreshFromStoreCmd() tea.Cmd {
 		}
 	}
 	seq := a.ctx.ScopeGen
-	return a.tasks.Run("diag-analyze", 10*time.Second, func(_ context.Context, _ uint64) tea.Msg {
-		return appctx.DiagAnalyzedMsg{Seq: seq, Report: diag.Analyze(snap)}
+	eng := a.diagEngine
+	if eng == nil {
+		eng = diag.DefaultEngine()
+	}
+	opts := a.BuildDiagRunOptions()
+	var diagSnapCopy *k8s.DiagSnapshot
+	if a.diagSnapshot != nil && a.diagSnapshot.Tier2Loaded {
+		cp := *a.diagSnapshot
+		cp.ClusterSnapshot = snap
+		diagSnapCopy = &cp
+	}
+	return a.tasks.Run("diag-analyze", 10*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		var rep *diag.Report
+		if diagSnapCopy != nil {
+			rep = eng.RunDiag(ctx, diagSnapCopy, opts...)
+		} else {
+			rep = eng.Run(ctx, snap, opts...)
+		}
+		return appctx.DiagAnalyzedMsg{Seq: seq, Report: rep}
 	})
 }
 
@@ -1054,12 +1257,18 @@ func (a *App) fetchSnapshotCmd() tea.Cmd {
 	}
 	ns := a.ctx.Namespace
 	seq := a.ctx.ScopeGen
+	eng := a.diagEngine
+	if eng == nil {
+		eng = diag.DefaultEngine()
+	}
+	opts := a.BuildDiagRunOptions()
+	cl := a.ctx.Client
 	return a.tasks.Run("snapshot", 10*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
-		snap, err := a.ctx.Client.FetchSnapshot(ctx, ns)
+		snap, err := cl.FetchSnapshot(ctx, ns)
 		if err != nil {
 			return appctx.SnapshotLoadedMsg{Seq: seq, Err: err}
 		}
-		rep := diag.Analyze(snap)
+		rep := eng.Run(ctx, snap, opts...)
 		return appctx.SnapshotLoadedMsg{Seq: seq, Snap: snap, Report: rep}
 	})
 }
@@ -1196,7 +1405,7 @@ func (a *App) toggleQuickPane() tea.Cmd {
 		if f == nil {
 			return nil
 		}
-		a.quick.OpenFor(f.Kind, f.Namespace, f.Name)
+		a.quick.OpenForFinding(f)
 		return a.fetchDetailOptsCmd(f.Kind, f.Namespace, f.Name, false, true)
 	}
 	sel := a.table.Selected()
@@ -1213,10 +1422,13 @@ func (a *App) syncQuickPaneCmd() tea.Cmd {
 	}
 	if a.activeKind == k8s.KindHealth {
 		f := a.health.Selected()
-		if f == nil || a.quick.MatchesTarget(f.Kind, f.Namespace, f.Name) {
+		if f == nil {
 			return nil
 		}
-		a.quick.OpenFor(f.Kind, f.Namespace, f.Name)
+		if curF := a.quick.Finding(); curF != nil && curF.RuleID == f.RuleID && curF.TargetID() == f.TargetID() && curF.Title == f.Title {
+			return nil
+		}
+		a.quick.OpenForFinding(f)
 		return a.fetchDetailOptsCmd(f.Kind, f.Namespace, f.Name, false, true)
 	}
 	sel := a.table.Selected()
@@ -1228,6 +1440,10 @@ func (a *App) syncQuickPaneCmd() tea.Cmd {
 }
 
 func (a *App) fetchContainersForClusterCmd(cluster string, kind k8s.ResourceKind, ns, name string, forExec bool) tea.Cmd {
+	return a.fetchContainersForClusterWithPreferredCmd(cluster, kind, ns, name, "", forExec)
+}
+
+func (a *App) fetchContainersForClusterWithPreferredCmd(cluster string, kind k8s.ResourceKind, ns, name, preferred string, forExec bool) tea.Cmd {
 	if a.ctx.Client == nil {
 		return nil
 	}
@@ -1238,14 +1454,14 @@ func (a *App) fetchContainersForClusterCmd(cluster string, kind k8s.ResourceKind
 			return appctx.ContainersLoadedMsg{Seq: seq, Err: err}
 		}
 		if kind != k8s.KindPods {
-			return appctx.ContainersLoadedMsg{Seq: seq, Cluster: cluster, Client: targetClient, Kind: kind, Namespace: ns, Name: name, ForExec: forExec}
+			return appctx.ContainersLoadedMsg{Seq: seq, Cluster: cluster, Client: targetClient, Kind: kind, Namespace: ns, Name: name, PreferredContainer: preferred, ForExec: forExec}
 		}
 		conts, inits, err := targetClient.GetPodContainers(ctx, ns, name)
 		if err != nil {
 			return appctx.ContainersLoadedMsg{Seq: seq, Err: err}
 		}
 		all := append(conts, inits...)
-		return appctx.ContainersLoadedMsg{Seq: seq, Cluster: cluster, Client: targetClient, Kind: kind, Namespace: ns, Name: name, Containers: all, ForExec: forExec}
+		return appctx.ContainersLoadedMsg{Seq: seq, Cluster: cluster, Client: targetClient, Kind: kind, Namespace: ns, Name: name, Containers: all, PreferredContainer: preferred, ForExec: forExec}
 	})
 }
 
@@ -1955,4 +2171,145 @@ func (a *App) openTightenedPolicyPreview(d *k8s.ResourceDetail) {
 			string(y),
 		)
 	}
+}
+
+// ---- Health Diagnostics Tier 2, Profile, Session Mute & AI Explain ----
+
+func (a *App) BuildDiagRunOptions() []diag.Option {
+	var opts []diag.Option
+	if a.diagConfig != nil {
+		if cfgOpts, err := a.diagConfig.ToRunOptions(); err == nil {
+			opts = append(opts, cfgOpts...)
+		}
+	}
+	opts = append(opts, diag.WithProfile(a.health.Profile()))
+	if a.ctx.Client != nil {
+		opts = append(opts, diag.WithCluster(a.ctx.Client.CurrentContext()))
+	}
+	if len(a.diagSessionExcludes) > 0 {
+		opts = append(opts, diag.WithSessionExcludes(a.diagSessionExcludes))
+	}
+	return opts
+}
+
+func (a *App) reanalyzeLocal() {
+	eng := a.diagEngine
+	if eng == nil {
+		eng = diag.DefaultEngine()
+	}
+	opts := a.BuildDiagRunOptions()
+	var rep *diag.Report
+	if a.diagSnapshot != nil {
+		rep = eng.RunDiag(context.Background(), a.diagSnapshot, opts...)
+	} else if a.ctx.Snapshot != nil {
+		rep = eng.Run(context.Background(), a.ctx.Snapshot, opts...)
+	} else {
+		return
+	}
+	a.applyCachedExplanations(rep)
+	a.ctx.Report = rep
+	a.health.SetReport(rep)
+}
+
+func (a *App) fetchDiagSnapshotCmd() tea.Cmd {
+	if a.ctx.Client == nil {
+		return nil
+	}
+	a.health.SetTier2Loading(true)
+	ns := a.ctx.Namespace
+	seq := a.ctx.ScopeGen
+	eng := a.diagEngine
+	if eng == nil {
+		eng = diag.DefaultEngine()
+	}
+	opts := a.BuildDiagRunOptions()
+	cl := a.ctx.Client
+	// Reuse existing Tier 1 snapshot when namespace matches so Tier 2 refresh avoids redundant Tier 1 lists.
+	var baseSnap *k8s.ClusterSnapshot
+	if a.ctx.Snapshot != nil && a.ctx.Snapshot.Namespace == ns {
+		baseSnap = a.ctx.Snapshot
+	}
+	return a.tasks.Run("diag-tier2", 18*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		ds, err := cl.FetchDiagSnapshot(ctx, ns, baseSnap)
+		if err != nil {
+			return appctx.DiagSnapshotLoadedMsg{Seq: seq, Err: err}
+		}
+		rep := eng.RunDiag(ctx, ds, opts...)
+		return appctx.DiagSnapshotLoadedMsg{Seq: seq, DiagSnap: ds, Report: rep}
+	})
+}
+
+func (a *App) runHealthExplainCmd(f diag.Finding) tea.Cmd {
+	if a.diagConfig == nil || a.diagConfig.LoadedFromLocal {
+		return nil
+	}
+	expCfg := explain.ConfigFromDiag(a.diagConfig.Explain, a.diagConfig.ExplainAnonymize())
+	expCfg.Enabled = true
+	return a.tasks.Run("health-explain", 30*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		exp, err := explain.NewExplainer(expCfg)
+		if err != nil {
+			return appctx.HealthExplainLoadedMsg{
+				RuleID: f.RuleID, Cluster: f.Cluster, TargetID: f.TargetID(),
+				Container: f.Container, Title: f.Title, Err: err,
+			}
+		}
+		res, err := exp.Explain(ctx, f)
+		return appctx.HealthExplainLoadedMsg{
+			RuleID: f.RuleID, Cluster: f.Cluster, TargetID: f.TargetID(),
+			Container: f.Container, Title: f.Title, Exp: res, Err: err,
+		}
+	})
+}
+
+func findingExplainKey(ruleID, cluster, targetID, container, title string) string {
+	return ruleID + "|" + cluster + "|" + targetID + "|" + container + "|" + title
+}
+
+func matchesExplainTarget(f *diag.Finding, ruleID, cluster, targetID, container, title string) bool {
+	if f == nil || f.RuleID != ruleID || f.TargetID() != targetID {
+		return false
+	}
+	if cluster != "" && f.Cluster != "" && f.Cluster != cluster {
+		return false
+	}
+	if container != "" && f.Container != container {
+		return false
+	}
+	if title != "" && f.Title != title {
+		return false
+	}
+	return true
+}
+
+func (a *App) applyCachedExplanations(rep *diag.Report) {
+	if rep == nil || len(a.healthExplanations) == 0 {
+		return
+	}
+	for i := range rep.Findings {
+		f := &rep.Findings[i]
+		if f.Explanation != nil {
+			continue
+		}
+		if exp, ok := a.healthExplanations[findingExplainKey(f.RuleID, f.Cluster, f.TargetID(), f.Container, f.Title)]; ok {
+			f.Explanation = exp
+		}
+	}
+}
+
+func formatAIExplanation(exp *diag.AIExplanation) string {
+	if exp == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("Summary:\n")
+	b.WriteString(exp.Summary + "\n")
+	if len(exp.Steps) > 0 {
+		b.WriteString("\nRecommended Steps:\n")
+		for i, st := range exp.Steps {
+			b.WriteString(fmt.Sprintf("%d. %s\n", i+1, st))
+		}
+	}
+	meta := fmt.Sprintf("\n[provider=%s model=%s anonymized=%v cached=%v]", exp.Provider, exp.Model, exp.Anonymized, exp.Cached)
+	b.WriteString(meta)
+	return b.String()
 }

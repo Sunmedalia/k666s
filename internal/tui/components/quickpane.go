@@ -7,12 +7,13 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"k666s/internal/diag"
 	"k666s/internal/k8s"
 	"k666s/internal/tui/appctx"
 	"k666s/internal/tui/styles"
 )
 
-// QuickPane is the bottom split-pane inspector (Left: Images/Command/Config | Right: Relations).
+// QuickPane is the bottom split-pane inspector (Left: Images/Command/Config/Evidence | Right: Relations).
 type QuickPane struct {
 	ctx        *appctx.Context
 	open       bool
@@ -21,8 +22,9 @@ type QuickPane struct {
 	targetNS   string
 	targetName string
 	detail     *k8s.ResourceDetail
+	finding    *diag.Finding
 
-	activeSide int // 0 = left (Images & Command / Config), 1 = right (Relations)
+	activeSide int // 0 = left (Images & Command / Config / Evidence), 1 = right (Relations)
 	leftVP     viewport.Model
 	vpReady    bool
 	lastLeftW  int
@@ -45,8 +47,9 @@ func (qp *QuickPane) IsOpen() bool        { return qp.open }
 func (qp *QuickPane) ActiveSide() int     { return qp.activeSide }
 func (qp *QuickPane) RelCursor() int      { return qp.relCursor }
 func (qp *QuickPane) Detail() *k8s.ResourceDetail { return qp.detail }
-func (qp *QuickPane) SetFocused(f bool)   { qp.focused = f }
-func (qp *QuickPane) SetSize(w, h int)    { qp.width = w; qp.height = h }
+func (qp *QuickPane) Finding() *diag.Finding      { return qp.finding }
+func (qp *QuickPane) SetFocused(f bool)           { qp.focused = f }
+func (qp *QuickPane) SetSize(w, h int)            { qp.width = w; qp.height = h }
 
 // OpenFor prepares QuickPane for a newly selected resource while async detail loads.
 func (qp *QuickPane) OpenFor(kind k8s.ResourceKind, ns, name string) {
@@ -56,12 +59,35 @@ func (qp *QuickPane) OpenFor(kind k8s.ResourceKind, ns, name string) {
 	qp.targetName = name
 	qp.loading = true
 	qp.detail = nil
+	qp.finding = nil
 	qp.activeSide = 0
 	qp.relCursor = 0
 	qp.relOffset = 0
 	if qp.vpReady {
 		qp.leftVP.GotoTop()
 		qp.leftVP.SetContent(styles.Muted.Render(" Loading Image, Command & Args..."))
+	}
+}
+
+// OpenForFinding prepares QuickPane with diagnostic Finding evidence and causal chain relations.
+func (qp *QuickPane) OpenForFinding(f *diag.Finding) {
+	if f == nil {
+		return
+	}
+	cp := *f
+	qp.open = true
+	qp.targetKind = cp.Kind
+	qp.targetNS = cp.Namespace
+	qp.targetName = cp.Name
+	qp.loading = true
+	qp.detail = nil
+	qp.finding = &cp
+	qp.activeSide = 0
+	qp.relCursor = 0
+	qp.relOffset = 0
+	if qp.vpReady {
+		qp.leftVP.GotoTop()
+		qp.rebuildLeft(qp.lastLeftW)
 	}
 }
 
@@ -93,6 +119,7 @@ func (qp *QuickPane) Close() {
 	qp.open = false
 	qp.loading = false
 	qp.detail = nil
+	qp.finding = nil
 	qp.targetKind = ""
 	qp.targetNS = ""
 	qp.targetName = ""
@@ -101,11 +128,36 @@ func (qp *QuickPane) Close() {
 	qp.relOffset = 0
 }
 
+func (qp *QuickPane) effectiveRelations() []k8s.ResourceRef {
+	seen := make(map[string]bool)
+	var out []k8s.ResourceRef
+	add := func(r k8s.ResourceRef) {
+		k := string(r.Kind) + "|" + r.Namespace + "|" + r.Name
+		if seen[k] || r.Name == "" {
+			return
+		}
+		seen[k] = true
+		out = append(out, r)
+	}
+	if qp.finding != nil {
+		for _, r := range qp.finding.Related {
+			add(r)
+		}
+	}
+	if qp.detail != nil {
+		for _, r := range qp.detail.Relations {
+			add(r)
+		}
+	}
+	return out
+}
+
 func (qp *QuickPane) moveRel(delta int) {
-	if qp.detail == nil || len(qp.detail.Relations) == 0 {
+	rels := qp.effectiveRelations()
+	if len(rels) == 0 {
 		return
 	}
-	n := len(qp.detail.Relations)
+	n := len(rels)
 	if delta == -1 && qp.relCursor == 0 {
 		qp.relCursor = n - 1
 	} else if delta == 1 && qp.relCursor == n-1 {
@@ -123,10 +175,11 @@ func (qp *QuickPane) moveRel(delta int) {
 
 // SelectedRelation returns the currently highlighted related resource.
 func (qp *QuickPane) SelectedRelation() *k8s.ResourceRef {
-	if qp.detail == nil || qp.relCursor < 0 || qp.relCursor >= len(qp.detail.Relations) {
+	rels := qp.effectiveRelations()
+	if qp.relCursor < 0 || qp.relCursor >= len(rels) {
 		return nil
 	}
-	r := qp.detail.Relations[qp.relCursor]
+	r := rels[qp.relCursor]
 	return &r
 }
 
@@ -171,8 +224,8 @@ func (qp *QuickPane) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return qp, nil
 	case "G":
-		if qp.activeSide == 1 && qp.detail != nil && len(qp.detail.Relations) > 0 {
-			qp.relCursor = len(qp.detail.Relations) - 1
+		if qp.activeSide == 1 && len(qp.effectiveRelations()) > 0 {
+			qp.relCursor = len(qp.effectiveRelations()) - 1
 		} else {
 			qp.leftVP.GotoBottom()
 		}
@@ -221,6 +274,10 @@ func (qp *QuickPane) rebuildLeft(leftW int) {
 		leftW = 20
 	}
 	qp.lastLeftW = leftW
+	if qp.finding != nil {
+		qp.leftVP.SetContent(buildQuickFindingBody(qp.finding, qp.detail, leftW))
+		return
+	}
 	if qp.loading {
 		qp.leftVP.SetContent(styles.Muted.Render(" Loading Image, Command & Args..."))
 		return
@@ -282,9 +339,11 @@ func (qp *QuickPane) View() string {
 	topBar := styles.JoinLeftRight(titleLeft, hint, innerW)
 
 	leftTitle := "Images & Command"
-	rightCount := 0
-	if qp.detail != nil {
-		rightCount = len(qp.detail.Relations)
+	rels := qp.effectiveRelations()
+	rightCount := len(rels)
+	if qp.finding != nil {
+		leftTitle = "Diagnostic Evidence"
+	} else if qp.detail != nil {
 		if len(qp.detail.Containers) > 0 {
 			leftTitle = fmt.Sprintf("Images & Command (%d)", len(qp.detail.Containers))
 		} else if qp.detail.Kind == k8s.KindIngresses {
@@ -296,6 +355,9 @@ func (qp *QuickPane) View() string {
 		leftTitle = "Ingress Config"
 	}
 	rightTitle := fmt.Sprintf("Relations (%d)", rightCount)
+	if qp.finding != nil {
+		rightTitle = fmt.Sprintf("Causal Chain & Relations (%d)", rightCount)
+	}
 
 	leftHdrStyle := styles.SubTitle
 	rightHdrStyle := styles.SubTitle
@@ -335,14 +397,14 @@ func (qp *QuickPane) View() string {
 
 func (qp *QuickPane) renderRightRelations(width, height int, active bool) string {
 	var lines []string
-	if qp.loading {
+	rels := qp.effectiveRelations()
+	if qp.loading && len(rels) == 0 {
 		lines = append(lines, styles.Muted.Render(" Loading Relations..."))
-	} else if qp.detail == nil {
+	} else if qp.detail == nil && len(rels) == 0 {
 		lines = append(lines, styles.Err.Render(" Failed to load relations"))
-	} else if len(qp.detail.Relations) == 0 {
+	} else if len(rels) == 0 {
 		lines = append(lines, styles.Muted.Render(" No directly related resources"))
 	} else {
-		rels := qp.detail.Relations
 		if qp.relCursor >= len(rels) {
 			qp.relCursor = len(rels) - 1
 		}
@@ -526,4 +588,49 @@ func buildQuickLeftBody(d *k8s.ResourceDetail, width int) string {
 		return strings.TrimRight(b.String(), "\n")
 	}
 	return styles.Muted.Render(" No container image/command for this resource")
+}
+
+func diagSeverityStyle(sev diag.Severity) lipgloss.Style {
+	switch sev {
+	case diag.SeverityCritical:
+		return lipgloss.NewStyle().Foreground(styles.ColorRed)
+	case diag.SeverityWarning:
+		return lipgloss.NewStyle().Foreground(styles.ColorYellow)
+	default:
+		return styles.Text
+	}
+}
+
+func buildQuickFindingBody(f *diag.Finding, d *k8s.ResourceDetail, width int) string {
+	var b strings.Builder
+	sevSt := diagSeverityStyle(f.Severity).Bold(true)
+	hdr := fmt.Sprintf(" %s  %s", sevSt.Render("["+f.Severity.String()+"] "+f.RuleID), styles.Title.Render(f.Title))
+	b.WriteString(hdr + "\n")
+	if f.Pillar != "" || f.Category != "" {
+		b.WriteString(fmt.Sprintf("  %s %s / %s\n", styles.Muted.Render("Pillar:"), f.Pillar, f.Category))
+	}
+	if f.Container != "" {
+		b.WriteString(fmt.Sprintf("  %s %s\n", styles.Muted.Render("Container:"), f.Container))
+	}
+	for _, line := range styles.WrapLabeledField("  Root Cause: ", f.RootCause, width, styles.SubTitle, styles.Text) {
+		b.WriteString(line + "\n")
+	}
+	if len(f.Evidence) > 0 {
+		for _, line := range styles.WrapLabeledField("  Evidence:   ", strings.Join(f.Evidence, " | "), width, styles.KeyHint, styles.Text) {
+			b.WriteString(line + "\n")
+		}
+	}
+	for _, line := range styles.WrapLabeledField("  Suggestion: ", f.Suggestion, width, styles.OK, styles.Text) {
+		b.WriteString(line + "\n")
+	}
+	if f.Explanation != nil && f.Explanation.Summary != "" {
+		for _, line := range styles.WrapLabeledField("  AI Explain: ", f.Explanation.Summary, width, styles.TabActive, styles.Text) {
+			b.WriteString(line + "\n")
+		}
+	}
+	if d != nil {
+		b.WriteString("\n" + styles.Muted.Render(strings.Repeat("─", styles.MaxInt(width-2, 16))) + "\n")
+		b.WriteString(buildQuickLeftBody(d, width))
+	}
+	return strings.TrimRight(b.String(), "\n")
 }

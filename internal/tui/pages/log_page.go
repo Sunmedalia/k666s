@@ -255,6 +255,10 @@ func (lp *LogPage) AttachAggregatorStream(cancel context.CancelFunc, ch <-chan l
 }
 
 func (lp *LogPage) Open(kind k8s.ResourceKind, namespace, name string, containers []string) {
+	lp.OpenWithContainer(kind, namespace, name, containers, "")
+}
+
+func (lp *LogPage) OpenWithContainer(kind k8s.ResourceKind, namespace, name string, containers []string, preferred string) {
 	lp.Stop()
 	lp.cluster = ""
 	lp.client = nil
@@ -270,6 +274,15 @@ func (lp *LogPage) Open(kind k8s.ResourceKind, namespace, name string, container
 	lp.containers = containers
 	lp.containerIdx = 0
 	lp.allContainers = len(containers) > 1 || kind != k8s.KindPods
+	if preferred != "" {
+		for i, c := range containers {
+			if c == preferred {
+				lp.containerIdx = i
+				lp.allContainers = false
+				break
+			}
+		}
+	}
 	lp.previous = false
 	lp.resetFiltersAndBuffer()
 }

@@ -656,6 +656,18 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		return c.getRoleBindingDetail(ctx, namespace, name)
 	case KindClusterRoleBindings:
 		return c.getClusterRoleBindingDetail(ctx, name)
+	case KindHPAs:
+		return c.getHPADetail(ctx, namespace, name)
+	case KindPDBs:
+		return c.getPDBDetail(ctx, namespace, name)
+	case KindResourceQuotas:
+		return c.getResourceQuotaDetail(ctx, namespace, name)
+	case KindLimitRanges:
+		return c.getLimitRangeDetail(ctx, namespace, name)
+	case KindMutatingWebhooks:
+		return c.getMutatingWebhookDetail(ctx, name)
+	case KindValidatingWebhooks:
+		return c.getValidatingWebhookDetail(ctx, name)
 	default:
 		return nil, fmt.Errorf("detail view not supported for %s", kind)
 	}
@@ -706,6 +718,22 @@ func InvolvedKindToResourceKind(kind string) (ResourceKind, bool) {
 		return KindRoleBindings, true
 	case "ClusterRoleBinding":
 		return KindClusterRoleBindings, true
+	case "HorizontalPodAutoscaler":
+		return KindHPAs, true
+	case "PodDisruptionBudget":
+		return KindPDBs, true
+	case "ResourceQuota":
+		return KindResourceQuotas, true
+	case "LimitRange":
+		return KindLimitRanges, true
+	case "MutatingWebhookConfiguration":
+		return KindMutatingWebhooks, true
+	case "ValidatingWebhookConfiguration":
+		return KindValidatingWebhooks, true
+	case "NetworkPolicy":
+		return KindNetworkPolicies, true
+	case "StorageClass":
+		return KindStorageClasses, true
 	default:
 		return "", false
 	}

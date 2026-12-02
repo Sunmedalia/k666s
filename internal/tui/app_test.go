@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1446,4 +1447,246 @@ func TestRBACAuditWorkspaceModalsAndReadOnlyGuard(t *testing.T) {
 		t.Fatalf("Policy preview modal did not render least-privilege Role YAML")
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+}
+
+func TestHealthWorkspaceFourTabsFiltersProfileAndModals(t *testing.T) {
+	app := NewApp(nil, "all", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 160, Height: 45})
+
+	rep1 := int32(1)
+	ds := &k8s.DiagSnapshot{
+		Tier2Loaded: true,
+		ClusterSnapshot: &k8s.ClusterSnapshot{
+			Namespace: "all",
+			Nodes: []corev1.Node{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "worker-bad"},
+					Status: corev1.NodeStatus{
+						Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse, Message: "kubelet down"}},
+					},
+				},
+			},
+			Pods: []corev1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "pay-crash"},
+					Spec:       corev1.PodSpec{NodeName: "worker-bad", Containers: []corev1.Container{{Name: "pay", Image: "pay:latest"}}},
+					Status: corev1.PodStatus{
+						Phase: corev1.PodRunning,
+						ContainerStatuses: []corev1.ContainerStatus{
+							{Name: "pay", RestartCount: 8, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+						},
+					},
+				},
+			},
+			Deployments: []appsv1.Deployment{
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "single-web"},
+					Spec: appsv1.DeploymentSpec{
+						Replicas: &rep1,
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "nginx:latest"}}},
+						},
+					},
+					Status: appsv1.DeploymentStatus{ReadyReplicas: 1},
+				},
+			},
+		},
+	}
+
+	// Load Tier 2 diag snapshot under default Triage profile
+	repTriage := app.DiagEngine().RunDiag(nil, ds, app.BuildDiagRunOptions()...)
+	app.Update(appctx.DiagSnapshotLoadedMsg{Seq: app.Context().ScopeGen, DiagSnap: ds, Report: repTriage})
+
+	// Check Overview shows Health Grade card and is English-only
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	ov := app.View()
+	assertNoCJK(t, ov)
+	if !strings.Contains(ov, "Health Grade") || !strings.Contains(ov, "Grade ") {
+		t.Errorf("Overview / Header missing Health Grade badge")
+	}
+
+	// Switch to Health view ('2')
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	if app.ActiveKind() != k8s.KindHealth || app.HealthPage().Profile() != diag.ProfileTriage {
+		t.Fatalf("expected Health view in Triage profile, got kind=%s profile=%s", app.ActiveKind(), app.HealthPage().Profile())
+	}
+	vFindings := app.View()
+	assertNoCJK(t, vFindings)
+	if !strings.Contains(vFindings, "K6D-AVAIL-001") || !strings.Contains(vFindings, "Profile:TRIAGE") {
+		t.Errorf("Health Findings tab missing K6D-AVAIL-001 or Profile:TRIAGE")
+	}
+
+	// Press 'h' on Tab 0 -> focuses sidebar; 'l' returns to main
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	if app.Focus().Top() != focus.AreaSidebar {
+		t.Fatalf("expected 'h' on Health Tab 0 to focus sidebar, got %v", app.Focus().Top())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.Focus().Top() != focus.AreaMain {
+		t.Fatalf("expected 'l' from sidebar to return to main, got %v", app.Focus().Top())
+	}
+
+	// Cycle 4 Health tabs via 'l' and verify English-only rendering on every tab
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.HealthPage().ActiveTab() != pages.HealthTabScorecard {
+		t.Fatalf("expected HealthTabScorecard, got %v", app.HealthPage().ActiveTab())
+	}
+	vScore := app.View()
+	assertNoCJK(t, vScore)
+	if !strings.Contains(vScore, "Five-Pillar Health Scorecard") {
+		t.Errorf("Scorecard tab missing Five-Pillar Health Scorecard")
+	}
+
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.HealthPage().ActiveTab() != pages.HealthTabCorrelations {
+		t.Fatalf("expected HealthTabCorrelations, got %v", app.HealthPage().ActiveTab())
+	}
+	vCorr := app.View()
+	assertNoCJK(t, vCorr)
+	if !strings.Contains(vCorr, "node-notready:worker-bad") {
+		t.Errorf("Correlations tab missing node-notready:worker-bad group")
+	}
+
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.HealthPage().ActiveTab() != pages.HealthTabSuppressed {
+		t.Fatalf("expected HealthTabSuppressed, got %v", app.HealthPage().ActiveTab())
+	}
+	assertNoCJK(t, app.View())
+
+	// Wrap back to Findings tab
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.HealthPage().ActiveTab() != pages.HealthTabFindings {
+		t.Fatalf("expected wrap back to HealthTabFindings, got %v", app.HealthPage().ActiveTab())
+	}
+
+	// Press 'P' -> instant switch to AUDIT profile on cached DiagSnapshot increases findings!
+	triageCnt := len(app.Context().Report.Findings)
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'P'}})
+	if app.HealthPage().Profile() != diag.ProfileAudit || len(app.Context().Report.Findings) <= triageCnt {
+		t.Fatalf("expected 'P' to switch to Audit profile with more baseline findings (triage=%d audit=%d)", triageCnt, len(app.Context().Report.Findings))
+	}
+
+	// Test keyword search '/' -> filter -> Esc clear
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	for _, r := range "worker-bad" {
+		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if len(app.HealthPage().Filtered()) != 1 || app.HealthPage().Filtered()[0].Name != "worker-bad" {
+		t.Fatalf("expected search 'worker-bad' to narrow to 1 finding, got %d", len(app.HealthPage().Filtered()))
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if len(app.HealthPage().Filtered()) != len(app.Context().Report.Findings) {
+		t.Fatalf("expected Esc to clear Health search filter")
+	}
+
+	// Test 'f' severity filter & 'p' pillar filter
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	if app.HealthPage().SevFilter() != 1 {
+		t.Fatalf("expected sevFilter=1 (Critical), got %d", app.HealthPage().SevFilter())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	if app.HealthPage().PillarFilter() != 1 {
+		t.Fatalf("expected pillarFilter=1 (Availability), got %d", app.HealthPage().PillarFilter())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Test 'Space' Quick Inspect with Finding Evidence + Causal Chain
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	if !app.QuickPane().IsOpen() || app.QuickPane().Finding() == nil {
+		t.Fatalf("expected Space in Health view to open QuickPane with finding context")
+	}
+	qv := app.View()
+	assertNoCJK(t, qv)
+	if !strings.Contains(qv, "Diagnostic Evidence") || !strings.Contains(qv, "Causal Chain") {
+		t.Errorf("Health QuickPane missing Diagnostic Evidence / Causal Chain headers")
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+
+	// Test 'J' Causal Chain Jump modal
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'J'}})
+	if app.ModalHost().Kind() != modals.KindHealthJump {
+		t.Fatalf("expected KindHealthJump on 'J', got %v", app.ModalHost().Kind())
+	}
+	assertNoCJK(t, app.View())
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Test 'i' Ignore/Mute modal -> Enter mutes finding for session and moves it to Suppressed!
+	beforeMute := len(app.Context().Report.Findings)
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	if app.ModalHost().Kind() != modals.KindHealthIgnore {
+		t.Fatalf("expected KindHealthIgnore on 'i', got %v", app.ModalHost().Kind())
+	}
+	assertNoCJK(t, app.View())
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if len(app.Context().Report.Findings) >= beforeMute || app.Context().Report.SuppressedCount < 1 {
+		t.Fatalf("expected Enter in KindHealthIgnore to mute finding (before=%d after=%d supp=%d)", beforeMute, len(app.Context().Report.Findings), app.Context().Report.SuppressedCount)
+	}
+
+	// Test 'E' Export modal & 'X' Explain modal
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'E'}})
+	if app.ModalHost().Kind() != modals.KindHealthExport {
+		t.Fatalf("expected KindHealthExport on 'E', got %v", app.ModalHost().Kind())
+	}
+	assertNoCJK(t, app.View())
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'X'}})
+	if app.ModalHost().Kind() != modals.KindHealthExplain {
+		t.Fatalf("expected KindHealthExplain on 'X', got %v", app.ModalHost().Kind())
+	}
+	assertNoCJK(t, app.View())
+	// Verify async HealthExplainLoadedMsg populates explanation cleanly, matches Container+Title, and survives reanalyze!
+	selF := app.HealthPage().Selected()
+	app.Update(appctx.HealthExplainLoadedMsg{
+		RuleID:    selF.RuleID,
+		Cluster:   selF.Cluster,
+		TargetID:  selF.TargetID(),
+		Container: selF.Container,
+		Title:     selF.Title,
+		Exp: &diag.AIExplanation{
+			Summary:    "Simulated anonymized explanation summary.",
+			Steps:      []string{"Inspect pod events", "Check limits"},
+			Provider:   "ollama",
+			Model:      "qwen2.5:14b",
+			Anonymized: true,
+		},
+	})
+	expView := app.View()
+	assertNoCJK(t, expView)
+	if !strings.Contains(expView, "Simulated anonymized explanation") || !strings.Contains(expView, "Inspect pod events") {
+		t.Errorf("KindHealthExplain did not render async explanation payload")
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Verify AI explanation is preserved across report refresh (DiagAnalyzedMsg)
+	freshRep := app.DiagEngine().RunDiag(nil, ds, app.BuildDiagRunOptions()...)
+	app.Update(appctx.DiagAnalyzedMsg{Seq: app.Context().ScopeGen, Report: freshRep})
+	if curSel := app.HealthPage().Selected(); curSel == nil || curSel.Explanation == nil || curSel.Explanation.Summary != "Simulated anonymized explanation summary." {
+		t.Fatalf("expected cached AI explanation to survive refresh, got %+v", curSel)
+	}
+
+	// Verify stale DiagSnapshotLoadedMsg clears tier2Loading instead of leaking it stuck true
+	app.HealthPage().SetTier2Loading(true)
+	app.Update(appctx.DiagSnapshotLoadedMsg{Seq: app.Context().ScopeGen + 99})
+	if app.HealthPage().Tier2Loading() {
+		t.Fatalf("stale DiagSnapshotLoadedMsg must reset tier2Loading to false")
+	}
+
+	// Compact window (80x24) renders cleanly without panic or CJK
+	app.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	assertNoCJK(t, app.View())
+
+	// Container pre-selection in LogPage
+	app.Update(appctx.ContainersLoadedMsg{
+		Seq:                app.Context().ScopeGen,
+		Kind:               k8s.KindPods,
+		Namespace:          "prod",
+		Name:               "pay-crash",
+		Containers:         []string{"sidecar", "pay"},
+		PreferredContainer: "pay",
+	})
+	if app.Router().Current().ID() != "logs" || app.LogPage().CurrentContainer() != "pay" {
+		t.Fatalf("expected preferred container 'pay' pre-selected in LogPage, got page=%s container=%q", app.Router().Current().ID(), app.LogPage().CurrentContainer())
+	}
 }

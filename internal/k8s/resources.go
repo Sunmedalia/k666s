@@ -483,6 +483,42 @@ func (c *Client) ListResource(ctx context.Context, kind ResourceKind, namespace 
 			return nil, err
 		}
 		return buildClusterRoleBindingList(list.Items), nil
+	case KindHPAs:
+		list, err := cs.AutoscalingV2().HorizontalPodAutoscalers(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildHPAList(list.Items, allNS), nil
+	case KindPDBs:
+		list, err := cs.PolicyV1().PodDisruptionBudgets(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildPDBList(list.Items, allNS), nil
+	case KindResourceQuotas:
+		list, err := cs.CoreV1().ResourceQuotas(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildResourceQuotaList(list.Items, allNS), nil
+	case KindLimitRanges:
+		list, err := cs.CoreV1().LimitRanges(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildLimitRangeList(list.Items, allNS), nil
+	case KindMutatingWebhooks:
+		list, err := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildMutatingWebhookList(list.Items), nil
+	case KindValidatingWebhooks:
+		list, err := cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildValidatingWebhookList(list.Items), nil
 	default:
 		return nil, fmt.Errorf("unsupported resource kind: %s", kind)
 	}

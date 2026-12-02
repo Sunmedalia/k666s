@@ -117,4 +117,5 @@ LOG VIEWER & OPERATIONS
   f / p / C / J   Follow / Previous container / Cycle container / JSON (Raw/Compact/Pretty)
   x / s / R / o   Pod Shell / Scale / Rollout Restart / Node Cordon
   a / B / T / I   Create SA / Bind Role / Issue Token & kubeconfig / Can-I check
-  A / W / R / G   RBAC Audit (or :rbac) / Who-Can Lookup / Remediation Preview / Policy Gen`
+  A / W / R / G   RBAC Audit (or :rbac) / Who-Can Lookup / Remediation Preview / Policy Gen
+  P / f / p / J   Health Profile / Sev & Pillar Filter / Causal Chain Jump (i:Mute E:Export X:Explain)`

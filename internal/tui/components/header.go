@@ -96,12 +96,13 @@ func RenderHeader(ctx *appctx.Context, breadcrumb string) string {
 	}
 
 	if rep := ctx.Report; rep != nil {
+		g := rep.Grade()
+		sc := rep.Score()
 		if len(rep.Findings) == 0 {
-			stats = append(stats, styles.OK.Render("● Healthy"))
-		} else if rep.CriticalCount > 0 {
-			stats = append(stats, styles.Err.Render(fmt.Sprintf("▲ %d Issues (Crit:%d Warn:%d) [2:Health]", len(rep.Findings), rep.CriticalCount, rep.WarningCount)))
+			stats = append(stats, styles.OK.Render(fmt.Sprintf("● Grade %s (%d)", g, sc)))
 		} else {
-			stats = append(stats, styles.Warn.Render(fmt.Sprintf("▲ %d Warnings [2:Health]", len(rep.Findings))))
+			gStyle := styles.GradeStyle(g)
+			stats = append(stats, gStyle.Render(fmt.Sprintf("▲ Grade %s (%d) · Crit:%d Warn:%d [2:Health]", g, sc, rep.CriticalCount, rep.WarningCount)))
 		}
 	}
 	if len(ctx.Warnings) > 0 {

@@ -78,15 +78,16 @@ type NamespacesLoadedMsg struct {
 }
 
 type ContainersLoadedMsg struct {
-	Seq        uint64
-	Cluster    string
-	Client     *k8s.Client
-	Kind       k8s.ResourceKind
-	Namespace  string
-	Name       string
-	Containers []string
-	ForExec    bool
-	Err        error
+	Seq                uint64
+	Cluster            string
+	Client             *k8s.Client
+	Kind               k8s.ResourceKind
+	Namespace          string
+	Name               string
+	Containers         []string
+	PreferredContainer string
+	ForExec            bool
+	Err                error
 }
 
 type LogLineMsg struct {
@@ -230,10 +231,11 @@ type OpenYAMLMsg struct {
 }
 
 type OpenLogsMsg struct {
-	Cluster   string
-	Kind      k8s.ResourceKind
-	Namespace string
-	Name      string
+	Cluster            string
+	Kind               k8s.ResourceKind
+	Namespace          string
+	Name               string
+	PreferredContainer string
 }
 
 type OpenExecMsg struct {
@@ -441,3 +443,48 @@ type LaunchExecContainerMsg struct {
 type RestartLogStreamMsg struct{}
 
 type CloseModalMsg struct{}
+
+// ---- Health Diagnostics (Tier 2 / Modals / AI Explain) ----
+
+type DiagSnapshotLoadedMsg struct {
+	Seq      uint64
+	DiagSnap *k8s.DiagSnapshot
+	Report   *diag.Report
+	Err      error
+}
+
+type HealthExplainLoadedMsg struct {
+	RuleID    string
+	Cluster   string
+	TargetID  string
+	Container string
+	Title     string
+	Exp       *diag.AIExplanation
+	Err       error
+}
+
+type CycleHealthProfileMsg struct {
+	Profile diag.Profile
+}
+
+type OpenHealthExportModalMsg struct{}
+
+type ExportHealthReportMsg struct {
+	Format string
+}
+
+type OpenHealthJumpModalMsg struct {
+	Finding *diag.Finding
+}
+
+type OpenHealthIgnoreModalMsg struct {
+	Finding *diag.Finding
+}
+
+type MuteHealthFindingMsg struct {
+	Finding diag.Finding
+}
+
+type OpenHealthExplainModalMsg struct {
+	Finding *diag.Finding
+}

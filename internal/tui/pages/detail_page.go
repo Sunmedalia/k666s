@@ -513,12 +513,27 @@ func (dp *DetailPage) buildSummaryOrEventsContent(width int) string {
 	var b strings.Builder
 
 	if len(dp.findings) > 0 {
-		b.WriteString(styles.Err.Render(" ▲ Diagnostic Alerts"))
+		b.WriteString(styles.Err.Render(fmt.Sprintf(" ▲ Diagnostic Alerts (%d)", len(dp.findings))))
 		b.WriteString("\n")
 		for _, f := range dp.findings {
-			b.WriteString(fmt.Sprintf("   %s %s\n", styles.Err.Render("["+f.Category+"]"), styles.Text.Bold(true).Render(f.Title)))
+			sevSt := styleForDiagSeverity(f.Severity).Bold(true)
+			badge := "[" + f.Severity.String() + "]"
+			if f.RuleID != "" {
+				badge += " " + f.RuleID
+			}
+			if f.Pillar != "" {
+				badge += " [" + string(f.Pillar) + "]"
+			}
+			b.WriteString(fmt.Sprintf("   %s %s %s\n", sevSt.Render(badge), styles.Muted.Render(f.Category), styles.Text.Bold(true).Render(f.Title)))
 			b.WriteString(fmt.Sprintf("   %s %s\n", styles.SubTitle.Render("Root Cause:"), f.RootCause))
-			b.WriteString(fmt.Sprintf("   %s %s\n\n", styles.OK.Render("Suggestion:"), f.Suggestion))
+			if len(f.Evidence) > 0 {
+				b.WriteString(fmt.Sprintf("   %s %s\n", styles.Muted.Render("Evidence:  "), strings.Join(f.Evidence, " | ")))
+			}
+			b.WriteString(fmt.Sprintf("   %s %s\n", styles.OK.Render("Suggestion:"), f.Suggestion))
+			if f.Explanation != nil && f.Explanation.Summary != "" {
+				b.WriteString(fmt.Sprintf("   %s %s\n", styles.TabActive.Render("AI Explain:"), f.Explanation.Summary))
+			}
+			b.WriteString("\n")
 		}
 	}
 

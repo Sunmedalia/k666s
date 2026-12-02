@@ -6,6 +6,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"k666s/internal/diag"
 	"k666s/internal/k8s"
 	"k666s/internal/rbac"
 	"k666s/internal/tui/appctx"
@@ -33,6 +34,10 @@ const (
 	KindTokenResult
 	KindIRHunt
 	KindIRClusters
+	KindHealthExport
+	KindHealthJump
+	KindHealthIgnore
+	KindHealthExplain
 )
 
 // Host is a self-contained tea.Model managing all TUI overlay modals.
@@ -77,6 +82,13 @@ type Host struct {
 	irHuntFocus    int // 0=IOCs input, 1=Probe Image input (when irHuntMode==2)
 	irProbeImage   string
 	irSelectedCtxs map[string]bool
+
+	healthRefs       []k8s.ResourceRef
+	healthFinding    *diag.Finding
+	healthSnippet    string
+	healthExplainOut string
+	healthExplainErr string
+	healthExplaining bool
 
 	width  int
 	height int
@@ -324,6 +336,12 @@ func (h *Host) Close() {
 	h.remConfirmApply = false
 	h.policyYAML = ""
 	h.tokenResult = nil
+	h.healthRefs = nil
+	h.healthFinding = nil
+	h.healthSnippet = ""
+	h.healthExplainOut = ""
+	h.healthExplainErr = ""
+	h.healthExplaining = false
 }
 
 // Update routes keyboard events to the active modal handler.
@@ -359,6 +377,14 @@ func (h *Host) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return h, h.handleIRHuntKey(km)
 	case KindIRClusters:
 		return h, h.handleIRClustersKey(km)
+	case KindHealthExport:
+		return h, h.handleHealthExportKey(km)
+	case KindHealthJump:
+		return h, h.handleHealthJumpKey(km)
+	case KindHealthIgnore:
+		return h, h.handleHealthIgnoreKey(km)
+	case KindHealthExplain:
+		return h, h.handleHealthExplainKey(km)
 	}
 	return h, nil
 }
@@ -399,6 +425,14 @@ func (h *Host) View() string {
 		boxW, content = h.renderIRHunt()
 	case KindIRClusters:
 		boxW, content = h.renderIRClusters(termW, termH)
+	case KindHealthExport:
+		boxW, content = h.renderHealthExport(termW)
+	case KindHealthJump:
+		boxW, content = h.renderHealthJump(termW)
+	case KindHealthIgnore:
+		boxW, content = h.renderHealthIgnore(termW)
+	case KindHealthExplain:
+		boxW, content = h.renderHealthExplain(termW)
 	}
 
 	box := styles.ModalBox.Width(boxW).Render(content)

@@ -6,10 +6,14 @@ import (
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
@@ -47,12 +51,19 @@ const (
 	KindClusterRoles        ResourceKind = "clusterroles"
 	KindRoleBindings        ResourceKind = "rolebindings"
 	KindClusterRoleBindings ResourceKind = "clusterrolebindings"
+	KindHPAs                ResourceKind = "hpas"
+	KindPDBs                ResourceKind = "pdbs"
+	KindResourceQuotas      ResourceKind = "resourcequotas"
+	KindLimitRanges         ResourceKind = "limitranges"
+	KindMutatingWebhooks    ResourceKind = "mutatingwebhooks"
+	KindValidatingWebhooks  ResourceKind = "validatingwebhooks"
 )
 
 // IsNamespaced returns true if the resource kind is scoped to a namespace.
 func (k ResourceKind) IsNamespaced() bool {
 	switch k {
-	case KindNodes, KindNamespaces, KindPVs, KindStorageClasses, KindClusterRoles, KindClusterRoleBindings:
+	case KindNodes, KindNamespaces, KindPVs, KindStorageClasses, KindClusterRoles, KindClusterRoleBindings,
+		KindMutatingWebhooks, KindValidatingWebhooks:
 		return false
 	default:
 		return true
@@ -116,6 +127,18 @@ func (k ResourceKind) DisplayName() string {
 		return "RoleBindings"
 	case KindClusterRoleBindings:
 		return "ClusterRoleBindings"
+	case KindHPAs:
+		return "HPAs"
+	case KindPDBs:
+		return "PDBs"
+	case KindResourceQuotas:
+		return "ResourceQuotas"
+	case KindLimitRanges:
+		return "LimitRanges"
+	case KindMutatingWebhooks:
+		return "MutatingWebhooks"
+	case KindValidatingWebhooks:
+		return "ValidatingWebhooks"
 	default:
 		return string(k)
 	}
@@ -358,9 +381,74 @@ type IRSnapshot struct {
 
 // QuarantineResult describes the outcome of isolating a Pod with a deny-all NetworkPolicy.
 type QuarantineResult struct {
-	Namespace      string
-	PodName        string
-	PolicyName     string
-	CNIWarning     string
-	QuarantinedAt  time.Time
+	Namespace     string
+	PodName       string
+	PolicyName    string
+	CNIWarning    string
+	QuarantinedAt time.Time
+}
+
+// CollectionState records whether a diagnostic resource dataset was collected, forbidden, unsupported, or skipped.
+type CollectionState string
+
+const (
+	CollectionCollected    CollectionState = "collected"
+	CollectionForbidden    CollectionState = "forbidden"
+	CollectionNotSupported CollectionState = "not_supported"
+	CollectionSkipped      CollectionState = "skipped"
+	CollectionError        CollectionState = "error"
+)
+
+// ConfigMapSummary captures ConfigMap metadata and key names without retaining payload data.
+type ConfigMapSummary struct {
+	Namespace   string
+	Name        string
+	Labels      map[string]string
+	Annotations map[string]string
+	Keys        map[string]bool
+}
+
+// SecretSummary captures Secret metadata, key names, and optional TLS certificate expiry dates.
+// Plaintext Secret values are NEVER stored in SecretSummary.
+type SecretSummary struct {
+	Namespace        string
+	Name             string
+	Type             corev1.SecretType
+	Labels           map[string]string
+	Annotations      map[string]string
+	Keys             map[string]bool
+	HasTLSCert       bool
+	TLSCertNotBefore time.Time
+	TLSCertNotAfter  time.Time
+	TLSCertSubject   string
+	TLSCertParseErr  string
+}
+
+// DiagSnapshot extends ClusterSnapshot (Tier 1) with on-demand Tier 2 diagnostic resources.
+type DiagSnapshot struct {
+	*ClusterSnapshot
+	ClusterName        string
+	Tier2Loaded        bool
+	Tier2FetchedAt     time.Time
+	Namespaces         []corev1.Namespace
+	ReplicaSets        []appsv1.ReplicaSet
+	Jobs               []batchv1.Job
+	CronJobs           []batchv1.CronJob
+	Ingresses          []networkingv1.Ingress
+	IngressClasses     []networkingv1.IngressClass
+	NetworkPolicies    []networkingv1.NetworkPolicy
+	EndpointSlices     []discoveryv1.EndpointSlice
+	PVCs               []corev1.PersistentVolumeClaim
+	PVs                []corev1.PersistentVolume
+	StorageClasses     []storagev1.StorageClass
+	HPAs               []autoscalingv2.HorizontalPodAutoscaler
+	PDBs               []policyv1.PodDisruptionBudget
+	ResourceQuotas     []corev1.ResourceQuota
+	LimitRanges        []corev1.LimitRange
+	MutatingWebhooks   []admissionv1.MutatingWebhookConfiguration
+	ValidatingWebhooks []admissionv1.ValidatingWebhookConfiguration
+	ConfigMaps         []ConfigMapSummary
+	Secrets            []SecretSummary
+	CollectedResources map[string]CollectionState
+	DiagWarnings       []string
 }

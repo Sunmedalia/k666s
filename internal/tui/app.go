@@ -62,6 +62,15 @@ type App struct {
 	logs     *pages.LogPage
 	yaml     *pages.YAMLPage
 
+	diagEngine          *diag.Engine
+	diagConfig          *diag.DiagConfig
+	diagConfigPath      string
+	diagSnapshot        *k8s.DiagSnapshot
+	diagTier2At         time.Time
+	diagTier2ErrAt      time.Time
+	diagSessionExcludes []diag.ExcludeRule
+	healthExplanations  map[string]*diag.AIExplanation
+
 	toastText  string
 	toastIsErr bool
 	toastUntil time.Time
@@ -119,28 +128,37 @@ func NewAppWithOptions(client *k8s.Client, namespace string, refresh time.Durati
 	logPage.SetMaxStreams(cfg.Logs.MaxStreams)
 	logPage.SetDefaultJSONFields(cfg.Logs.DefaultJSONFields)
 
+	diagCfg, diagCfgPath, _ := diag.LoadConfig("")
+	if diagCfg == nil {
+		diagCfg = diag.DefaultConfig()
+	}
+
 	app := &App{
-		ctx:             ctx,
-		router:          router.New(tablePage),
-		focus:           focus.New(),
-		tasks:           tasks,
-		keys:            keys.DefaultGlobal(),
-		refreshInterval: refresh,
-		noWatch:         opts.NoWatch,
-		activeKind:      k8s.KindPods,
-		projector:       render.NewCompositeProjector(),
-		sidebar:         components.NewSidebar(ctx),
-		quick:           components.NewQuickPane(ctx),
-		palette:         components.NewCommandPalette(ctx),
-		modal:           modals.NewHost(ctx),
-		table:           tablePage,
-		overview:        pages.NewOverviewPage(ctx),
-		health:          pages.NewHealthPage(ctx),
-		ir:              pages.NewIRPage(ctx),
-		rbac:            pages.NewRBACPage(ctx),
-		detail:          pages.NewDetailPage(ctx),
-		logs:            logPage,
-		yaml:            pages.NewYAMLPage(ctx, true),
+		ctx:                ctx,
+		router:             router.New(tablePage),
+		focus:              focus.New(),
+		tasks:              tasks,
+		keys:               keys.DefaultGlobal(),
+		refreshInterval:    refresh,
+		noWatch:            opts.NoWatch,
+		activeKind:         k8s.KindPods,
+		projector:          render.NewCompositeProjector(),
+		sidebar:            components.NewSidebar(ctx),
+		quick:              components.NewQuickPane(ctx),
+		palette:            components.NewCommandPalette(ctx),
+		modal:              modals.NewHost(ctx),
+		table:              tablePage,
+		overview:           pages.NewOverviewPage(ctx),
+		health:             pages.NewHealthPage(ctx),
+		ir:                 pages.NewIRPage(ctx),
+		rbac:               pages.NewRBACPage(ctx),
+		detail:             pages.NewDetailPage(ctx),
+		logs:               logPage,
+		yaml:               pages.NewYAMLPage(ctx, true),
+		diagEngine:         diag.DefaultEngine(),
+		diagConfig:         diagCfg,
+		diagConfigPath:     diagCfgPath,
+		healthExplanations: make(map[string]*diag.AIExplanation),
 	}
 	if strings.TrimSpace(opts.StartupWarning) != "" {
 		app.setToast(opts.StartupWarning, true)
@@ -169,8 +187,9 @@ func (a *App) YAMLPage() *pages.YAMLPage      { return a.yaml }
 func (a *App) QuickPane() *components.QuickPane     { return a.quick }
 func (a *App) Sidebar() *components.Sidebar         { return a.sidebar }
 func (a *App) Palette() *components.CommandPalette  { return a.palette }
-func (a *App) ModalHost() *modals.Host              { return a.modal }
-func (a *App) ActiveMeta() *discovery.ResourceMeta  { return a.activeMeta }
+func (a *App) ModalHost() *modals.Host             { return a.modal }
+func (a *App) ActiveMeta() *discovery.ResourceMeta { return a.activeMeta }
+func (a *App) DiagEngine() *diag.Engine            { return a.diagEngine }
 
 // Init kicks off initial cluster data sync (Informer/Watch by default, or polling with --no-watch).
 func (a *App) Init() tea.Cmd {
@@ -350,6 +369,14 @@ func (a *App) handleRootGlobalKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 			}
 			return true, tea.Batch(a.fetchRBACAuditCmd(), a.fetchSnapshotCmd())
 		}
+		if a.activeKind == k8s.KindHealth {
+			a.ctx.Loading = true
+			a.setToast("Running full Tier 1 + Tier 2 diagnostics...", false)
+			if a.ctx.Store != nil {
+				return true, tea.Batch(a.fetchDiagSnapshotCmd(), a.refreshFromStoreCmd(), a.fetchNamespacesCmd())
+			}
+			return true, tea.Batch(a.fetchDiagSnapshotCmd(), a.fetchNamespacesCmd())
+		}
 		if a.ctx.Store != nil {
 			a.setToast("Refreshed from live informer cache", false)
 			cmds := []tea.Cmd{a.refreshFromStoreCmd(), a.fetchNamespacesCmd()}
@@ -506,11 +533,25 @@ func (a *App) switchKind(kind k8s.ResourceKind) tea.Cmd {
 	a.router.Reset(a.rootPageForKind(kind), a.ctx)
 	a.syncPageSizes()
 
-	if kind == k8s.KindOverview || kind == k8s.KindHealth {
+	if kind == k8s.KindOverview {
 		if a.ctx.Store != nil {
 			return a.refreshFromStoreCmd()
 		}
 		return a.fetchSnapshotCmd()
+	}
+	if kind == k8s.KindHealth {
+		var cmds []tea.Cmd
+		if a.ctx.Store != nil {
+			cmds = append(cmds, a.refreshFromStoreCmd())
+		} else if a.ctx.Snapshot == nil {
+			cmds = append(cmds, a.fetchSnapshotCmd())
+		}
+		if a.ctx.Client != nil && !a.health.Tier2Loading() &&
+			(a.diagSnapshot == nil || !a.diagSnapshot.Tier2Loaded || time.Since(a.diagTier2At) >= 30*time.Second) &&
+			time.Since(a.diagTier2ErrAt) >= 30*time.Second {
+			cmds = append(cmds, a.fetchDiagSnapshotCmd())
+		}
+		return batchCmds(cmds)
 	}
 	if kind == k8s.KindIR {
 		a.ctx.Loading = true

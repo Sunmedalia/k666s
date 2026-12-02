@@ -471,3 +471,15 @@ func MinInt(a, b int) int {
 	}
 	return b
 }
+
+// GradeStyle returns the semantic style for Popeye-style A-F cluster health grades.
+func GradeStyle(grade string) lipgloss.Style {
+	switch grade {
+	case "A", "B":
+		return OK
+	case "C":
+		return Warn
+	default:
+		return Err
+	}
+}
