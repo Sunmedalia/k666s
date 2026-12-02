@@ -28,17 +28,23 @@ func newKlogRingSink(capacity int) *klogRingSink {
 	}
 }
 
+const maxKlogLineBufSize = 64 * 1024
+
 func (s *klogRingSink) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.buf.Len()+len(p) > maxKlogLineBufSize {
+		s.buf.Reset()
+	}
 	s.buf.Write(p)
 	for {
-		line, err := s.buf.ReadString('\n')
-		if err != nil {
-			// Put incomplete trailing fragment back until next newline.
-			s.buf.WriteString(line)
+		raw := s.buf.Bytes()
+		idx := bytes.IndexByte(raw, '\n')
+		if idx < 0 {
 			break
 		}
+		line := string(raw[:idx])
+		s.buf.Next(idx + 1)
 		trimmed := strings.TrimRight(line, "\r\n")
 		if trimmed == "" {
 			continue

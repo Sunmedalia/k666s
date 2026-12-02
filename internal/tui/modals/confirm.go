@@ -14,7 +14,18 @@ func (h *Host) handleConfirmKey(msg tea.KeyMsg) tea.Cmd {
 	case "esc", "n", "N":
 		h.Close()
 		return h.closeModalCmd()
-	case "y", "Y", "enter":
+	case "y", "Y":
+		act := h.confirm
+		h.Close()
+		return tea.Batch(
+			h.closeModalCmd(),
+			h.emit(appctx.ExecuteConfirmActionMsg{Action: act}),
+		)
+	case "enter":
+		// Require explicit 'y' for external plugin execution to avoid accidental double-Enter triggers.
+		if h.confirm.ActionType == "plugin" {
+			return nil
+		}
 		act := h.confirm
 		h.Close()
 		return tea.Batch(
@@ -27,9 +38,13 @@ func (h *Host) handleConfirmKey(msg tea.KeyMsg) tea.Cmd {
 
 func (h *Host) renderConfirm(termW int) (int, string) {
 	boxW := styles.MinInt(styles.MaxInt(termW/2, 48), 72)
+	confirmHint := "y / Enter: Confirm"
+	if h.confirm.ActionType == "plugin" {
+		confirmHint = "y: Confirm"
+	}
 	content := styles.Err.Render("! "+h.title) + "\n\n" +
 		styles.Text.Render(h.confirm.Message) + "\n\n" +
-		styles.PillWarn.Render("y / Enter: Confirm") + "   " + styles.PillOff.Render("n / Esc: Cancel")
+		styles.PillWarn.Render(confirmHint) + "   " + styles.PillOff.Render("n / Esc: Cancel")
 	return boxW, content
 }
 

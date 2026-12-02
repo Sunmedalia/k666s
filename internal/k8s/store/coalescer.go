@@ -31,6 +31,7 @@ type WatchCoalescer struct {
 	closed     bool
 
 	notifyCh chan struct{}
+	flushCh  chan struct{}
 	outCh    chan WatchBatch
 	stopCh   chan struct{}
 	wg       sync.WaitGroup
@@ -52,6 +53,7 @@ func NewWatchCoalescer(gen uint64, debounce, maxWait time.Duration, warningsFn f
 		warningsFn: warningsFn,
 		dataModeFn: dataModeFn,
 		notifyCh:   make(chan struct{}, 1),
+		flushCh:    make(chan struct{}, 1),
 		outCh:      make(chan WatchBatch, 16),
 		stopCh:     make(chan struct{}),
 	}
@@ -91,7 +93,8 @@ func (c *WatchCoalescer) MarkDirty(gvr schema.GroupVersionResource) {
 	}
 }
 
-// FlushNow immediately pushes a batch for the specified GVRs (used on 0ms local NS switch).
+// FlushNow immediately schedules an immediate batch flush via the sole loop() writer
+// (safe against concurrent Close() with zero risk of sending on a closed channel).
 func (c *WatchCoalescer) FlushNow(gvrs []schema.GroupVersionResource) {
 	c.mu.Lock()
 	if c.closed {
@@ -101,10 +104,13 @@ func (c *WatchCoalescer) FlushNow(gvrs []schema.GroupVersionResource) {
 	for _, g := range gvrs {
 		c.dirty[g] = struct{}{}
 	}
-	batch, ok := c.takeBatchLocked()
+	hasDirty := len(c.dirty) > 0
 	c.mu.Unlock()
-	if ok {
-		c.deliver(batch)
+	if hasDirty {
+		select {
+		case c.flushCh <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -225,6 +231,8 @@ func (c *WatchCoalescer) loop() {
 				maxTimer = time.NewTimer(c.maxWait)
 				maxC = maxTimer.C
 			}
+		case <-c.flushCh:
+			flush()
 		case <-debounceC:
 			flush()
 		case <-maxC:

@@ -342,14 +342,14 @@ func (a *App) handleRootGlobalKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 		if a.ctx.Store != nil {
 			a.setToast("Refreshed from live informer cache", false)
 			cmds := []tea.Cmd{a.refreshFromStoreCmd(), a.fetchNamespacesCmd()}
-			if !isSnapshotBackedKind(a.activeKind) {
-				cmds = append(cmds, a.fetchListCmd(a.activeKind))
+			if a.activeMeta != nil || !isSnapshotBackedKind(a.activeKind) {
+				cmds = append(cmds, a.fetchActiveListCmd())
 			}
 			return true, batchCmds(cmds)
 		}
 		a.ctx.Loading = true
 		a.setToast("Refreshing cluster data...", false)
-		return true, tea.Batch(a.fetchSnapshotCmd(), a.fetchListCmd(a.activeKind), a.fetchNamespacesCmd())
+		return true, tea.Batch(a.fetchSnapshotCmd(), a.fetchActiveListCmd(), a.fetchNamespacesCmd())
 	}
 	return false, nil
 }
@@ -453,10 +453,10 @@ func (a *App) popSubPage() tea.Cmd {
 		return nil
 	}
 	if a.isRootView() && a.ctx.Client != nil && time.Since(a.ctx.LastRefresh) >= a.refreshInterval && a.activeKind != k8s.KindIR {
-		if isSnapshotBackedKind(a.activeKind) || a.activeKind == k8s.KindOverview || a.activeKind == k8s.KindHealth {
+		if a.activeMeta == nil && (isSnapshotBackedKind(a.activeKind) || a.activeKind == k8s.KindOverview || a.activeKind == k8s.KindHealth) {
 			return a.fetchSnapshotCmd()
 		}
-		return tea.Batch(a.fetchSnapshotCmd(), a.fetchListCmd(a.activeKind))
+		return tea.Batch(a.fetchSnapshotCmd(), a.fetchActiveListCmd())
 	}
 	return nil
 }
@@ -566,13 +566,17 @@ func (a *App) jumpToRelation(rel *k8s.ResourceRef) tea.Cmd {
 	a.tasks.Cancel("quick-inspect")
 	a.focus.ResetToMain()
 	a.activeKind = rel.Kind
+	a.activeMeta = nil
 	a.sidebar.SelectKind(rel.Kind)
 	a.table.SetKind(rel.Kind)
 	a.table.ResetState()
 	a.table.SetPendingSelect(rel.Namespace, rel.Name)
 	a.router.Reset(a.rootPageForKind(rel.Kind), a.ctx)
+	nsChanged := false
 	if rel.Namespace != "" && a.ctx.Namespace != "all" && a.ctx.Namespace != rel.Namespace {
 		a.ctx.Namespace = rel.Namespace
+		a.ctx.BumpScope()
+		nsChanged = true
 	}
 	target := rel.Name
 	if rel.Namespace != "" {
@@ -582,6 +586,9 @@ func (a *App) jumpToRelation(rel *k8s.ResourceRef) tea.Cmd {
 	a.table.ClearList()
 	a.ctx.Loading = true
 	a.syncPageSizes()
+	if nsChanged && a.ctx.Store != nil {
+		return batchCmds([]tea.Cmd{a.startWatchScopeCmd(), a.fetchListCmd(rel.Kind)})
+	}
 	return a.fetchListCmd(rel.Kind)
 }
 

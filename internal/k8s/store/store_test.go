@@ -409,6 +409,29 @@ func TestRapidScopeSwitchesZeroGoroutineLeak(t *testing.T) {
 	}
 }
 
+func TestWatchCoalescerConcurrentFlushNowAndClose(t *testing.T) {
+	podGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
+	for iter := 0; iter < 50; iter++ {
+		c := NewWatchCoalescer(uint64(iter+1), 5*time.Millisecond, 15*time.Millisecond, nil, nil)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				c.FlushNow([]schema.GroupVersionResource{podGVR})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Millisecond)
+			c.Close()
+		}()
+		for range c.Channel() {
+		}
+		wg.Wait()
+	}
+}
+
 func BenchmarkWatchCoalescerThroughput(b *testing.B) {
 	podGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
 	c := NewWatchCoalescer(1, 50*time.Millisecond, 150*time.Millisecond, nil, nil)

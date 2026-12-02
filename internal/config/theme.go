@@ -1,13 +1,17 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
+
+var validSkinNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // Theme defines all semantic color tokens for the TUI, YAML highlighter, Secret viewer,
 // ProgressBar gauges, and dual-layer Pod/Container log colorizer.
@@ -199,34 +203,49 @@ func AvailableSkins(configDir string) []string {
 // LoadTheme resolves skinName from <configDir>/skins/<skinName>.yaml first, then built-ins,
 // overlaying any missing fields from DefaultTheme() so partial YAML skin files always work cleanly.
 func LoadTheme(configDir, skinName string) (*Theme, error) {
-	name := strings.ToLower(strings.TrimSpace(skinName))
-	if name == "" {
+	rawName := strings.TrimSpace(skinName)
+	if rawName == "" {
 		return DefaultTheme(), nil
 	}
+	if !validSkinNameRe.MatchString(rawName) || strings.Contains(rawName, "..") {
+		return DefaultTheme(), fmt.Errorf("invalid skin name %q", skinName)
+	}
+	nameLower := strings.ToLower(rawName)
 
 	if configDir != "" {
-		for _, ext := range []string{".yaml", ".yml"} {
-			p := filepath.Join(configDir, "skins", name+ext)
-			if data, err := os.ReadFile(p); err == nil {
-				base := DefaultTheme()
-				if bt, ok := builtinThemes[name]; ok {
-					cp := bt
-					base = &cp
+		skinsDir := filepath.Clean(filepath.Join(configDir, "skins"))
+		candidates := []string{rawName}
+		if nameLower != rawName {
+			candidates = append(candidates, nameLower)
+		}
+		for _, cand := range candidates {
+			for _, ext := range []string{".yaml", ".yml"} {
+				p := filepath.Join(skinsDir, cand+ext)
+				rel, rerr := filepath.Rel(skinsDir, p)
+				if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+					return DefaultTheme(), fmt.Errorf("skin path escapes skins directory: %q", skinName)
 				}
-				var overlay Theme
-				if yerr := yaml.Unmarshal(data, &overlay); yerr != nil {
-					return DefaultTheme(), yerr
+				if data, err := os.ReadFile(p); err == nil {
+					base := DefaultTheme()
+					if bt, ok := builtinThemes[nameLower]; ok {
+						cp := bt
+						base = &cp
+					}
+					var overlay Theme
+					if yerr := yaml.Unmarshal(data, &overlay); yerr != nil {
+						return DefaultTheme(), yerr
+					}
+					merged := mergeTheme(*base, overlay)
+					if merged.Name == "" {
+						merged.Name = rawName
+					}
+					return &merged, nil
 				}
-				merged := mergeTheme(*base, overlay)
-				if merged.Name == "" {
-					merged.Name = name
-				}
-				return &merged, nil
 			}
 		}
 	}
 
-	if bt, ok := builtinThemes[name]; ok {
+	if bt, ok := builtinThemes[nameLower]; ok {
 		cp := bt
 		return &cp, nil
 	}

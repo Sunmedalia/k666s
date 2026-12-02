@@ -3,6 +3,7 @@ package render
 import (
 	"bytes"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -14,37 +15,44 @@ import (
 	"k666s/internal/k8s/discovery"
 )
 
+var ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+
 // DynamicCRDProjector renders any Kubernetes Unstructured object list using CRD
 // additionalPrinterColumns evaluated via k8s.io/client-go/util/jsonpath.
+// Note: client-go's jsonpath.JSONPath mutates internal parser/range state during Execute()
+// and is not concurrency-safe, so we only cache parse validation results and instantiate
+// a fresh JSONPath evaluator per call.
 type DynamicCRDProjector struct {
-	mu    sync.RWMutex
-	cache map[string]*jsonpath.JSONPath
+	mu          sync.RWMutex
+	invalidExpr map[string]struct{}
 }
 
 func NewDynamicCRDProjector() *DynamicCRDProjector {
 	return &DynamicCRDProjector{
-		cache: make(map[string]*jsonpath.JSONPath),
+		invalidExpr: make(map[string]struct{}),
 	}
 }
 
-func (p *DynamicCRDProjector) compiledPath(expr string) (*jsonpath.JSONPath, error) {
+func (p *DynamicCRDProjector) newEvaluator(expr string) (*jsonpath.JSONPath, error) {
 	p.mu.RLock()
-	jp, ok := p.cache[expr]
+	_, bad := p.invalidExpr[expr]
 	p.mu.RUnlock()
-	if ok {
-		return jp, nil
+	if bad {
+		return nil, fmt.Errorf("cached invalid jsonpath %q", expr)
 	}
-	jp = jsonpath.New(expr).AllowMissingKeys(true)
+	jp := jsonpath.New(expr).AllowMissingKeys(true)
 	template := expr
 	if !strings.HasPrefix(template, "{") {
 		template = "{" + template + "}"
 	}
 	if err := jp.Parse(template); err != nil {
+		p.mu.Lock()
+		if len(p.invalidExpr) < 1024 {
+			p.invalidExpr[expr] = struct{}{}
+		}
+		p.mu.Unlock()
 		return nil, err
 	}
-	p.mu.Lock()
-	p.cache[expr] = jp
-	p.mu.Unlock()
 	return jp, nil
 }
 
@@ -101,7 +109,12 @@ func (p *DynamicCRDProjector) Project(meta *discovery.ResourceMeta, objs []*unst
 	}
 	cols = append(cols, k8s.TableColumn{Title: "CREATED", Weight: 19, Min: 19})
 
-	sorted := append([]*unstructured.Unstructured(nil), objs...)
+	sorted := make([]*unstructured.Unstructured, 0, len(objs))
+	for _, u := range objs {
+		if u != nil {
+			sorted = append(sorted, u)
+		}
+	}
 	sort.Slice(sorted, func(i, j int) bool {
 		if sorted[i].GetNamespace() != sorted[j].GetNamespace() {
 			return sorted[i].GetNamespace() < sorted[j].GetNamespace()
@@ -171,7 +184,7 @@ func (p *DynamicCRDProjector) Project(meta *discovery.ResourceMeta, objs []*unst
 }
 
 func (p *DynamicCRDProjector) evalColumn(obj map[string]any, pc discovery.PrinterColumn) string {
-	jp, err := p.compiledPath(pc.JSONPath)
+	jp, err := p.newEvaluator(pc.JSONPath)
 	if err != nil {
 		return "-"
 	}
@@ -179,7 +192,7 @@ func (p *DynamicCRDProjector) evalColumn(obj map[string]any, pc discovery.Printe
 	if err := jp.Execute(&buf, obj); err != nil {
 		return "-"
 	}
-	val := strings.TrimSpace(buf.String())
+	val := sanitizeCellValue(buf.String())
 	if val == "" || val == "<no value>" {
 		return "-"
 	}
@@ -192,6 +205,23 @@ func (p *DynamicCRDProjector) evalColumn(obj map[string]any, pc discovery.Printe
 		}
 	}
 	return val
+}
+
+func sanitizeCellValue(raw string) string {
+	s := ansiEscapeRe.ReplaceAllString(raw, "")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == '\t' {
+			b.WriteByte(' ')
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func inferUnstructuredHealth(u *unstructured.Unstructured) (string, k8s.HealthLevel) {

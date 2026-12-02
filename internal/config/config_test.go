@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"k666s/internal/k8s"
@@ -142,6 +144,53 @@ plugins:
 	for i := range want {
 		if expanded[i] != want[i] {
 			t.Fatalf("arg[%d] mismatch: got %q, want %q", i, expanded[i], want[i])
+		}
+	}
+}
+
+func TestSecurityHardeningSkinTraversalAndShellPluginEnv(t *testing.T) {
+	dir := t.TempDir()
+	// Path traversal in skin name must fail
+	if _, err := LoadTheme(dir, "../../etc/passwd"); err == nil {
+		t.Fatalf("expected LoadTheme to reject path traversal skin name")
+	}
+
+	// Shell wrapper plugin must NOT splice untrusted $NAME/$CONTEXT into -c script; must pass via env
+	spec := PluginSpec{
+		Name:    "shell-plugin",
+		Command: "sh",
+		Args:    []string{"-c", `kubectl --context "$CONTEXT" -n "$NAMESPACE" logs "$NAME"`},
+	}
+	pctx := PluginContext{
+		Context:   "evil; $(touch /tmp/pwn)",
+		Namespace: "prod",
+		Name:      "pod'$(id)",
+	}
+	args, env := PreparePluginExec(spec, pctx)
+	if len(args) != 2 || !strings.Contains(args[1], `"$CONTEXT"`) || strings.Contains(args[1], "touch /tmp/pwn") {
+		t.Fatalf("shell -c script must keep env vars intact and not splice raw context: %v", args)
+	}
+	foundCtx := false
+	for _, kv := range env {
+		if kv == "CONTEXT=evil; $(touch /tmp/pwn)" {
+			foundCtx = true
+		}
+	}
+	if !foundCtx {
+		t.Fatalf("expected CONTEXT in plugin env, got %v", env)
+	}
+
+	// Group/world-writable plugins.yaml must be rejected on Unix
+	if runtime.GOOS != "windows" {
+		pPath := filepath.Join(dir, "plugins.yaml")
+		if err := os.WriteFile(pPath, []byte("plugins: {}\n"), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(pPath, 0o666); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadPlugins(pPath); err == nil {
+			t.Fatalf("expected LoadPlugins to reject world-writable plugins.yaml")
 		}
 	}
 }

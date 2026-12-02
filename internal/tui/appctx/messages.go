@@ -1,6 +1,7 @@
 package appctx
 
 import (
+	"context"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -16,6 +17,21 @@ import (
 // ---- Inbound Async Results ----
 
 type TickMsg time.Time
+
+type WatchScopeStartedMsg struct {
+	Gen uint64
+	Ch  <-chan store.WatchBatch
+	Err error
+}
+
+type LogStreamStartedMsg struct {
+	Seq      uint64
+	StreamID int
+	Cancel   context.CancelFunc
+	Ch       <-chan logstream.LogEntry
+	Agg      logstream.Aggregator
+	Err      error
+}
 
 type DiscoveryLoadedMsg struct {
 	Seq uint64
@@ -61,6 +77,7 @@ type NamespacesLoadedMsg struct {
 }
 
 type ContainersLoadedMsg struct {
+	Seq        uint64
 	Cluster    string
 	Client     *k8s.Client
 	Kind       k8s.ResourceKind
@@ -139,6 +156,7 @@ type IRScanLoadedMsg struct {
 }
 
 type IRHuntFinishedMsg struct {
+	Seq     uint64
 	Results []ir.RuntimeTargetResult
 	Summary string
 	Err     error
@@ -237,11 +255,13 @@ type ConfirmAction struct {
 	Message    string
 	PluginSpec *config.PluginSpec
 	PluginArgs []string
+	PluginEnv  []string
 }
 
 type TriggerPluginMsg struct {
 	Spec         config.PluginSpec
 	ExpandedArgs []string
+	PluginEnv    []string
 }
 
 type OpenConfirmModalMsg struct {

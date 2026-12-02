@@ -77,6 +77,7 @@ type PodLogAggregator struct {
 
 	mu          sync.Mutex
 	active      map[string]*streamHandle
+	cappedKeys  map[string]struct{}
 	cappedCount int
 	capWarned   bool
 	retryDelay  time.Duration
@@ -88,6 +89,7 @@ func NewAggregator(client *k8s.Client, st store.ClusterStore) *PodLogAggregator 
 		client:     client,
 		store:      st,
 		active:     make(map[string]*streamHandle),
+		cappedKeys: make(map[string]struct{}),
 		retryDelay: 800 * time.Millisecond,
 	}
 }
@@ -120,6 +122,15 @@ func (a *PodLogAggregator) Start(ctx context.Context, q Query) (<-chan LogEntry,
 	if q.MaxStreams <= 0 {
 		q.MaxStreams = DefaultMaxStreams
 	}
+
+	// Reset per-session tracking cleanly in case an Aggregator instance is reused.
+	a.cancelAllStreams()
+	a.mu.Lock()
+	a.active = make(map[string]*streamHandle)
+	a.cappedKeys = make(map[string]struct{})
+	a.cappedCount = 0
+	a.capWarned = false
+	a.mu.Unlock()
 
 	resolvedSel, ownerJobPrefix, err := a.resolveQueryMatcher(ctx, &q)
 	if err != nil {
@@ -183,30 +194,32 @@ func (a *PodLogAggregator) resolveQueryMatcher(ctx context.Context, q *Query) (l
 		return "", "", nil
 	}
 
-	// TargetWorkload
+	// TargetWorkload: enforce a bounded timeout because restCfg.Timeout == 0 for streaming.
+	resolveCtx, resolveCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer resolveCancel()
 	cs := a.client.Clientset()
 	var sel *metav1.LabelSelector
 	switch q.Kind {
 	case k8s.KindDeployments:
-		d, gerr := cs.AppsV1().Deployments(q.Namespace).Get(ctx, q.Name, metav1.GetOptions{})
+		d, gerr := cs.AppsV1().Deployments(q.Namespace).Get(resolveCtx, q.Name, metav1.GetOptions{})
 		if gerr != nil {
 			return "", "", gerr
 		}
 		sel = d.Spec.Selector
 	case k8s.KindStatefulSets:
-		s, gerr := cs.AppsV1().StatefulSets(q.Namespace).Get(ctx, q.Name, metav1.GetOptions{})
+		s, gerr := cs.AppsV1().StatefulSets(q.Namespace).Get(resolveCtx, q.Name, metav1.GetOptions{})
 		if gerr != nil {
 			return "", "", gerr
 		}
 		sel = s.Spec.Selector
 	case k8s.KindDaemonSets:
-		ds, gerr := cs.AppsV1().DaemonSets(q.Namespace).Get(ctx, q.Name, metav1.GetOptions{})
+		ds, gerr := cs.AppsV1().DaemonSets(q.Namespace).Get(resolveCtx, q.Name, metav1.GetOptions{})
 		if gerr != nil {
 			return "", "", gerr
 		}
 		sel = ds.Spec.Selector
 	case k8s.KindJobs:
-		j, gerr := cs.BatchV1().Jobs(q.Namespace).Get(ctx, q.Name, metav1.GetOptions{})
+		j, gerr := cs.BatchV1().Jobs(q.Namespace).Get(resolveCtx, q.Name, metav1.GetOptions{})
 		if gerr != nil {
 			return "", "", gerr
 		}
@@ -215,12 +228,12 @@ func (a *PodLogAggregator) resolveQueryMatcher(ctx context.Context, q *Query) (l
 			return "job-name=" + q.Name, "", nil
 		}
 	case k8s.KindCronJobs:
-		if _, gerr := cs.BatchV1().CronJobs(q.Namespace).Get(ctx, q.Name, metav1.GetOptions{}); gerr != nil {
+		if _, gerr := cs.BatchV1().CronJobs(q.Namespace).Get(resolveCtx, q.Name, metav1.GetOptions{}); gerr != nil {
 			return "", "", gerr
 		}
 		return "", q.Name + "-", nil
 	case k8s.KindServices:
-		svc, gerr := cs.CoreV1().Services(q.Namespace).Get(ctx, q.Name, metav1.GetOptions{})
+		svc, gerr := cs.CoreV1().Services(q.Namespace).Get(resolveCtx, q.Name, metav1.GetOptions{})
 		if gerr != nil {
 			return "", "", gerr
 		}
@@ -329,7 +342,14 @@ func (a *PodLogAggregator) run(
 	}
 
 	// 2. Dynamic Watch for new/updated/deleted Pods (rolling deploys, CrashLoop restarts).
+	// Route Informer callbacks through a buffered channel consumed solely by run() so
+	// SubscribeGVR never blocks the SharedInformer goroutine and never races with wg.Wait()/close(out).
 	if a.store != nil {
+		type podSubEvent struct {
+			eventType string
+			pod       *corev1.Pod
+		}
+		evCh := make(chan podSubEvent, 256)
 		unsub := a.store.SubscribeGVR(podsGVR, func(eventType string, u *unstructured.Unstructured) {
 			if ctx.Err() != nil || u == nil {
 				return
@@ -338,21 +358,31 @@ func (a *PodLogAggregator) run(
 			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, &pod); err != nil {
 				return
 			}
-			switch eventType {
-			case "ADDED", "MODIFIED":
-				if pod.DeletionTimestamp != nil {
-					detachPod(&pod)
-				} else {
-					attachPod(&pod, true)
-				}
-			case "DELETED":
-				detachPod(&pod)
+			select {
+			case evCh <- podSubEvent{eventType: eventType, pod: &pod}:
+			default:
+				// Non-blocking drop under extreme burst to never stall SharedInformer cache updates.
 			}
 		})
 		defer unsub()
-		<-ctx.Done()
-		a.cancelAllStreams()
-		return
+		for {
+			select {
+			case <-ctx.Done():
+				a.cancelAllStreams()
+				return
+			case ev := <-evCh:
+				switch ev.eventType {
+				case "ADDED", "MODIFIED":
+					if ev.pod.DeletionTimestamp != nil {
+						detachPod(ev.pod)
+					} else {
+						attachPod(ev.pod, true)
+					}
+				case "DELETED":
+					detachPod(ev.pod)
+				}
+			}
+		}
 	}
 
 	// Direct Pod Watch fallback when ClusterStore is not active.
@@ -408,6 +438,7 @@ func (a *PodLogAggregator) listInitialPods(ctx context.Context, q Query, ns, lab
 
 func (a *PodLogAggregator) watchPodsDirect(ctx context.Context, ns, labelSel, rv string, onEvent func(watch.EventType, *corev1.Pod)) {
 	cs := a.client.Clientset()
+	backoff := 500 * time.Millisecond
 	for ctx.Err() == nil {
 		w, err := cs.CoreV1().Pods(ns).Watch(ctx, metav1.ListOptions{
 			LabelSelector:   labelSel,
@@ -417,10 +448,15 @@ func (a *PodLogAggregator) watchPodsDirect(ctx context.Context, ns, labelSel, rv
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(time.Second):
+			case <-time.After(backoff):
+				if backoff < 5*time.Second {
+					backoff *= 2
+				}
 				continue
 			}
 		}
+		needResetRV := false
+		receivedEvents := 0
 		func() {
 			defer w.Stop()
 			for {
@@ -431,13 +467,37 @@ func (a *PodLogAggregator) watchPodsDirect(ctx context.Context, ns, labelSel, rv
 					if !ok {
 						return
 					}
+					if ev.Type == watch.Error {
+						// Clear stale ResourceVersion (e.g. 410 Gone) so next Watch starts fresh.
+						needResetRV = true
+						return
+					}
 					if pod, ok := ev.Object.(*corev1.Pod); ok && pod != nil {
+						receivedEvents++
 						rv = pod.ResourceVersion
 						onEvent(ev.Type, pod)
 					}
 				}
 			}
 		}()
+		if ctx.Err() != nil {
+			return
+		}
+		if needResetRV {
+			rv = ""
+		}
+		if receivedEvents > 0 && !needResetRV {
+			backoff = 500 * time.Millisecond
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+			if backoff < 5*time.Second {
+				backoff *= 2
+			}
+		}
 	}
 }
 
@@ -457,7 +517,10 @@ func (a *PodLogAggregator) attachStream(
 		return
 	}
 	if len(a.active) >= q.MaxStreams {
-		a.cappedCount++
+		if _, alreadyCapped := a.cappedKeys[key]; !alreadyCapped {
+			a.cappedKeys[key] = struct{}{}
+			a.cappedCount++
+		}
 		shouldWarn := !a.capWarned
 		a.capWarned = true
 		a.mu.Unlock()
@@ -508,6 +571,7 @@ func (a *PodLogAggregator) streamContainerLoop(ctx context.Context, q Query, ns,
 		maxAttempts = 8 // retry gracefully while container transitions ContainerCreating -> Running
 	}
 
+	reconnected := false
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
 		podLogOpts := &corev1.PodLogOptions{
 			Container:  container,
@@ -515,16 +579,21 @@ func (a *PodLogAggregator) streamContainerLoop(ctx context.Context, q Query, ns,
 			Previous:   q.Previous,
 			Timestamps: q.Timestamps,
 		}
-		if q.TailLines > 0 {
-			tl := q.TailLines
-			podLogOpts.TailLines = &tl
-		}
-		if q.Since > 0 {
-			secs := int64(q.Since.Seconds())
-			if secs < 1 {
-				secs = 1
+		if reconnected {
+			sinceSec := int64(1)
+			podLogOpts.SinceSeconds = &sinceSec
+		} else {
+			if q.TailLines > 0 {
+				tl := q.TailLines
+				podLogOpts.TailLines = &tl
 			}
-			podLogOpts.SinceSeconds = &secs
+			if q.Since > 0 {
+				secs := int64(q.Since.Seconds())
+				if secs < 1 {
+					secs = 1
+				}
+				podLogOpts.SinceSeconds = &secs
+			}
 		}
 
 		req := cs.CoreV1().Pods(ns).GetLogs(podName, podLogOpts)
@@ -535,7 +604,7 @@ func (a *PodLogAggregator) streamContainerLoop(ctx context.Context, q Query, ns,
 			}
 			// Retry transient ContainerCreating / PodInitializing errors when following.
 			msg := strings.ToLower(err.Error())
-			if attempt+1 < maxAttempts && (strings.Contains(msg, "waiting to start") || strings.Contains(msg, "containercreating") || strings.Contains(msg, "podinitializing")) {
+			if attempt+1 < maxAttempts && (reconnected || strings.Contains(msg, "waiting to start") || strings.Contains(msg, "containercreating") || strings.Contains(msg, "podinitializing")) {
 				timer := time.NewTimer(a.retryDelay)
 				select {
 				case <-ctx.Done():
@@ -558,12 +627,15 @@ func (a *PodLogAggregator) streamContainerLoop(ctx context.Context, q Query, ns,
 			return
 		}
 
+		var streamErr error
+		linesRead := 0
 		func() {
 			defer stream.Close()
 			reader := bufio.NewReaderSize(stream, 64*1024)
 			for {
 				line, rerr := k8s.ReadBoundedLine(reader, 64*1024)
 				if len(line) > 0 {
+					linesRead++
 					ts, body := k8s.SplitLogTimestamp(line, q.Timestamps)
 					src := podName + "/" + container
 					if q.Mode == TargetPod && q.ContainerName != "" && q.ContainerName != "all" {
@@ -582,6 +654,7 @@ func (a *PodLogAggregator) streamContainerLoop(ctx context.Context, q Query, ns,
 					}
 				}
 				if rerr != nil {
+					streamErr = rerr
 					if rerr != io.EOF && ctx.Err() == nil {
 						emitEntry(ctx, out, LogEntry{
 							Namespace:     ns,
@@ -598,7 +671,25 @@ func (a *PodLogAggregator) streamContainerLoop(ctx context.Context, q Query, ns,
 				}
 			}
 		}()
-		return
+		if !q.Follow || q.Previous || ctx.Err() != nil {
+			return
+		}
+		// In Follow mode, reconnect gracefully on transient interruption/EOF (e.g. idle timeout or restart).
+		reconnected = true
+		if linesRead > 0 && streamErr == io.EOF {
+			attempt = 0
+		}
+		delay := a.retryDelay
+		if delay <= 0 {
+			delay = 800 * time.Millisecond
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 }
 

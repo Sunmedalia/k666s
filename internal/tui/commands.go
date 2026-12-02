@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -52,12 +53,43 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		if a.isRootView() && !a.modal.IsOpen() && !a.table.CapturingInput() {
 			if a.activeKind != k8s.KindIR {
 				cmds = append(cmds, a.fetchSnapshotCmd())
-				if a.activeKind != k8s.KindOverview && a.activeKind != k8s.KindHealth && !isSnapshotBackedKind(a.activeKind) {
-					cmds = append(cmds, a.fetchListCmd(a.activeKind))
+				if a.activeKind != k8s.KindOverview && a.activeKind != k8s.KindHealth && (a.activeMeta != nil || !isSnapshotBackedKind(a.activeKind)) {
+					cmds = append(cmds, a.fetchActiveListCmd())
 				}
 			}
 		}
 		return tea.Batch(cmds...)
+
+	case appctx.WatchScopeStartedMsg:
+		if a.ctx.StaleScope(msg.Gen) {
+			return nil
+		}
+		if msg.Err != nil {
+			a.ctx.DataMode = "POLL"
+			a.setToast("Watch init failed; using polling: "+msg.Err.Error(), true)
+			return tea.Batch(a.fetchSnapshotCmd(), a.tickCmd())
+		}
+		a.watchCh = msg.Ch
+		a.ctx.DataMode = "LIVE"
+		return waitWatchBatchCmd(msg.Gen, msg.Ch)
+
+	case appctx.LogStreamStartedMsg:
+		if msg.Err != nil {
+			if msg.Cancel != nil {
+				msg.Cancel()
+			}
+			if !a.ctx.StaleScope(msg.Seq) {
+				a.setToast("Log stream error: "+msg.Err.Error(), true)
+			}
+			return nil
+		}
+		if a.ctx.StaleScope(msg.Seq) || !a.logs.BindAggregatorStream(msg.StreamID, msg.Cancel, msg.Ch, msg.Agg) {
+			if msg.Cancel != nil {
+				msg.Cancel()
+			}
+			return nil
+		}
+		return waitLogEntryBatchCmd(msg.StreamID, msg.Ch)
 
 	case appctx.WatchBatchMsg:
 		if msg.Closed || a.ctx.StaleScope(msg.Batch.Generation) {
@@ -178,10 +210,7 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		a.tasks.CancelAll()
-		if a.ctx.Store != nil {
-			a.ctx.Store.Shutdown()
-			a.watchCh = nil
-		}
+		a.watchCh = nil
 		if a.ctx.Registry != nil {
 			a.ctx.Registry.Invalidate()
 			a.sidebar.SetCRDs(nil)
@@ -201,9 +230,9 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			}
 			a.setToast("Switched context -> "+msg.ContextName, false)
 			if a.ctx.Store != nil {
-				return batchCmds([]tea.Cmd{a.startWatchScopeCmd(), a.jumpToRelation(msg.JumpRef), a.fetchNamespacesCmd()})
+				return batchCmds([]tea.Cmd{a.startWatchScopeCmd(), a.jumpToRelation(msg.JumpRef), a.fetchNamespacesCmd(), a.refreshDiscoveryCmd()})
 			}
-			return tea.Batch(a.jumpToRelation(msg.JumpRef), a.fetchSnapshotCmd(), a.fetchNamespacesCmd())
+			return tea.Batch(a.jumpToRelation(msg.JumpRef), a.fetchSnapshotCmd(), a.fetchNamespacesCmd(), a.refreshDiscoveryCmd())
 		}
 		a.ctx.Namespace = "all"
 		a.setToast("Switched context -> "+msg.ContextName, false)
@@ -213,7 +242,7 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			if a.activeKind == k8s.KindIR {
 				cmds = append(cmds, a.fetchIRScanCmd())
 			} else if !isSnapshotBackedKind(a.activeKind) {
-				cmds = append(cmds, a.fetchListCmd(a.activeKind))
+				cmds = append(cmds, a.fetchActiveListCmd())
 			}
 			return batchCmds(cmds)
 		}
@@ -222,7 +251,7 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		}
 		cmds := []tea.Cmd{a.fetchSnapshotCmd(), a.fetchNamespacesCmd(), a.refreshDiscoveryCmd()}
 		if !isSnapshotBackedKind(a.activeKind) {
-			cmds = append(cmds, a.fetchListCmd(a.activeKind))
+			cmds = append(cmds, a.fetchActiveListCmd())
 		}
 		return tea.Batch(cmds...)
 
@@ -261,6 +290,9 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		return a.router.Push(a.detail, a.ctx)
 
 	case appctx.ContainersLoadedMsg:
+		if a.ctx.StaleScope(msg.Seq) {
+			return nil
+		}
 		if msg.Err != nil {
 			a.setToast("Failed to list containers: "+msg.Err.Error(), true)
 			return nil
@@ -336,12 +368,12 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			return tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd())
 		}
 		if a.ctx.Store != nil {
-			if isSnapshotBackedKind(a.activeKind) {
+			if a.activeMeta == nil && isSnapshotBackedKind(a.activeKind) {
 				return nil // Informer Watch event will push the mutation automatically
 			}
-			return a.fetchListCmd(a.activeKind)
+			return a.fetchActiveListCmd()
 		}
-		return tea.Batch(a.fetchSnapshotCmd(), a.fetchListCmd(a.activeKind))
+		return tea.Batch(a.fetchSnapshotCmd(), a.fetchActiveListCmd())
 
 	case appctx.ExecFinishedMsg:
 		if msg.Err != nil {
@@ -399,6 +431,9 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		return nil
 
 	case appctx.IRHuntFinishedMsg:
+		if a.ctx.StaleScope(msg.Seq) {
+			return nil
+		}
 		a.ir.SetHunting(false)
 		if msg.Err != nil {
 			a.setToast("Live Hunt failed: "+msg.Err.Error(), true)
@@ -488,7 +523,7 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		return a.handleSwitchSkin(msg.SkinName)
 
 	case appctx.TriggerPluginMsg:
-		return a.runPluginCmd(msg.Spec, msg.ExpandedArgs)
+		return a.runPluginCmd(msg.Spec, msg.ExpandedArgs, msg.PluginEnv)
 
 	case appctx.OpenSelectorLogsMsg:
 		query := strings.TrimSpace(msg.Query)
@@ -713,9 +748,9 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			cmds := []tea.Cmd{a.startWatchScopeCmd()}
 			if a.activeKind == k8s.KindIR {
 				cmds = append(cmds, a.fetchIRScanCmd())
-			} else if !isSnapshotBackedKind(a.activeKind) {
+			} else if a.activeMeta != nil || !isSnapshotBackedKind(a.activeKind) {
 				a.table.ClearList()
-				cmds = append(cmds, a.fetchListCmd(a.activeKind))
+				cmds = append(cmds, a.fetchActiveListCmd())
 			}
 			return batchCmds(cmds)
 		}
@@ -725,8 +760,8 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			return tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd())
 		}
 		cmds := []tea.Cmd{a.fetchSnapshotCmd()}
-		if !isSnapshotBackedKind(a.activeKind) {
-			cmds = append(cmds, a.fetchListCmd(a.activeKind))
+		if a.activeMeta != nil || !isSnapshotBackedKind(a.activeKind) {
+			cmds = append(cmds, a.fetchActiveListCmd())
 		}
 		return tea.Batch(cmds...)
 
@@ -753,19 +788,24 @@ func k8sGVR(group, version, resource string) schema.GroupVersionResource {
 	return schema.GroupVersionResource{Group: group, Version: version, Resource: resource}
 }
 
+func (a *App) fetchActiveListCmd() tea.Cmd {
+	if a.activeMeta != nil {
+		return a.fetchDynamicListCmd(a.activeMeta)
+	}
+	return a.fetchListCmd(a.activeKind)
+}
+
 func (a *App) startWatchScopeCmd() tea.Cmd {
 	if a.ctx.Store == nil {
 		return nil
 	}
-	ch, err := a.ctx.Store.StartScope(context.Background(), a.ctx.ScopeGen, a.ctx.Namespace)
-	if err != nil {
-		a.ctx.DataMode = "POLL"
-		a.setToast("Watch init failed; using polling: "+err.Error(), true)
-		return tea.Batch(a.fetchSnapshotCmd(), a.tickCmd())
+	st := a.ctx.Store
+	gen := a.ctx.ScopeGen
+	ns := a.ctx.Namespace
+	return func() tea.Msg {
+		ch, err := st.StartScope(context.Background(), gen, ns)
+		return appctx.WatchScopeStartedMsg{Gen: gen, Ch: ch, Err: err}
 	}
-	a.watchCh = ch
-	a.ctx.DataMode = "LIVE"
-	return waitWatchBatchCmd(a.ctx.ScopeGen, ch)
 }
 
 func waitWatchBatchCmd(gen uint64, ch <-chan store.WatchBatch) tea.Cmd {
@@ -1005,20 +1045,21 @@ func (a *App) fetchContainersForClusterCmd(cluster string, kind k8s.ResourceKind
 	if a.ctx.Client == nil {
 		return nil
 	}
+	seq := a.ctx.ScopeGen
 	return a.tasks.Run("containers", 8*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
 		targetClient, err := a.resolveClusterClient(cluster)
 		if err != nil {
-			return appctx.ContainersLoadedMsg{Err: err}
+			return appctx.ContainersLoadedMsg{Seq: seq, Err: err}
 		}
 		if kind != k8s.KindPods {
-			return appctx.ContainersLoadedMsg{Cluster: cluster, Client: targetClient, Kind: kind, Namespace: ns, Name: name, ForExec: forExec}
+			return appctx.ContainersLoadedMsg{Seq: seq, Cluster: cluster, Client: targetClient, Kind: kind, Namespace: ns, Name: name, ForExec: forExec}
 		}
 		conts, inits, err := targetClient.GetPodContainers(ctx, ns, name)
 		if err != nil {
-			return appctx.ContainersLoadedMsg{Err: err}
+			return appctx.ContainersLoadedMsg{Seq: seq, Err: err}
 		}
 		all := append(conts, inits...)
-		return appctx.ContainersLoadedMsg{Cluster: cluster, Client: targetClient, Kind: kind, Namespace: ns, Name: name, Containers: all, ForExec: forExec}
+		return appctx.ContainersLoadedMsg{Seq: seq, Cluster: cluster, Client: targetClient, Kind: kind, Namespace: ns, Name: name, Containers: all, ForExec: forExec}
 	})
 }
 
@@ -1030,21 +1071,30 @@ func (a *App) startLogStreamCmd() tea.Cmd {
 	if cl == nil {
 		return nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
 	// Reuse active ClusterStore for dynamic Pod Watch when streaming against the primary client.
 	var st store.ClusterStore
 	if cl == a.ctx.Client {
 		st = a.ctx.Store
 	}
-	agg := logstream.NewAggregator(cl, st)
-	ch, err := agg.Start(ctx, a.logs.StreamQuery())
-	if err != nil {
-		cancel()
-		a.setToast("Log stream error: "+err.Error(), true)
-		return nil
+	seq := a.ctx.ScopeGen
+	sid := a.logs.BeginPendingStream()
+	query := a.logs.StreamQuery()
+	return func() tea.Msg {
+		ctx, cancel := context.WithCancel(context.Background())
+		agg := logstream.NewAggregator(cl, st)
+		ch, err := agg.Start(ctx, query)
+		if err != nil {
+			cancel()
+			return appctx.LogStreamStartedMsg{Seq: seq, StreamID: sid, Err: err}
+		}
+		return appctx.LogStreamStartedMsg{
+			Seq:      seq,
+			StreamID: sid,
+			Cancel:   cancel,
+			Ch:       ch,
+			Agg:      agg,
+		}
 	}
-	sid := a.logs.AttachAggregatorStream(cancel, ch, agg)
-	return waitLogEntryBatchCmd(sid, ch)
 }
 
 func waitLogEntryBatchCmd(streamID int, ch <-chan logstream.LogEntry) tea.Cmd {
@@ -1143,6 +1193,7 @@ func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string) tea.Cmd {
 	}
 	a.ir.SetHunting(true)
 	ns := a.ctx.Namespace
+	seq := a.ctx.ScopeGen
 	suspSet := ir.SuspiciousPodSet(a.ir.Report())
 	ioc := parseIOCInput(iocRaw)
 	ctxs := append([]string(nil), a.ir.SelectedContexts()...)
@@ -1160,10 +1211,10 @@ func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string) tea.Cmd {
 				Concurrency:    4,
 				PerNodeTimeout: 30 * time.Second,
 			})
-			return appctx.IRHuntFinishedMsg{Results: results, Summary: "Deep Node Host Probe (" + probeImg + ")"}
+			return appctx.IRHuntFinishedMsg{Seq: seq, Results: results, Summary: "Deep Node Host Probe (" + probeImg + ")"}
 		case 1:
 			if len(suspSet) == 0 {
-				return appctx.IRHuntFinishedMsg{Err: fmt.Errorf("no flagged suspicious pods in current scan; run Mode 1 (All Pods) instead")}
+				return appctx.IRHuntFinishedMsg{Seq: seq, Err: fmt.Errorf("no flagged suspicious pods in current scan; run Mode 1 (All Pods) instead")}
 			}
 			results := ir.HuntPods(ctx, mc, ir.PodHuntOptions{
 				Namespace:      ns,
@@ -1173,7 +1224,7 @@ func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string) tea.Cmd {
 				Concurrency:    12,
 				PerPodTimeout:  6 * time.Second,
 			})
-			return appctx.IRHuntFinishedMsg{Results: results, Summary: "Suspicious Pods Sweep"}
+			return appctx.IRHuntFinishedMsg{Seq: seq, Results: results, Summary: "Suspicious Pods Sweep"}
 		default:
 			results := ir.HuntPods(ctx, mc, ir.PodHuntOptions{
 				Namespace:     ns,
@@ -1181,7 +1232,7 @@ func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string) tea.Cmd {
 				Concurrency:   12,
 				PerPodTimeout: 6 * time.Second,
 			})
-			return appctx.IRHuntFinishedMsg{Results: results, Summary: "All Pods Sweep"}
+			return appctx.IRHuntFinishedMsg{Seq: seq, Results: results, Summary: "All Pods Sweep"}
 		}
 	})
 }
@@ -1191,7 +1242,7 @@ func (a *App) executeConfirmedAction(act appctx.ConfirmAction) tea.Cmd {
 		if act.PluginSpec == nil {
 			return nil
 		}
-		return a.runPluginCmd(*act.PluginSpec, act.PluginArgs)
+		return a.runPluginCmd(*act.PluginSpec, act.PluginArgs, act.PluginEnv)
 	}
 	if a.ctx.Client == nil {
 		return nil
@@ -1361,7 +1412,24 @@ func (a *App) handleSwitchSkin(requested string) tea.Cmd {
 	return nil
 }
 
-func (a *App) runPluginCmd(spec config.PluginSpec, args []string) tea.Cmd {
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	rem := l.max - l.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			_, _ = l.buf.Write(p)
+		} else {
+			_, _ = l.buf.Write(p[:rem])
+		}
+	}
+	return len(p), nil
+}
+
+func (a *App) runPluginCmd(spec config.PluginSpec, args []string, pluginEnv []string) tea.Cmd {
 	if a.ctx.IsReadOnly() && !spec.ReadOnly {
 		a.setToast(k8s.ErrReadOnly.Error(), true)
 		return nil
@@ -1370,8 +1438,10 @@ func (a *App) runPluginCmd(spec config.PluginSpec, args []string) tea.Cmd {
 		a.setToast("Plugin "+spec.Name+" has empty command", true)
 		return nil
 	}
+	fullEnv := append(os.Environ(), pluginEnv...)
 	if !spec.Background {
 		c := exec.Command(spec.Command, args...)
+		c.Env = fullEnv
 		return tea.ExecProcess(c, func(err error) tea.Msg {
 			return appctx.PluginFinishedMsg{Name: spec.Name, Err: err}
 		})
@@ -1379,8 +1449,13 @@ func (a *App) runPluginCmd(spec config.PluginSpec, args []string) tea.Cmd {
 	a.setToast("Running plugin "+spec.Name+"...", false)
 	cmdArgs := append([]string(nil), args...)
 	return a.tasks.Run("plugin:"+spec.Name, 30*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
-		out, err := exec.CommandContext(ctx, spec.Command, cmdArgs...).CombinedOutput()
-		summary := firstNonEmptyLine(string(out))
+		c := exec.CommandContext(ctx, spec.Command, cmdArgs...)
+		c.Env = fullEnv
+		outBuf := &limitedBuffer{max: 64 * 1024}
+		c.Stdout = outBuf
+		c.Stderr = outBuf
+		err := c.Run()
+		summary := firstNonEmptyLine(outBuf.buf.String())
 		if len(summary) > 100 {
 			summary = summary[:100]
 		}

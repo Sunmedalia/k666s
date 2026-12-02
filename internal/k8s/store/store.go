@@ -159,8 +159,11 @@ func (s *InformerStore) StartScope(ctx context.Context, generation uint64, names
 	curCtxName := s.client.CurrentContext()
 
 	s.mu.Lock()
-	// Fast path: same cluster context, already running in cluster-wide mode -> 0ms local NS filter!
-	if s.started && s.activeContext == curCtxName && !s.nsScopedMode && s.coalescer != nil {
+	// Fast path: same cluster context, already running in cluster-wide mode with no denied GVRs -> 0ms local NS filter!
+	// If any GVR was previously denied (e.g. startup on -n all in a namespace-scoped RBAC cluster) and the user
+	// switches to a specific namespace, take the slow path so stopped informers restart scoped to that namespace.
+	hasDenied := s.guard.HasDegradedOrDenied()
+	if s.started && s.activeContext == curCtxName && !s.nsScopedMode && s.coalescer != nil && !(hasDenied && namespace != "all") {
 		s.targetNS = namespace
 		s.generation = generation
 		s.coalescer.SetGeneration(generation)
@@ -180,7 +183,7 @@ func (s *InformerStore) StartScope(ctx context.Context, generation uint64, names
 
 	// Slow path: first start, context switched, or namespace-scoped fallback switching to a new namespace.
 	sameCtx := s.activeContext == curCtxName
-	wasNSScoped := s.nsScopedMode
+	wasNSScoped := s.nsScopedMode || (sameCtx && hasDenied && namespace != "all")
 	if s.started {
 		s.mu.Unlock()
 		s.Shutdown()
@@ -445,6 +448,9 @@ func (s *InformerStore) SubscribeGVR(gvr schema.GroupVersionResource, fn EventSu
 				out = append(out, sub)
 			}
 		}
+		for i := len(out); i < len(list); i++ {
+			list[i] = subscriberEntry{}
+		}
 		if len(out) == 0 {
 			delete(s.subscribers, gvr)
 		} else {
@@ -478,7 +484,7 @@ func (s *InformerStore) ListUnstructured(gvr schema.GroupVersionResource, namesp
 	out := make([]*unstructured.Unstructured, 0, len(raw))
 	for _, item := range raw {
 		if u, ok := item.(*unstructured.Unstructured); ok {
-			out = append(out, u)
+			out = append(out, u.DeepCopy())
 		}
 	}
 	return out, state, nil

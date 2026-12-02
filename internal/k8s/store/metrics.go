@@ -18,11 +18,13 @@ type MetricsPoller struct {
 	interval time.Duration
 	onUpdate func()
 
-	mu          sync.RWMutex
-	namespace   string
-	nodeMetrics map[string]k8s.NodeMetric
-	podMetrics  map[string]k8s.PodMetric
-	hasMetrics  bool
+	mu              sync.RWMutex
+	namespace       string
+	nodeMetrics     map[string]k8s.NodeMetric
+	podMetrics      map[string]k8s.PodMetric
+	hasMetrics      bool
+	nodeDeniedUntil time.Time
+	podDeniedUntil  time.Time
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -110,59 +112,77 @@ func (mp *MetricsPoller) pollOnce(ctx context.Context) {
 	}
 	mp.mu.RLock()
 	ns := k8s.NormalizeNamespace(mp.namespace)
+	skipNode := time.Now().Before(mp.nodeDeniedUntil)
+	skipPod := time.Now().Before(mp.podDeniedUntil)
 	mp.mu.RUnlock()
 
 	updated := false
-	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	nml, err := mc.MetricsV1beta1().NodeMetricses().List(reqCtx, metav1.ListOptions{})
-	cancel()
-	if err != nil {
-		if !apierrors.IsForbidden(err) && ctx.Err() == nil {
-			mp.client.MarkMetricsUnavailable(60 * time.Second)
-		}
-	} else {
-		mp.client.MarkMetricsAvailable()
-		next := make(map[string]k8s.NodeMetric, len(nml.Items))
-		for _, nm := range nml.Items {
-			next[nm.Name] = k8s.NodeMetric{
-				CPUMilli:  nm.Usage.Cpu().MilliValue(),
-				MemBytes:  nm.Usage.Memory().Value(),
-				Available: true,
+	if !skipNode {
+		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		nml, err := mc.MetricsV1beta1().NodeMetricses().List(reqCtx, metav1.ListOptions{})
+		cancel()
+		if err != nil {
+			if apierrors.IsForbidden(err) {
+				mp.mu.Lock()
+				mp.nodeDeniedUntil = time.Now().Add(60 * time.Second)
+				mp.mu.Unlock()
+			} else if ctx.Err() == nil {
+				mp.client.MarkMetricsUnavailable(60 * time.Second)
+				return
 			}
+		} else {
+			mp.client.MarkMetricsAvailable()
+			next := make(map[string]k8s.NodeMetric, len(nml.Items))
+			for _, nm := range nml.Items {
+				next[nm.Name] = k8s.NodeMetric{
+					CPUMilli:  nm.Usage.Cpu().MilliValue(),
+					MemBytes:  nm.Usage.Memory().Value(),
+					Available: true,
+				}
+			}
+			mp.mu.Lock()
+			mp.nodeMetrics = next
+			mp.hasMetrics = true
+			mp.nodeDeniedUntil = time.Time{}
+			mp.mu.Unlock()
+			updated = true
 		}
-		mp.mu.Lock()
-		mp.nodeMetrics = next
-		mp.hasMetrics = true
-		mp.mu.Unlock()
-		updated = true
 	}
 
-	reqCtx2, cancel2 := context.WithTimeout(ctx, 2*time.Second)
-	pml, err2 := mc.MetricsV1beta1().PodMetricses(ns).List(reqCtx2, metav1.ListOptions{})
-	cancel2()
-	if err2 != nil {
-		if !apierrors.IsForbidden(err2) && ctx.Err() == nil {
-			mp.client.MarkMetricsUnavailable(60 * time.Second)
-		}
-	} else {
-		mp.client.MarkMetricsAvailable()
-		next := make(map[string]k8s.PodMetric, len(pml.Items))
-		for _, pm := range pml.Items {
-			var cpuM, memB int64
-			for _, cont := range pm.Containers {
-				cpuM += cont.Usage.Cpu().MilliValue()
-				memB += cont.Usage.Memory().Value()
+	if !skipPod && !mp.client.ShouldSkipMetrics() {
+		reqCtx2, cancel2 := context.WithTimeout(ctx, 2*time.Second)
+		pml, err2 := mc.MetricsV1beta1().PodMetricses(ns).List(reqCtx2, metav1.ListOptions{})
+		cancel2()
+		if err2 != nil {
+			if apierrors.IsForbidden(err2) {
+				mp.mu.Lock()
+				mp.podDeniedUntil = time.Now().Add(60 * time.Second)
+				mp.mu.Unlock()
+			} else if ctx.Err() == nil {
+				mp.client.MarkMetricsUnavailable(60 * time.Second)
 			}
-			next[pm.Namespace+"/"+pm.Name] = k8s.PodMetric{
-				CPUMilli:  cpuM,
-				MemBytes:  memB,
-				Available: true,
+		} else {
+			mp.client.MarkMetricsAvailable()
+			next := make(map[string]k8s.PodMetric, len(pml.Items))
+			for _, pm := range pml.Items {
+				var cpuM, memB int64
+				for _, cont := range pm.Containers {
+					cpuM += cont.Usage.Cpu().MilliValue()
+					memB += cont.Usage.Memory().Value()
+				}
+				next[pm.Namespace+"/"+pm.Name] = k8s.PodMetric{
+					CPUMilli:  cpuM,
+					MemBytes:  memB,
+					Available: true,
+				}
 			}
+			mp.mu.Lock()
+			mp.podMetrics = next
+			mp.hasMetrics = true
+			mp.podDeniedUntil = time.Time{}
+			mp.mu.Unlock()
+			updated = true
 		}
-		mp.mu.Lock()
-		mp.podMetrics = next
-		mp.mu.Unlock()
-		updated = true
 	}
 
 	if updated && mp.onUpdate != nil {

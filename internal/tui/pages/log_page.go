@@ -217,6 +217,28 @@ func (lp *LogPage) AttachStream(cancel context.CancelFunc, ch <-chan k8s.LogLine
 	return lp.streamID
 }
 
+func (lp *LogPage) BeginPendingStream() int {
+	lp.Stop()
+	lp.ring.Clear()
+	lp.filteredIdx = nil
+	lp.matchIdxList = nil
+	lp.matchIdx = -1
+	lp.scrollEntry = 0
+	lp.streamID++
+	return lp.streamID
+}
+
+func (lp *LogPage) BindAggregatorStream(streamID int, cancel context.CancelFunc, ch <-chan logstream.LogEntry, agg logstream.Aggregator) bool {
+	if lp.streamID != streamID {
+		return false
+	}
+	lp.cancel = cancel
+	lp.streamCh = nil
+	lp.entryCh = ch
+	lp.aggregator = agg
+	return true
+}
+
 func (lp *LogPage) AttachAggregatorStream(cancel context.CancelFunc, ch <-chan logstream.LogEntry, agg logstream.Aggregator) int {
 	lp.Stop()
 	lp.ring.Clear()

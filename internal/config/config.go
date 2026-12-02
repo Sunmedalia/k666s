@@ -1,6 +1,8 @@
 package config
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,17 +104,34 @@ func Load(configPath string, skinOverride string) (*Config, *Theme, *PluginRegis
 	}
 	if cfg.Views == nil {
 		cfg.Views = make(map[string]ViewColumnConfig)
+	} else {
+		// Normalize config.yaml views keys to lowercase so ViewFor() always matches.
+		norm := make(map[string]ViewColumnConfig, len(cfg.Views))
+		for k, v := range cfg.Views {
+			if lk := strings.ToLower(strings.TrimSpace(k)); lk != "" {
+				norm[lk] = v
+			}
+		}
+		cfg.Views = norm
 	}
+
+	var loadErrs []error
 
 	// Optional views.yaml overlay
 	viewsPath := filepath.Join(cfg.ConfigDir, "views.yaml")
 	if data, err := os.ReadFile(viewsPath); err == nil {
 		var vf viewsFile
-		if yerr := yaml.Unmarshal(data, &vf); yerr == nil {
+		if yerr := yaml.Unmarshal(data, &vf); yerr != nil {
+			loadErrs = append(loadErrs, fmt.Errorf("views.yaml: %w", yerr))
+		} else {
 			for k, v := range vf.Views {
-				cfg.Views[strings.ToLower(strings.TrimSpace(k))] = v
+				if lk := strings.ToLower(strings.TrimSpace(k)); lk != "" {
+					cfg.Views[lk] = v
+				}
 			}
 		}
+	} else if !os.IsNotExist(err) {
+		loadErrs = append(loadErrs, fmt.Errorf("views.yaml: %w", err))
 	}
 
 	activeSkin := cfg.Skin
@@ -122,17 +141,19 @@ func Load(configPath string, skinOverride string) (*Config, *Theme, *PluginRegis
 	}
 	theme, err := LoadTheme(cfg.ConfigDir, activeSkin)
 	if err != nil {
-		// Fall back gracefully to default theme while returning load error only on malformed YAML.
+		// Fall back gracefully to default theme while surfacing load error.
 		theme = DefaultTheme()
+		loadErrs = append(loadErrs, fmt.Errorf("skin %q: %w", activeSkin, err))
 	}
 
 	pluginsPath := filepath.Join(cfg.ConfigDir, "plugins.yaml")
 	plugins, perr := LoadPlugins(pluginsPath)
 	if perr != nil {
 		plugins = NewPluginRegistry(nil)
+		loadErrs = append(loadErrs, fmt.Errorf("plugins.yaml: %w", perr))
 	}
 
-	return cfg, theme, plugins, err
+	return cfg, theme, plugins, errors.Join(loadErrs...)
 }
 
 // ViewFor returns optional column/sort customization for a ResourceKind or GVR string.

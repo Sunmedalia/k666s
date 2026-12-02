@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -12,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sdisc "k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
+	"k8s.io/client-go/rest"
 	"k666s/internal/k8s"
 )
 
@@ -76,6 +78,7 @@ type ClusterRegistry struct {
 	client *k8s.Client
 
 	mu        sync.RWMutex
+	gen       uint64
 	cached    k8sdisc.CachedDiscoveryInterface
 	byGVR     map[schema.GroupVersionResource]*ResourceMeta
 	byBuiltin map[k8s.ResourceKind]*ResourceMeta
@@ -100,6 +103,7 @@ func NewRegistry(client *k8s.Client) *ClusterRegistry {
 func (r *ClusterRegistry) Invalidate() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.gen++
 	r.cached = nil
 	r.byGVR = make(map[schema.GroupVersionResource]*ResourceMeta)
 	r.byBuiltin = make(map[k8s.ResourceKind]*ResourceMeta)
@@ -109,26 +113,47 @@ func (r *ClusterRegistry) Invalidate() {
 	r.seedBuiltinsLocked()
 }
 
-// Refresh queries ServerPreferredResources() and (when RBAC permits) reads
-// apiextensions.k8s.io/v1 CRDs via dynamicClient to populate additionalPrinterColumns.
+// Refresh queries ServerPreferredResources() with a bounded HTTP timeout (avoiding hangs
+// when restCfg.Timeout == 0) and reads apiextensions.k8s.io/v1 CRDs via dynamicClient.
 func (r *ClusterRegistry) Refresh(ctx context.Context) error {
 	if r.client == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	dc := r.client.DiscoveryClient()
 	if dc == nil {
 		return nil
 	}
-
-	r.mu.Lock()
-	if r.cached == nil {
-		r.cached = memory.NewMemCacheClient(dc)
+	// Build a timeout-bounded discovery client from a copied rest.Config so ServerPreferredResources()
+	// (which does not accept context.Context) can never hang indefinitely when restCfg.Timeout == 0.
+	if rc := r.client.RestConfig(); rc != nil {
+		discCfg := rest.CopyConfig(rc)
+		timeout := 10 * time.Second
+		if dl, ok := ctx.Deadline(); ok {
+			if rem := time.Until(dl); rem > 0 && rem < timeout {
+				timeout = rem
+			}
+		}
+		discCfg.Timeout = timeout
+		if boundedDC, derr := k8sdisc.NewDiscoveryClientForConfig(discCfg); derr == nil {
+			dc = boundedDC
+		}
 	}
-	cachedDC := r.cached
+
+	curCtx := r.client.CurrentContext()
+	r.mu.Lock()
+	gen := r.gen
+	cachedDC := memory.NewMemCacheClient(dc)
+	r.cached = cachedDC
 	r.mu.Unlock()
 
 	cachedDC.Invalidate()
 	apiLists, err := cachedDC.ServerPreferredResources()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil && len(apiLists) == 0 && !k8sdisc.IsGroupDiscoveryFailedError(err) {
 		return err
 	}
@@ -138,6 +163,10 @@ func (r *ClusterRegistry) Refresh(ctx context.Context) error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Guard against stale cross-cluster refresh overwriting a newer context's discovery cache.
+	if ctx.Err() != nil || r.gen != gen || r.client.CurrentContext() != curCtx {
+		return ctx.Err()
+	}
 
 	// Rebuild index starting from built-ins so canonical views always remain reachable.
 	r.byGVR = make(map[schema.GroupVersionResource]*ResourceMeta)
@@ -308,7 +337,7 @@ func parseCRDUnstructured(u *unstructured.Unstructured) (*ResourceMeta, bool) {
 		vName, _ := vm["name"].(string)
 		served, _ := vm["served"].(bool)
 		storage, _ := vm["storage"].(bool)
-		if !served && chosenVersion != "" {
+		if vName == "" || !served {
 			continue
 		}
 		if chosenVersion == "" || storage {

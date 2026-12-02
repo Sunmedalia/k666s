@@ -3,12 +3,17 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 	"k666s/internal/k8s"
 )
+
+var pluginANSIRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 
 // PluginSpec defines an external command plugin loaded from plugins.yaml.
 // Security invariants:
@@ -69,22 +74,33 @@ type PluginContext struct {
 	GVR       string
 }
 
-// ExpandArgs substitutes $CONTEXT, $NAMESPACE, $NAME, $CONTAINER, $KIND, and $GVR
-// into each argument element cleanly without shell interpolation.
+// ExpandArgs substitutes $CONTEXT, $NAMESPACE, $NAME, $POD, $CONTAINER, $KIND, and $GVR
+// into each argument element cleanly for direct (non-shell) binary invocations.
 func ExpandArgs(args []string, pctx PluginContext) []string {
+	clean := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if r == 0 || r == '\r' || r == '\n' {
+				return -1
+			}
+			return r
+		}, s)
+	}
+	podVal := clean(pctx.Name)
 	repl := strings.NewReplacer(
-		"$CONTEXT", pctx.Context,
-		"${CONTEXT}", pctx.Context,
-		"$NAMESPACE", pctx.Namespace,
-		"${NAMESPACE}", pctx.Namespace,
-		"$NAME", pctx.Name,
-		"${NAME}", pctx.Name,
-		"$CONTAINER", pctx.Container,
-		"${CONTAINER}", pctx.Container,
-		"$KIND", pctx.Kind,
-		"${KIND}", pctx.Kind,
-		"$GVR", pctx.GVR,
-		"${GVR}", pctx.GVR,
+		"$CONTEXT", clean(pctx.Context),
+		"${CONTEXT}", clean(pctx.Context),
+		"$NAMESPACE", clean(pctx.Namespace),
+		"${NAMESPACE}", clean(pctx.Namespace),
+		"$NAME", clean(pctx.Name),
+		"${NAME}", clean(pctx.Name),
+		"$POD", podVal,
+		"${POD}", podVal,
+		"$CONTAINER", clean(pctx.Container),
+		"${CONTAINER}", clean(pctx.Container),
+		"$KIND", clean(pctx.Kind),
+		"${KIND}", clean(pctx.Kind),
+		"$GVR", clean(pctx.GVR),
+		"${GVR}", clean(pctx.GVR),
 	)
 	out := make([]string, len(args))
 	for i, a := range args {
@@ -93,15 +109,88 @@ func ExpandArgs(args []string, pctx PluginContext) []string {
 	return out
 }
 
-// CommandPreview formats the expanded command line for confirmation modals.
+// PluginEnv builds process environment variables matching k9s plugin conventions so shell-based
+// plugins (e.g. `sh -c 'kubectl ... "$NAME"'`) expand values safely via the environment without
+// raw string interpolation into shell syntax.
+func PluginEnv(pctx PluginContext) []string {
+	clean := func(s string) string {
+		return strings.ReplaceAll(s, "\x00", "")
+	}
+	return []string{
+		"CONTEXT=" + clean(pctx.Context),
+		"NAMESPACE=" + clean(pctx.Namespace),
+		"NAME=" + clean(pctx.Name),
+		"POD=" + clean(pctx.Name),
+		"CONTAINER=" + clean(pctx.Container),
+		"KIND=" + clean(pctx.Kind),
+		"GVR=" + clean(pctx.GVR),
+	}
+}
+
+func isShellInterpreter(command string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(command)))
+	switch base {
+	case "sh", "bash", "zsh", "ash", "dash", "ksh", "fish", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe":
+		return true
+	default:
+		return false
+	}
+}
+
+// PreparePluginExec prepares safe argv and environment variables for a plugin execution.
+// For shell interpreters (`sh -c`, `bash -c`, etc.), placeholder tokens inside `-c` scripts are
+// NOT string-spliced into argv (preventing shell metacharacter injection); instead the shell
+// reads CONTEXT/NAMESPACE/NAME/POD/CONTAINER/KIND/GVR safely from the process environment.
+func PreparePluginExec(spec PluginSpec, pctx PluginContext) (args []string, env []string) {
+	env = PluginEnv(pctx)
+	if !isShellInterpreter(spec.Command) {
+		return ExpandArgs(spec.Args, pctx), env
+	}
+	out := make([]string, len(spec.Args))
+	skipNext := false
+	for i, a := range spec.Args {
+		if skipNext {
+			out[i] = a
+			skipNext = false
+			continue
+		}
+		low := strings.ToLower(strings.TrimSpace(a))
+		if low == "-c" || low == "/c" || low == "-command" {
+			out[i] = a
+			skipNext = true
+			continue
+		}
+		out[i] = ExpandArgs([]string{a}, pctx)[0]
+	}
+	return out, env
+}
+
+// CommandPreview formats the expanded command line for confirmation modals,
+// stripping ANSI escape codes and control characters to prevent terminal spoofing.
 func CommandPreview(command string, expandedArgs []string) string {
+	sanitize := func(s string) string {
+		s = pluginANSIRe.ReplaceAllString(s, "")
+		var b strings.Builder
+		b.Grow(len(s))
+		for _, r := range s {
+			if r < 0x20 || r == 0x7f {
+				if r == '\t' || r == '\n' || r == '\r' {
+					b.WriteByte(' ')
+				}
+				continue
+			}
+			b.WriteRune(r)
+		}
+		return b.String()
+	}
 	parts := make([]string, 0, len(expandedArgs)+1)
-	parts = append(parts, command)
+	parts = append(parts, sanitize(command))
 	for _, a := range expandedArgs {
-		if strings.ContainsAny(a, " \t\n") {
-			parts = append(parts, fmt.Sprintf("%q", a))
+		sa := sanitize(a)
+		if strings.ContainsAny(sa, " \t\n\"'") {
+			parts = append(parts, fmt.Sprintf("%q", sa))
 		} else {
-			parts = append(parts, a)
+			parts = append(parts, sa)
 		}
 	}
 	return strings.Join(parts, " ")
@@ -130,12 +219,20 @@ func NewPluginRegistry(specs []PluginSpec) *PluginRegistry {
 }
 
 // LoadPlugins reads plugins.yaml; missing file returns an empty registry cleanly.
+// Refuses group- or world-writable plugin definitions on Unix to prevent tampering.
 func LoadPlugins(path string) (*PluginRegistry, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
 			return NewPluginRegistry(nil), nil
 		}
+		return NewPluginRegistry(nil), statErr
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o022 != 0 {
+		return NewPluginRegistry(nil), fmt.Errorf("refusing to load group/world-writable plugins file %q (mode %04o; run chmod 600)", path, info.Mode().Perm())
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
 		return NewPluginRegistry(nil), err
 	}
 	var pf pluginsFile
@@ -170,11 +267,12 @@ func (r *PluginRegistry) ForScope(kind, gvr string, readOnly bool) []PluginSpec 
 }
 
 // MatchKey checks whether keyStr triggers a plugin for the given scope.
-// If a write plugin matches while readOnly is true, returns (nil, k8s.ErrReadOnly).
+// If only write plugins match while readOnly is true, returns (nil, k8s.ErrReadOnly).
 func (r *PluginRegistry) MatchKey(keyStr, kind, gvr string, readOnly bool) (*PluginSpec, error) {
 	if r == nil || len(r.plugins) == 0 || keyStr == "" {
 		return nil, nil
 	}
+	blockedWrite := false
 	for i := range r.plugins {
 		p := r.plugins[i]
 		if p.NormalizedKey() != keyStr {
@@ -184,9 +282,13 @@ func (r *PluginRegistry) MatchKey(keyStr, kind, gvr string, readOnly bool) (*Plu
 			continue
 		}
 		if readOnly && !p.ReadOnly {
-			return nil, k8s.ErrReadOnly
+			blockedWrite = true
+			continue
 		}
 		return &p, nil
+	}
+	if blockedWrite {
+		return nil, k8s.ErrReadOnly
 	}
 	return nil, nil
 }

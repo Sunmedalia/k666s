@@ -720,13 +720,13 @@ func (tp *TablePage) tryTriggerPlugin(keyStr string) tea.Cmd {
 		}
 	} else {
 		for _, a := range spec.Args {
-			if strings.Contains(a, "$NAME") || strings.Contains(a, "${NAME}") {
+			if strings.Contains(a, "$NAME") || strings.Contains(a, "${NAME}") || strings.Contains(a, "$POD") || strings.Contains(a, "${POD}") {
 				return toastCmd(tp.ctx, "Select a resource before running plugin "+spec.Name, true)
 			}
 		}
 	}
 
-	expanded := config.ExpandArgs(spec.Args, pctx)
+	expanded, env := config.PreparePluginExec(*spec, pctx)
 	if spec.ShouldConfirm() {
 		specCopy := *spec
 		return appctx.EmitCmd(tp.ctx, appctx.OpenConfirmModalMsg{
@@ -738,6 +738,7 @@ func (tp *TablePage) tryTriggerPlugin(keyStr string) tea.Cmd {
 				Name:       pctx.Name,
 				PluginSpec: &specCopy,
 				PluginArgs: expanded,
+				PluginEnv:  env,
 				Message:    fmt.Sprintf("Execute external plugin %q?\n\nCommand:\n  %s", spec.Name, config.CommandPreview(spec.Command, expanded)),
 			},
 		})
@@ -745,6 +746,7 @@ func (tp *TablePage) tryTriggerPlugin(keyStr string) tea.Cmd {
 	return appctx.EmitCmd(tp.ctx, appctx.TriggerPluginMsg{
 		Spec:         *spec,
 		ExpandedArgs: expanded,
+		PluginEnv:    env,
 	})
 }
 
