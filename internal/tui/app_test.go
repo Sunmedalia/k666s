@@ -1040,6 +1040,24 @@ func TestHealthWorkspaceFourTabsFiltersProfileAndModals(t *testing.T) {
 		t.Fatalf("expected modalHealthExplain on 'X', got %v", app.modal.kind)
 	}
 	assertNoCJK(t, app.View())
+	// Verify async healthExplainLoadedMsg populates explanation cleanly without CJK
+	selF := app.health.selected()
+	app.Update(healthExplainLoadedMsg{
+		ruleID:   selF.RuleID,
+		targetID: selF.TargetID(),
+		exp: &diag.AIExplanation{
+			Summary:    "Simulated anonymized explanation summary.",
+			Steps:      []string{"Inspect pod events", "Check limits"},
+			Provider:   "ollama",
+			Model:      "qwen2.5:14b",
+			Anonymized: true,
+		},
+	})
+	expView := app.View()
+	assertNoCJK(t, expView)
+	if !strings.Contains(expView, "Simulated anonymized explanation") || !strings.Contains(expView, "Inspect pod events") {
+		t.Errorf("modalHealthExplain did not render async explanation payload")
+	}
 	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
 	// Compact window (80x24) renders cleanly without panic or CJK

@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"k666s/internal/diag"
+	"k666s/internal/diag/explain"
 	diagfmt "k666s/internal/diag/format"
 	"k666s/internal/k8s"
 )
@@ -213,6 +214,22 @@ func runDoctorCommand(cmd *cobra.Command, f *doctorFlags, kubeconfig, ctxName, n
 	rep := diag.RunMultiCluster(ctx, mc, namespace, f.fast, perTimeout, eng, opts...)
 	rep.ConfigPath = cfgPath
 
+	// Optional anonymized AI root-cause explanation (strictly opt-in; zero outbound requests by default)
+	expCfg := resolveExplainConfig(cmd, cfg, f)
+	if f.explainDryRun {
+		_, err := io.WriteString(outW, explain.RenderDryRun(rep.Findings, expCfg.Anonymize, expCfg.MaxFindings))
+		return err
+	}
+	if expCfg.Enabled {
+		expWarns, expErr := explain.EnrichReport(ctx, rep, expCfg)
+		if expErr != nil {
+			rep.Warnings = append(rep.Warnings, "AI explain disabled: "+expErr.Error())
+		}
+		if len(expWarns) > 0 {
+			rep.Warnings = append(rep.Warnings, expWarns...)
+		}
+	}
+
 	// Render report to file or stdout
 	fmtOpts := diagfmt.FormatOptions{
 		ShowSuppressed: f.showSuppressed,
@@ -267,6 +284,42 @@ func inferFormatFromPath(path string) string {
 	default:
 		return ""
 	}
+}
+
+func resolveExplainConfig(cmd *cobra.Command, cfg *diag.DiagConfig, f *doctorFlags) explain.Config {
+	anon := true
+	if cfg != nil {
+		anon = cfg.ExplainAnonymize()
+	}
+	if cmd.Flags().Changed("anonymize") {
+		anon = f.anonymize
+	}
+	var ec diag.ExplainConfig
+	if cfg != nil {
+		ec = cfg.Explain
+	}
+	out := explain.ConfigFromDiag(ec, anon)
+	if cmd.Flags().Changed("explain") {
+		out.Enabled = f.explain
+	}
+	if strings.TrimSpace(f.explainProvider) != "" {
+		out.Provider = strings.TrimSpace(f.explainProvider)
+	}
+	if strings.TrimSpace(f.explainEndpoint) != "" {
+		out.Endpoint = strings.TrimSpace(f.explainEndpoint)
+	}
+	if strings.TrimSpace(f.explainModel) != "" {
+		out.Model = strings.TrimSpace(f.explainModel)
+	}
+	if strings.TrimSpace(f.explainAPIEnv) != "" {
+		out.APIKeyEnv = strings.TrimSpace(f.explainAPIEnv)
+		out.APIKey = ""
+	}
+	if cmd.Flags().Changed("explain-max") && f.explainMax > 0 {
+		out.MaxFindings = f.explainMax
+	}
+	out.DryRun = f.explainDryRun
+	return out
 }
 
 func printRulesList(w io.Writer, rules []diag.RuleMeta) error {

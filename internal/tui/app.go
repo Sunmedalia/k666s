@@ -14,6 +14,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"k666s/internal/diag"
+	"k666s/internal/diag/explain"
 	diagfmt "k666s/internal/diag/format"
 	"k666s/internal/format"
 	"k666s/internal/ir"
@@ -51,6 +52,13 @@ type diagSnapshotLoadedMsg struct {
 	seq      uint64
 	diagSnap *k8s.DiagSnapshot
 	report   *diag.Report
+	err      error
+}
+
+type healthExplainLoadedMsg struct {
+	ruleID   string
+	targetID string
+	exp      *diag.AIExplanation
 	err      error
 }
 
@@ -717,6 +725,31 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.report = msg.report
 		a.health.setReport(msg.report)
 		a.lastRefresh = time.Now()
+		return a, nil
+
+	case healthExplainLoadedMsg:
+		if msg.err != nil {
+			if a.modal.kind == modalHealthExplain {
+				a.modal.healthExplaining = false
+				a.modal.healthExplainErr = msg.err.Error()
+			} else {
+				a.setToast("AI Explain failed: "+msg.err.Error(), true)
+			}
+			return a, nil
+		}
+		if a.report != nil && msg.exp != nil {
+			for i := range a.report.Findings {
+				if a.report.Findings[i].RuleID == msg.ruleID && a.report.Findings[i].TargetID() == msg.targetID {
+					a.report.Findings[i].Explanation = msg.exp
+				}
+			}
+			a.health.setReport(a.report)
+		}
+		if a.modal.kind == modalHealthExplain && msg.exp != nil {
+			a.modal.healthExplaining = false
+			a.modal.healthExplainErr = ""
+			a.modal.healthExplainOut = formatExplanationForModal(msg.exp)
+		}
 		return a, nil
 
 	case listLoadedMsg:
@@ -1717,17 +1750,60 @@ func (a *App) triggerHealthExplain() (tea.Model, tea.Cmd) {
 		a.setToast("Select a finding to explain", true)
 		return a, nil
 	}
-	if a.diagConfig == nil || !a.diagConfig.Explain.Enabled || strings.TrimSpace(a.diagConfig.Explain.Endpoint) == "" {
+	if f.Explanation != nil && f.Explanation.Summary != "" {
+		a.modal.openHealthExplain(f, false, formatExplanationForModal(f.Explanation), "")
+		return a, nil
+	}
+	if a.diagConfig == nil || !a.diagConfig.Explain.Enabled {
 		a.modal.openHealthExplain(f, false, "",
 			"AI Root-Cause Explain is disabled by default (zero external requests). "+
 				"To enable, configure explain.enabled=true, explain.endpoint, and explain.model in .k666s-diag.yaml, "+
-				"or run: k666s doctor --explain --explain-dry-run")
+				"or preview anonymized prompts with: k666s doctor --explain --explain-dry-run")
 		return a, nil
 	}
-	a.modal.openHealthExplain(f, false, "",
-		"AI Explain provider endpoint is configured ("+a.diagConfig.Explain.Endpoint+"). "+
-			"Run 'k666s doctor --explain' or upgrade explain hook.")
-	return a, nil
+	expCfg := explain.ConfigFromDiag(a.diagConfig.Explain, a.diagConfig.ExplainAnonymize())
+	explainer, err := explain.NewExplainer(expCfg)
+	if err != nil {
+		a.modal.openHealthExplain(f, false, "", "AI Explain configuration error: "+err.Error())
+		return a, nil
+	}
+	findingCopy := *f
+	a.modal.openHealthExplain(f, true, "", "")
+	return a, func() tea.Msg {
+		timeout := expCfg.Timeout
+		if timeout <= 0 {
+			timeout = 25 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		res, err := explainer.Explain(ctx, findingCopy)
+		return healthExplainLoadedMsg{
+			ruleID:   findingCopy.RuleID,
+			targetID: findingCopy.TargetID(),
+			exp:      res,
+			err:      err,
+		}
+	}
+}
+
+func formatExplanationForModal(exp *diag.AIExplanation) string {
+	if exp == nil {
+		return ""
+	}
+	var b strings.Builder
+	meta := fmt.Sprintf("Provider: %s | Model: %s | Anonymized: %v", exp.Provider, exp.Model, exp.Anonymized)
+	if exp.Cached {
+		meta += " (cached)"
+	}
+	b.WriteString(meta + "\n\n")
+	b.WriteString("Summary:\n" + exp.Summary + "\n")
+	if len(exp.Steps) > 0 {
+		b.WriteString("\nRecommended Steps:\n")
+		for i, st := range exp.Steps {
+			b.WriteString(fmt.Sprintf("%d. %s\n", i+1, st))
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func (a *App) handleIRViewKey(msg tea.KeyMsg, paneH int) (tea.Model, tea.Cmd) {
