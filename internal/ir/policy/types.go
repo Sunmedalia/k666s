@@ -6,6 +6,7 @@ import (
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k666s/internal/k8s"
+	"k666s/internal/rbac"
 )
 
 // APIVersionV1Alpha1 is the canonical schema version for k666s IR policy manifests.
@@ -210,7 +211,10 @@ type EvalOutput struct {
 // EvalContext caches pre-indexed snapshot metadata shared across all rules during a single snapshot pass.
 type EvalContext struct {
 	Cluster            string
+	RBACIndex          *rbac.IndexedRBAC
+	RBACWhitelist      *rbac.Whitelist
 	HighPrivSAs        map[string]string // "ns/sa" -> reason
+	GroupHighPriv      map[string]string // implicit SA group -> reason
 	SAAutoMount        map[string]bool   // "ns/sa" -> automount value
 	RoleMap            map[string]rbacv1.Role
 	ClusterRoleMap     map[string]rbacv1.ClusterRole

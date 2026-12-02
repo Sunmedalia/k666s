@@ -10,6 +10,7 @@ import (
 
 	"k666s/internal/ir/policy"
 	"k666s/internal/k8s"
+	"k666s/internal/rbac"
 )
 
 // Severity ranks Incident Response findings from Critical to Info.
@@ -323,7 +324,7 @@ type ClusterStatus struct {
 	Error         string `json:"error,omitempty"`
 }
 
-// MultiIRReport aggregates all control-plane findings, compliance scores, timeline events, node risks, and runtime hunts.
+// MultiIRReport aggregates all control-plane findings, compliance scores, timeline events, node risks, RBAC attack paths, and runtime hunts.
 type MultiIRReport struct {
 	GeneratedAt     time.Time               `json:"generatedAt"`
 	Namespace       string                  `json:"namespace"`
@@ -336,6 +337,8 @@ type MultiIRReport struct {
 	NodeRisks       []NodeRisk              `json:"nodeRisks"`
 	QuarantinedPods []QuarantinedPod        `json:"quarantinedPods"`
 	RuntimeResults  []RuntimeTargetResult   `json:"runtimeResults,omitempty"`
+	AttackPaths     []*rbac.AttackPath      `json:"attackPaths,omitempty"`
+	PodBlastRadius  map[string]string       `json:"podBlastRadius,omitempty"` // "ns/pod" or "cluster/ns/pod" -> concise blast radius summary
 	Warnings        []string                `json:"warnings,omitempty"`
 	CriticalCount   int                     `json:"criticalCount"`
 	HighCount       int                     `json:"highCount"`

@@ -10,6 +10,7 @@ bin/
 k666s-logs-*.txt
 k666s-ir-report-*.md
 k666s-ir-report-*.json
+k666s-diag-report-*
 ir-evidence/
 
 # Local kubeconfigs

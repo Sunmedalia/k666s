@@ -154,6 +154,26 @@ func (c *Client) SetNodeUnschedulable(ctx context.Context, nodeName string, unsc
 	return err
 }
 
+// DeleteDynamic deletes any Kubernetes resource (including arbitrary CRDs) via dynamicClient.
+func (c *Client) DeleteDynamic(ctx context.Context, gvr schema.GroupVersionResource, namespaced bool, namespace, name string, force bool) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
+	dyn := c.DynamicClient()
+	if dyn == nil {
+		return fmt.Errorf("dynamic client unavailable")
+	}
+	opts := metav1.DeleteOptions{}
+	if force {
+		zero := int64(0)
+		opts.GracePeriodSeconds = &zero
+	}
+	if namespaced {
+		return dyn.Resource(gvr).Namespace(namespace).Delete(ctx, name, opts)
+	}
+	return dyn.Resource(gvr).Delete(ctx, name, opts)
+}
+
 // ApplyYAML updates an edited YAML manifest back into the cluster using the dynamic client.
 func (c *Client) ApplyYAML(ctx context.Context, kind ResourceKind, namespace, name string, yamlText string) error {
 	if c.readOnly {
@@ -163,7 +183,18 @@ func (c *Client) ApplyYAML(ctx context.Context, kind ResourceKind, namespace, na
 	if !ok {
 		return fmt.Errorf("YAML edit is not supported for %s", kind)
 	}
+	return c.ApplyYAMLDynamic(ctx, gvr, namespaced, namespace, name, yamlText)
+}
 
+// ApplyYAMLDynamic updates an edited YAML manifest for any GVR (built-in or CRD).
+func (c *Client) ApplyYAMLDynamic(ctx context.Context, gvr schema.GroupVersionResource, namespaced bool, namespace, name, yamlText string) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
+	dyn := c.DynamicClient()
+	if dyn == nil {
+		return fmt.Errorf("dynamic client unavailable")
+	}
 	jsonBytes, err := yaml.YAMLToJSON([]byte(yamlText))
 	if err != nil {
 		return fmt.Errorf("YAML parse error: %w", err)
@@ -175,7 +206,6 @@ func (c *Client) ApplyYAML(ctx context.Context, kind ResourceKind, namespace, na
 	// Strip status so API server doesn't reject status mutations
 	delete(obj.Object, "status")
 
-	dyn := c.DynamicClient()
 	var resClient interface {
 		Get(context.Context, string, metav1.GetOptions, ...string) (*unstructured.Unstructured, error)
 		Update(context.Context, *unstructured.Unstructured, metav1.UpdateOptions, ...string) (*unstructured.Unstructured, error)
@@ -202,7 +232,8 @@ func (c *Client) ApplyYAML(ctx context.Context, kind ResourceKind, namespace, na
 	return nil
 }
 
-func resourceKindToGVR(kind ResourceKind) (schema.GroupVersionResource, bool, bool) {
+// ResourceKindToGVR maps a built-in ResourceKind to its GroupVersionResource and namespaced flag.
+func ResourceKindToGVR(kind ResourceKind) (schema.GroupVersionResource, bool, bool) {
 	switch kind {
 	case KindPods:
 		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}, true, true
@@ -220,6 +251,8 @@ func resourceKindToGVR(kind ResourceKind) (schema.GroupVersionResource, bool, bo
 		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "services"}, true, true
 	case KindIngresses:
 		return schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"}, true, true
+	case KindEndpoints:
+		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "endpoints"}, true, true
 	case KindNetworkPolicies:
 		return schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}, true, true
 	case KindConfigMaps:
@@ -236,6 +269,8 @@ func resourceKindToGVR(kind ResourceKind) (schema.GroupVersionResource, bool, bo
 		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "nodes"}, false, true
 	case KindNamespaces:
 		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "namespaces"}, false, true
+	case KindEvents:
+		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "events"}, true, true
 	case KindServiceAccounts:
 		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "serviceaccounts"}, true, true
 	case KindRoles:
@@ -249,4 +284,11 @@ func resourceKindToGVR(kind ResourceKind) (schema.GroupVersionResource, bool, bo
 	default:
 		return schema.GroupVersionResource{}, false, false
 	}
+}
+
+func resourceKindToGVR(kind ResourceKind) (schema.GroupVersionResource, bool, bool) {
+	if kind == KindEvents || kind == KindEndpoints {
+		return schema.GroupVersionResource{}, false, false
+	}
+	return ResourceKindToGVR(kind)
 }

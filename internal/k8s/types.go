@@ -6,10 +6,15 @@ import (
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 // ErrReadOnly is returned when a mutating operation is attempted in read-only mode.
@@ -22,6 +27,7 @@ const (
 	KindOverview        ResourceKind = "overview"
 	KindHealth          ResourceKind = "health"
 	KindIR              ResourceKind = "ir"
+	KindRBACAudit       ResourceKind = "rbac-audit"
 	KindPods            ResourceKind = "pods"
 	KindDeployments     ResourceKind = "deployments"
 	KindStatefulSets    ResourceKind = "statefulsets"
@@ -45,6 +51,10 @@ const (
 	KindClusterRoles        ResourceKind = "clusterroles"
 	KindRoleBindings        ResourceKind = "rolebindings"
 	KindClusterRoleBindings ResourceKind = "clusterrolebindings"
+	KindHPAs                ResourceKind = "hpas"
+	KindPDBs                ResourceKind = "pdbs"
+	KindResourceQuotas      ResourceKind = "resourcequotas"
+	KindLimitRanges         ResourceKind = "limitranges"
 	KindMutatingWebhooks    ResourceKind = "mutatingwebhooks"
 	KindValidatingWebhooks  ResourceKind = "validatingwebhooks"
 )
@@ -69,6 +79,8 @@ func (k ResourceKind) DisplayName() string {
 		return "Health Diagnostics"
 	case KindIR:
 		return "IR Hunt"
+	case KindRBACAudit:
+		return "RBAC Audit"
 	case KindPods:
 		return "Pods"
 	case KindDeployments:
@@ -115,6 +127,14 @@ func (k ResourceKind) DisplayName() string {
 		return "RoleBindings"
 	case KindClusterRoleBindings:
 		return "ClusterRoleBindings"
+	case KindHPAs:
+		return "HPAs"
+	case KindPDBs:
+		return "PDBs"
+	case KindResourceQuotas:
+		return "ResourceQuotas"
+	case KindLimitRanges:
+		return "LimitRanges"
 	case KindMutatingWebhooks:
 		return "MutatingWebhooks"
 	case KindValidatingWebhooks:
@@ -127,7 +147,7 @@ func (k ResourceKind) DisplayName() string {
 // SupportsLogs returns true if logs can be streamed for this resource kind.
 func (k ResourceKind) SupportsLogs() bool {
 	switch k {
-	case KindPods, KindDeployments, KindStatefulSets, KindDaemonSets:
+	case KindPods, KindDeployments, KindStatefulSets, KindDaemonSets, KindJobs, KindCronJobs, KindServices:
 		return true
 	default:
 		return false
@@ -161,9 +181,12 @@ type TableColumn struct {
 	Min    int
 }
 
-// ResourceItem is a normalized row for any Kubernetes resource table.
+// ResourceItem is a normalized row for any Kubernetes resource table (built-in or CRD).
 type ResourceItem struct {
 	Kind       ResourceKind
+	GVR        schema.GroupVersionResource
+	Namespaced bool
+	IsCRD      bool
 	Namespace  string
 	Name       string
 	Status     string
@@ -177,6 +200,8 @@ type ResourceItem struct {
 // ResourceList holds columns and rows for a resource view.
 type ResourceList struct {
 	Kind    ResourceKind
+	GVR     schema.GroupVersionResource
+	IsCRD   bool
 	Columns []TableColumn
 	Items   []ResourceItem
 }
@@ -220,6 +245,7 @@ type ContainerInfo struct {
 type ResourceRef struct {
 	Relation  string
 	Kind      ResourceKind
+	GVR       schema.GroupVersionResource
 	Namespace string
 	Name      string
 	Status    string
@@ -243,18 +269,22 @@ type PolicyRuleView struct {
 	ResourceNames string
 	Verbs         string
 	HighRisk      bool
+	RiskSeverity  string // "CRITICAL", "HIGH", "MEDIUM", "LOW", or ""
+	RuleIDs       string // e.g. "RBAC-008,RBAC-009"
 }
 
 // PermissionCheckResult holds the outcome of a SubjectAccessReview check.
 type PermissionCheckResult struct {
-	Subject   string
-	Namespace string
-	Verb      string
-	Resource  string
-	APIGroup  string
-	Allowed   bool
-	Denied    bool
-	Reason    string
+	Subject      string
+	Namespace    string
+	Verb         string
+	Resource     string
+	Subresource  string
+	ResourceName string
+	APIGroup     string
+	Allowed      bool
+	Denied       bool
+	Reason       string
 }
 
 // SATokenResult holds a newly requested short-lived ServiceAccount token.
@@ -265,9 +295,12 @@ type SATokenResult struct {
 	ExpiresAt time.Time
 }
 
-// ResourceDetail holds full structured inspection data for a single object.
+// ResourceDetail holds full structured inspection data for a single object (built-in or CRD).
 type ResourceDetail struct {
 	Kind          ResourceKind
+	GVR           schema.GroupVersionResource
+	Namespaced    bool
+	IsCRD         bool
 	Namespace     string
 	Name          string
 	Status        string
@@ -322,6 +355,15 @@ type ClusterSnapshot struct {
 	Warnings            []string
 }
 
+// SecretMetadata captures strictly non-sensitive metadata about a Secret (never Secret.Data).
+type SecretMetadata struct {
+	Namespace          string            `json:"namespace"`
+	Name               string            `json:"name"`
+	Type               string            `json:"type,omitempty"`
+	ServiceAccountName string            `json:"serviceAccountName,omitempty"`
+	Annotations        map[string]string `json:"annotations,omitempty"`
+}
+
 // IRSnapshot extends ClusterSnapshot with security- and persistence-relevant resources.
 type IRSnapshot struct {
 	*ClusterSnapshot
@@ -334,6 +376,7 @@ type IRSnapshot struct {
 	MutatingWebhooks            []admissionv1.MutatingWebhookConfiguration
 	ValidatingWebhooks          []admissionv1.ValidatingWebhookConfiguration
 	ValidatingAdmissionPolicies []admissionv1.ValidatingAdmissionPolicy
+	SecretMeta                  []SecretMetadata
 	Warnings                    []string
 }
 
@@ -382,4 +425,69 @@ type QuarantineResult struct {
 	CNIWarning            string            `json:"cniWarning,omitempty"`
 	Verified              bool              `json:"verified"`
 	QuarantinedAt         time.Time         `json:"quarantinedAt"`
+}
+
+// CollectionState records whether a diagnostic resource dataset was collected, forbidden, unsupported, or skipped.
+type CollectionState string
+
+const (
+	CollectionCollected    CollectionState = "collected"
+	CollectionForbidden    CollectionState = "forbidden"
+	CollectionNotSupported CollectionState = "not_supported"
+	CollectionSkipped      CollectionState = "skipped"
+	CollectionError        CollectionState = "error"
+)
+
+// ConfigMapSummary captures ConfigMap metadata and key names without retaining payload data.
+type ConfigMapSummary struct {
+	Namespace   string
+	Name        string
+	Labels      map[string]string
+	Annotations map[string]string
+	Keys        map[string]bool
+}
+
+// SecretSummary captures Secret metadata, key names, and optional TLS certificate expiry dates.
+// Plaintext Secret values are NEVER stored in SecretSummary.
+type SecretSummary struct {
+	Namespace        string
+	Name             string
+	Type             corev1.SecretType
+	Labels           map[string]string
+	Annotations      map[string]string
+	Keys             map[string]bool
+	HasTLSCert       bool
+	TLSCertNotBefore time.Time
+	TLSCertNotAfter  time.Time
+	TLSCertSubject   string
+	TLSCertParseErr  string
+}
+
+// DiagSnapshot extends ClusterSnapshot (Tier 1) with on-demand Tier 2 diagnostic resources.
+type DiagSnapshot struct {
+	*ClusterSnapshot
+	ClusterName        string
+	Tier2Loaded        bool
+	Tier2FetchedAt     time.Time
+	Namespaces         []corev1.Namespace
+	ReplicaSets        []appsv1.ReplicaSet
+	Jobs               []batchv1.Job
+	CronJobs           []batchv1.CronJob
+	Ingresses          []networkingv1.Ingress
+	IngressClasses     []networkingv1.IngressClass
+	NetworkPolicies    []networkingv1.NetworkPolicy
+	EndpointSlices     []discoveryv1.EndpointSlice
+	PVCs               []corev1.PersistentVolumeClaim
+	PVs                []corev1.PersistentVolume
+	StorageClasses     []storagev1.StorageClass
+	HPAs               []autoscalingv2.HorizontalPodAutoscaler
+	PDBs               []policyv1.PodDisruptionBudget
+	ResourceQuotas     []corev1.ResourceQuota
+	LimitRanges        []corev1.LimitRange
+	MutatingWebhooks   []admissionv1.MutatingWebhookConfiguration
+	ValidatingWebhooks []admissionv1.ValidatingWebhookConfiguration
+	ConfigMaps         []ConfigMapSummary
+	Secrets            []SecretSummary
+	CollectedResources map[string]CollectionState
+	DiagWarnings       []string
 }

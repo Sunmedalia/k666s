@@ -9,6 +9,8 @@ import (
 	"k666s/internal/ir"
 	"k666s/internal/ir/policy"
 	"k666s/internal/k8s"
+	"k666s/internal/tui/appctx"
+	"k666s/internal/tui/modals"
 )
 
 func TestIRComplianceScoreBarAndFilterCycleEnglishOnly(t *testing.T) {
@@ -16,8 +18,8 @@ func TestIRComplianceScoreBarAndFilterCycleEnglishOnly(t *testing.T) {
 	app.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'0'}})
 
-	app.Update(irScanLoadedMsg{
-		report: &ir.MultiIRReport{
+	app.Update(appctx.IRScanLoadedMsg{
+		Report: &ir.MultiIRReport{
 			GeneratedAt: time.Now(),
 			Namespace:   "all",
 			Clusters:    []ir.ClusterStatus{{Cluster: "prod-1", Nodes: 2, Pods: 10, Critical: 1, Low: 1}},
@@ -72,8 +74,8 @@ func TestIRComplianceScoreBarAndFilterCycleEnglishOnly(t *testing.T) {
 
 	// Cycle filter F -> CRIT+HIGH (only 1 finding visible)
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}})
-	if app.ir.findingFilterLabel() != "CRIT+HIGH" || len(app.ir.filteredFindings()) != 1 {
-		t.Fatalf("expected CRIT+HIGH filter with 1 finding, got mode=%s len=%d", app.ir.findingFilterLabel(), len(app.ir.filteredFindings()))
+	if app.ir.FindingFilterLabel() != "CRIT+HIGH" || len(app.ir.FilteredFindings()) != 1 {
+		t.Fatalf("expected CRIT+HIGH filter with 1 finding, got mode=%s len=%d", app.ir.FindingFilterLabel(), len(app.ir.FilteredFindings()))
 	}
 	assertNoCJK(t, app.View())
 
@@ -81,23 +83,31 @@ func TestIRComplianceScoreBarAndFilterCycleEnglishOnly(t *testing.T) {
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}}) // MITRE
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}}) // NSA
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}}) // CIS
-	if app.ir.findingFilterLabel() != "CIS" || len(app.ir.filteredFindings()) != 1 {
-		t.Fatalf("expected CIS filter with 1 finding, got mode=%s len=%d", app.ir.findingFilterLabel(), len(app.ir.filteredFindings()))
+	if app.ir.FindingFilterLabel() != "CIS" || len(app.ir.FilteredFindings()) != 1 {
+		t.Fatalf("expected CIS filter with 1 finding, got mode=%s len=%d", app.ir.FindingFilterLabel(), len(app.ir.FilteredFindings()))
 	}
 	assertNoCJK(t, app.View())
 
 	// Open Quarantine modal and toggle Detach Labels (d) & CNI Native Deny (c)
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}})
-	if app.modal.kind != modalConfirm || app.modal.confirm.actionType != "quarantine" {
-		t.Fatalf("expected quarantine confirm modal, got %v", app.modal.kind)
+	if app.modal.Kind() != modals.KindConfirm || app.modal.Confirm().ActionType != "quarantine" {
+		t.Fatalf("expected quarantine confirm modal, got %v", app.modal.Kind())
 	}
-	app.Update(quarantinePreviewMsg{
-		cluster: "prod-1", namespace: "app", podName: "priv-pod",
-		preview: &k8s.QuarantineResult{CNIType: "calico", ConflictingPolicies: []string{"allow-egress"}},
+	// Preview with wrong cluster MUST be ignored (cluster-scoped preview guard!)
+	app.Update(appctx.QuarantinePreviewMsg{
+		Cluster: "other-cluster", Namespace: "app", PodName: "priv-pod",
+		Preview: &k8s.QuarantineResult{CNIType: "wrong", ConflictingPolicies: []string{"wrong-policy"}},
+	})
+	if app.modal.Confirm().QuarPreviewWarning != "" {
+		t.Fatalf("expected mismatched cluster preview to be ignored, got %q", app.modal.Confirm().QuarPreviewWarning)
+	}
+	app.Update(appctx.QuarantinePreviewMsg{
+		Cluster: "prod-1", Namespace: "app", PodName: "priv-pod",
+		Preview: &k8s.QuarantineResult{CNIType: "calico", ConflictingPolicies: []string{"allow-egress"}},
 	})
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
-	if !app.modal.confirm.quarDetachLabels || !app.modal.confirm.quarCNINativeDeny {
+	if !app.modal.Confirm().QuarDetachLabels || !app.modal.Confirm().QuarCNINativeDeny {
 		t.Fatalf("expected quarantine modal toggles d & c enabled")
 	}
 	qv := app.View()
@@ -110,7 +120,7 @@ func TestIRComplianceScoreBarAndFilterCycleEnglishOnly(t *testing.T) {
 	// Open Live Hunt modal and toggle Ctrl+E distroless fallback, then Mode 2 + Ctrl+B eBPF mode
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'H'}})
 	app.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
-	if !app.modal.irEphemeralFallback {
+	if !app.modal.IREphemeralFallback() {
 		t.Fatalf("expected Ctrl+E to toggle irEphemeralFallback in Live Hunt modal")
 	}
 	hv := app.View()
@@ -121,7 +131,7 @@ func TestIRComplianceScoreBarAndFilterCycleEnglishOnly(t *testing.T) {
 	app.Update(tea.KeyMsg{Type: tea.KeyDown}) // Mode 1
 	app.Update(tea.KeyMsg{Type: tea.KeyDown}) // Mode 2 (Deep Node Probe)
 	app.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
-	if !app.modal.irNodeEBPF {
+	if !app.modal.IRNodeEBPF() {
 		t.Fatalf("expected Ctrl+B to toggle irNodeEBPF in Mode 2")
 	}
 	ebpfView := app.View()

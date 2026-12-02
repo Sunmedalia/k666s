@@ -13,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k666s/internal/k8s"
+	"k666s/internal/rbac"
 )
 
 // EvalOptions controls framework selection and suppressed finding visibility.
@@ -586,9 +587,14 @@ func toObjectMap(raw any) map[string]any {
 }
 
 func buildEvalContext(snap *k8s.IRSnapshot) *EvalContext {
+	rbacIdx := rbac.BuildIndex(rbac.InputFromIRSnapshot(snap))
+	rbacWL := rbac.DefaultWhitelist()
 	ctx := &EvalContext{
 		Cluster:            snap.ClusterName,
+		RBACIndex:          rbacIdx,
+		RBACWhitelist:      rbacWL,
 		HighPrivSAs:        make(map[string]string),
+		GroupHighPriv:      make(map[string]string),
 		SAAutoMount:        make(map[string]bool, len(snap.ServiceAccounts)),
 		RoleMap:            make(map[string]rbacv1.Role, len(snap.Roles)),
 		ClusterRoleMap:     make(map[string]rbacv1.ClusterRole, len(snap.ClusterRoles)),
@@ -609,60 +615,73 @@ func buildEvalContext(snap *k8s.IRSnapshot) *EvalContext {
 		ctx.ClusterRoleMap[cr.Name] = cr
 	}
 
-	// Precompute high-privilege ServiceAccounts from ClusterRoleBindings and RoleBindings
+	isImplicitSAGroup := func(g string) bool {
+		return g == "system:serviceaccounts" || g == "system:authenticated" || strings.HasPrefix(g, "system:serviceaccounts:")
+	}
+
+	// Precompute high-privilege ServiceAccounts and implicit SA groups via authoritative internal/rbac engine.
 	for _, crb := range snap.ClusterRoleBindings {
-		if isSystemRBACBinding("", crb.Name) {
+		if rbacWL.IsBindingExempt("ClusterRoleBinding", "", crb.Name) || isSystemRBACBinding("", crb.Name) {
 			continue
 		}
-		var rules []rbacv1.PolicyRule
-		if cr, ok := ctx.ClusterRoleMap[crb.RoleRef.Name]; ok {
-			rules = cr.Rules
-		}
-		_, reasons, _ := inspectRBACRules(rules)
+		sev, reasons, _, aggFrom := inspectUnifiedRBACRole(rbacIdx, "ClusterRole", "", crb.RoleRef.Name)
 		if crb.RoleRef.Name == "cluster-admin" {
+			sev = "CRITICAL"
 			reasons = appendUniqueStr(reasons, "cluster-admin superuser")
 		}
-		if len(reasons) == 0 {
+		if len(reasons) == 0 || sevRank(sev) > sevRank("HIGH") {
 			continue
 		}
+		aggTag := ""
+		if len(aggFrom) > 0 {
+			aggTag = fmt.Sprintf(" [Aggregated<-%s]", strings.Join(aggFrom, ","))
+		}
+		desc := fmt.Sprintf("CRB/%s -> %s%s (%s)", crb.Name, crb.RoleRef.Name, aggTag, strings.Join(reasons, "; "))
 		for _, sub := range crb.Subjects {
 			if sub.Kind == rbacv1.ServiceAccountKind && sub.Namespace != "" && !k8s.IsSystemNamespace(sub.Namespace) {
-				ctx.HighPrivSAs[sub.Namespace+"/"+sub.Name] = fmt.Sprintf("CRB/%s -> %s (%s)", crb.Name, crb.RoleRef.Name, strings.Join(reasons, "; "))
+				ctx.HighPrivSAs[sub.Namespace+"/"+sub.Name] = desc
+			} else if sub.Kind == rbacv1.GroupKind && isImplicitSAGroup(sub.Name) {
+				if _, exists := ctx.GroupHighPriv[sub.Name]; !exists {
+					ctx.GroupHighPriv[sub.Name] = desc
+				}
 			}
 		}
 	}
 	for _, rb := range snap.RoleBindings {
-		if isSystemRBACBinding(rb.Namespace, rb.Name) {
+		if rbacWL.IsBindingExempt("RoleBinding", rb.Namespace, rb.Name) || isSystemRBACBinding(rb.Namespace, rb.Name) {
 			continue
 		}
-		var rules []rbacv1.PolicyRule
-		if rb.RoleRef.Kind == "Role" {
-			if r, ok := ctx.RoleMap[rb.Namespace+"/"+rb.RoleRef.Name]; ok {
-				rules = r.Rules
-			}
-		} else if cr, ok := ctx.ClusterRoleMap[rb.RoleRef.Name]; ok {
-			rules = cr.Rules
-		}
-		_, reasons, _ := inspectRBACRules(rules)
+		sev, reasons, _, aggFrom := inspectUnifiedRBACRole(rbacIdx, rb.RoleRef.Kind, rb.Namespace, rb.RoleRef.Name)
 		if rb.RoleRef.Name == "cluster-admin" || rb.RoleRef.Name == "admin" {
+			if sevRank("HIGH") < sevRank(sev) {
+				sev = "HIGH"
+			}
 			reasons = appendUniqueStr(reasons, rb.RoleRef.Name+" namespace privilege")
 		}
-		if len(reasons) == 0 {
+		if len(reasons) == 0 || sevRank(sev) > sevRank("HIGH") {
 			continue
 		}
+		aggTag := ""
+		if len(aggFrom) > 0 {
+			aggTag = fmt.Sprintf(" [Aggregated<-%s]", strings.Join(aggFrom, ","))
+		}
+		desc := fmt.Sprintf("RB/%s/%s -> %s%s (%s)", rb.Namespace, rb.Name, rb.RoleRef.Name, aggTag, strings.Join(reasons, "; "))
 		for _, sub := range rb.Subjects {
-			if sub.Kind != rbacv1.ServiceAccountKind {
-				continue
-			}
-			sns := sub.Namespace
-			if sns == "" {
-				sns = rb.Namespace
-			}
-			if k8s.IsSystemNamespace(sns) {
-				continue
-			}
-			if _, exists := ctx.HighPrivSAs[sns+"/"+sub.Name]; !exists {
-				ctx.HighPrivSAs[sns+"/"+sub.Name] = fmt.Sprintf("RB/%s -> %s (%s)", rb.Name, rb.RoleRef.Name, strings.Join(reasons, "; "))
+			if sub.Kind == rbacv1.ServiceAccountKind {
+				sns := sub.Namespace
+				if sns == "" {
+					sns = rb.Namespace
+				}
+				if k8s.IsSystemNamespace(sns) {
+					continue
+				}
+				if _, exists := ctx.HighPrivSAs[sns+"/"+sub.Name]; !exists {
+					ctx.HighPrivSAs[sns+"/"+sub.Name] = desc
+				}
+			} else if sub.Kind == rbacv1.GroupKind && isImplicitSAGroup(sub.Name) {
+				if _, exists := ctx.GroupHighPriv[sub.Name]; !exists {
+					ctx.GroupHighPriv[sub.Name] = desc
+				}
 			}
 		}
 	}

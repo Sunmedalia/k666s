@@ -2,6 +2,7 @@ package ir
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"k666s/internal/ir/policy"
 	"k666s/internal/k8s"
+	"k666s/internal/rbac"
 )
 
 // ScanOptions configures policy-engine control-plane scanning and compliance scoring.
@@ -112,6 +114,31 @@ func AnalyzeSnapshotWithOptions(snap *k8s.IRSnapshot, opts ScanOptions) *MultiIR
 	})
 	rep.NodeRisks = AnalyzeNodeRisks(snap)
 	rep.QuarantinedPods = collectQuarantinedPods(snap)
+
+	// Enrich IR report with pure-Go multi-hop RBAC attack path summary & per-Pod blast radius.
+	rbacRep := rbac.Analyze(rbac.InputFromIRSnapshot(snap), rbac.AnalyzeOptions{
+		MaxDepth:       6,
+		MaxTotalPaths:  50,
+		TopChokePoints: 5,
+	})
+	if rbacRep != nil && len(rbacRep.Paths) > 0 {
+		rep.AttackPaths = rbacRep.Paths
+		rep.PodBlastRadius = make(map[string]string)
+		for _, p := range snap.Pods {
+			if isSystemNS(p.Namespace) {
+				continue
+			}
+			br := rbac.ComputeBlastRadius(rbacRep.Graph, "pod:"+p.Namespace+"/"+p.Name, 6)
+			if br != nil && len(br.ReachableSinks) > 0 {
+				summary := fmt.Sprintf("RBAC Blast Radius: %d path(s) -> %s", len(br.Paths), strings.Join(br.ReachableSinks, ", "))
+				rep.PodBlastRadius[p.Namespace+"/"+p.Name] = summary
+				if snap.ClusterName != "" {
+					rep.PodBlastRadius[snap.ClusterName+"/"+p.Namespace+"/"+p.Name] = summary
+				}
+			}
+		}
+	}
+
 	for _, w := range snap.Warnings {
 		if snap.ClusterName != "" {
 			rep.Warnings = append(rep.Warnings, "["+snap.ClusterName+"] "+w)
@@ -161,6 +188,15 @@ func ScanMultiClusterWithOptions(ctx context.Context, mc *k8s.MultiClient, names
 		merged.Timeline = append(merged.Timeline, sub.Timeline...)
 		merged.NodeRisks = append(merged.NodeRisks, sub.NodeRisks...)
 		merged.QuarantinedPods = append(merged.QuarantinedPods, sub.QuarantinedPods...)
+		merged.AttackPaths = append(merged.AttackPaths, sub.AttackPaths...)
+		if len(sub.PodBlastRadius) > 0 {
+			if merged.PodBlastRadius == nil {
+				merged.PodBlastRadius = make(map[string]string)
+			}
+			for k, v := range sub.PodBlastRadius {
+				merged.PodBlastRadius[k] = v
+			}
+		}
 		merged.Warnings = append(merged.Warnings, sub.Warnings...)
 		merged.SuppressedCount += sub.SuppressedCount
 		if len(sub.Compliance) > 0 {

@@ -12,6 +12,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k666s/internal/k8s"
+	"k666s/internal/rbac"
 )
 
 type cmdSignature struct {
@@ -732,7 +733,16 @@ func checkPodHighPrivSA(input *EvalInput) []RuleMatchResult {
 	if !automount {
 		return nil
 	}
-	if reason, ok := input.Context.HighPrivSAs[p.Namespace+"/"+saName]; ok {
+	reason := input.Context.HighPrivSAs[p.Namespace+"/"+saName]
+	if reason == "" {
+		for _, grp := range []string{"system:serviceaccounts:" + p.Namespace, "system:serviceaccounts", "system:authenticated"} {
+			if greason, ok := input.Context.GroupHighPriv[grp]; ok {
+				reason = "Group:" + grp + " -> " + greason
+				break
+			}
+		}
+	}
+	if reason != "" {
 		return []RuleMatchResult{{
 			Matched:    true,
 			Severity:   "HIGH",
@@ -809,6 +819,34 @@ func checkRBACClusterAdminTamper(input *EvalInput) []RuleMatchResult {
 	return out
 }
 
+func inspectUnifiedRBACRole(idx *rbac.IndexedRBAC, roleKind, roleNS, roleName string) (sev string, reasons []string, mitre string, aggFrom []string) {
+	sev = "INFO"
+	mitre = "T1098 Account Manipulation"
+	if idx == nil {
+		return sev, nil, mitre, nil
+	}
+	var matches []rbac.RiskMatch
+	if roleKind == "ClusterRole" {
+		rs := rbac.EvaluateClusterRoleRisks(idx, roleName)
+		matches = rs.Matches
+		aggFrom = rs.ContributingRoles
+	} else {
+		rs := rbac.EvaluateRoleRisks(idx, roleNS, roleName)
+		matches = rs.Matches
+	}
+	for _, m := range matches {
+		s := strings.ToUpper(m.Severity.String())
+		reasons = appendUniqueStr(reasons, fmt.Sprintf("%s (%s)", m.RuleID, m.Evidence))
+		if sevRank(s) < sevRank(sev) {
+			sev = s
+			if m.MITRE != "" {
+				mitre = m.MITRE
+			}
+		}
+	}
+	return sev, reasons, mitre, aggFrom
+}
+
 func checkRBACHighPrivBinding(input *EvalInput) []RuleMatchResult {
 	if input.Context == nil {
 		return nil
@@ -816,21 +854,21 @@ func checkRBACHighPrivBinding(input *EvalInput) []RuleMatchResult {
 	var out []RuleMatchResult
 	switch obj := input.Raw.(type) {
 	case *rbacv1.ClusterRoleBinding:
-		if obj.Name == "cluster-admin" || isSystemRBACBinding("", obj.Name) {
+		if obj.Name == "cluster-admin" || isSystemRBACBinding("", obj.Name) || (input.Context.RBACWhitelist != nil && input.Context.RBACWhitelist.IsBindingExempt("ClusterRoleBinding", "", obj.Name)) {
 			return nil
 		}
-		var rules []rbacv1.PolicyRule
-		if cr, ok := input.Context.ClusterRoleMap[obj.RoleRef.Name]; ok {
-			rules = cr.Rules
-		}
-		sev, reasons, mitre := inspectRBACRules(rules)
+		sev, reasons, mitre, aggFrom := inspectUnifiedRBACRole(input.Context.RBACIndex, "ClusterRole", "", obj.RoleRef.Name)
 		if obj.RoleRef.Name == "cluster-admin" {
 			sev = "CRITICAL"
 			reasons = appendUniqueStr(reasons, "cluster-admin superuser")
 			mitre = "T1078 Valid Accounts"
 		}
-		if len(reasons) == 0 {
+		if len(reasons) == 0 || sevRank(sev) > sevRank("HIGH") {
 			return nil
+		}
+		aggTag := ""
+		if len(aggFrom) > 0 {
+			aggTag = fmt.Sprintf(" [Aggregated<-%s]", strings.Join(aggFrom, ","))
 		}
 		for _, sub := range obj.Subjects {
 			if isAnonymousSubject(sub) {
@@ -845,24 +883,16 @@ func checkRBACHighPrivBinding(input *EvalInput) []RuleMatchResult {
 				Severity:    sev,
 				MITRE:       mitre,
 				Title:       fmt.Sprintf("%s granted %s", subLabel, obj.RoleRef.Name),
-				Evidence:    fmt.Sprintf("ClusterRoleBinding/%s -> ClusterRole/%s: %s", obj.Name, obj.RoleRef.Name, strings.Join(reasons, "; ")),
+				Evidence:    fmt.Sprintf("ClusterRoleBinding/%s -> ClusterRole/%s%s: %s", obj.Name, obj.RoleRef.Name, aggTag, strings.Join(reasons, "; ")),
 				Remediation: "Audit subject legitimacy; replace with least-privilege namespaced RoleBinding or delete binding",
 				Confidence:  "HIGH",
 			})
 		}
 	case *rbacv1.RoleBinding:
-		if isSystemRBACBinding(obj.Namespace, obj.Name) {
+		if isSystemRBACBinding(obj.Namespace, obj.Name) || (input.Context.RBACWhitelist != nil && input.Context.RBACWhitelist.IsBindingExempt("RoleBinding", obj.Namespace, obj.Name)) {
 			return nil
 		}
-		var rules []rbacv1.PolicyRule
-		if obj.RoleRef.Kind == "Role" {
-			if r, ok := input.Context.RoleMap[obj.Namespace+"/"+obj.RoleRef.Name]; ok {
-				rules = r.Rules
-			}
-		} else if cr, ok := input.Context.ClusterRoleMap[obj.RoleRef.Name]; ok {
-			rules = cr.Rules
-		}
-		sev, reasons, mitre := inspectRBACRules(rules)
+		sev, reasons, mitre, aggFrom := inspectUnifiedRBACRole(input.Context.RBACIndex, obj.RoleRef.Kind, obj.Namespace, obj.RoleRef.Name)
 		if obj.RoleRef.Name == "cluster-admin" || obj.RoleRef.Name == "admin" {
 			if sevRank("HIGH") < sevRank(sev) {
 				sev = "HIGH"
@@ -871,6 +901,10 @@ func checkRBACHighPrivBinding(input *EvalInput) []RuleMatchResult {
 		}
 		if len(reasons) == 0 || sevRank(sev) > sevRank("HIGH") {
 			return nil
+		}
+		aggTag := ""
+		if len(aggFrom) > 0 {
+			aggTag = fmt.Sprintf(" [Aggregated<-%s]", strings.Join(aggFrom, ","))
 		}
 		for _, sub := range obj.Subjects {
 			if isAnonymousSubject(sub) {
@@ -888,7 +922,7 @@ func checkRBACHighPrivBinding(input *EvalInput) []RuleMatchResult {
 				Severity:    sev,
 				MITRE:       mitre,
 				Title:       fmt.Sprintf("High-privilege RoleBinding to %s/%s", sub.Kind, sub.Name),
-				Evidence:    fmt.Sprintf("RoleBinding %s/%s -> %s/%s: %s", obj.Namespace, obj.Name, obj.RoleRef.Kind, obj.RoleRef.Name, strings.Join(reasons, "; ")),
+				Evidence:    fmt.Sprintf("RoleBinding %s/%s -> %s/%s%s: %s", obj.Namespace, obj.Name, obj.RoleRef.Kind, obj.RoleRef.Name, aggTag, strings.Join(reasons, "; ")),
 				Remediation: "Review with 'I' (Can-I) and reduce verbs/resources to strict minimum",
 				Confidence:  "HIGH",
 			})

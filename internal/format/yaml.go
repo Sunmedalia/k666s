@@ -10,17 +10,6 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-var (
-	styleLineNum  = lipgloss.NewStyle().Foreground(lipgloss.Color("#585b70"))
-	styleYAMLKey  = lipgloss.NewStyle().Foreground(lipgloss.Color("#89b4fa")).Bold(true)
-	styleYAMLStr  = lipgloss.NewStyle().Foreground(lipgloss.Color("#a6e3a1"))
-	styleYAMLNum  = lipgloss.NewStyle().Foreground(lipgloss.Color("#fab387"))
-	styleYAMLBool = lipgloss.NewStyle().Foreground(lipgloss.Color("#cba6f7"))
-	styleYAMLComm = lipgloss.NewStyle().Foreground(lipgloss.Color("#6c7086")).Italic(true)
-	styleYAMLPunc = lipgloss.NewStyle().Foreground(lipgloss.Color("#9399b2"))
-	styleSearchHl = lipgloss.NewStyle().Background(lipgloss.Color("#f9e2af")).Foreground(lipgloss.Color("#11111b")).Bold(true)
-)
-
 // RenderObjectYAML serializes a Kubernetes object to clean YAML.
 // When compact is true, noisy server-managed metadata and status fields are stripped.
 func RenderObjectYAML(obj any, compact bool) (string, error) {
@@ -70,6 +59,7 @@ func HighlightYAML(src string, search string, showLineNums bool) string {
 	if src == "" {
 		return ""
 	}
+	p := currentPalette()
 	lines := strings.Split(src, "\n")
 	width := len(strconv.Itoa(len(lines)))
 	if width < 3 {
@@ -84,24 +74,24 @@ func HighlightYAML(src string, search string, showLineNums bool) string {
 		}
 		if showLineNums {
 			numStr := fmt.Sprintf("%*d ", width, i+1)
-			b.WriteString(styleLineNum.Render(numStr))
-			b.WriteString(styleYAMLPunc.Render("│ "))
+			b.WriteString(p.lineNum.Render(numStr))
+			b.WriteString(p.yamlPunc.Render("│ "))
 		}
-		b.WriteString(highlightYAMLLine(line, search))
+		b.WriteString(highlightYAMLLine(line, search, p))
 	}
 	return b.String()
 }
 
-func highlightYAMLLine(line, search string) string {
+func highlightYAMLLine(line, search string, p *formatPalette) string {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
 		return ""
 	}
 	if strings.HasPrefix(trimmed, "#") {
-		return applySearchHighlight(line, search, styleYAMLComm)
+		return applySearchHighlight(line, search, p.yamlComm, p.searchHl)
 	}
 	if trimmed == "---" || trimmed == "..." {
-		return styleYAMLPunc.Render(line)
+		return p.yamlPunc.Render(line)
 	}
 
 	// Preserve leading indentation and optional list dash "- "
@@ -114,27 +104,27 @@ func highlightYAMLLine(line, search string) string {
 
 	dashPart := ""
 	if strings.HasPrefix(rest, "- ") {
-		dashPart = styleYAMLPunc.Render("- ")
+		dashPart = p.yamlPunc.Render("- ")
 		rest = rest[2:]
 	} else if rest == "-" {
-		return prefix + styleYAMLPunc.Render("-")
+		return prefix + p.yamlPunc.Render("-")
 	}
 
 	// Check for key: value syntax (not inside quotes)
 	if colonIdx := findYAMLColon(rest); colonIdx > 0 {
 		key := rest[:colonIdx]
 		after := rest[colonIdx+1:]
-		renderedKey := applySearchHighlight(key, search, styleYAMLKey)
+		renderedKey := applySearchHighlight(key, search, p.yamlKey, p.searchHl)
 		if strings.TrimSpace(after) == "" {
-			return prefix + dashPart + renderedKey + styleYAMLPunc.Render(":") + after
+			return prefix + dashPart + renderedKey + p.yamlPunc.Render(":") + after
 		}
 		// Keep exact spaces after colon
 		valTrim := strings.TrimLeft(after, " ")
 		spaces := after[:len(after)-len(valTrim)]
-		return prefix + dashPart + renderedKey + styleYAMLPunc.Render(":") + spaces + highlightYAMLValue(valTrim, search)
+		return prefix + dashPart + renderedKey + p.yamlPunc.Render(":") + spaces + highlightYAMLValue(valTrim, search, p)
 	}
 
-	return prefix + dashPart + highlightYAMLValue(rest, search)
+	return prefix + dashPart + highlightYAMLValue(rest, search, p)
 }
 
 func findYAMLColon(s string) int {
@@ -160,17 +150,17 @@ func findYAMLColon(s string) int {
 	return -1
 }
 
-func highlightYAMLValue(val, search string) string {
+func highlightYAMLValue(val, search string, p *formatPalette) string {
 	lower := strings.ToLower(val)
 	switch {
 	case lower == "true" || lower == "false" || lower == "null" || lower == "~" || val == "{}" || val == "[]":
-		return applySearchHighlight(val, search, styleYAMLBool)
+		return applySearchHighlight(val, search, p.yamlBool, p.searchHl)
 	case val == "|" || val == ">" || val == "|-" || val == ">-":
-		return styleYAMLPunc.Render(val)
+		return p.yamlPunc.Render(val)
 	case isNumeric(val):
-		return applySearchHighlight(val, search, styleYAMLNum)
+		return applySearchHighlight(val, search, p.yamlNum, p.searchHl)
 	default:
-		return applySearchHighlight(val, search, styleYAMLStr)
+		return applySearchHighlight(val, search, p.yamlStr, p.searchHl)
 	}
 }
 
@@ -189,7 +179,7 @@ func isNumeric(s string) bool {
 
 // applySearchHighlight renders text with base style, highlighting case-insensitive search matches.
 // Falls back to rune-level folding when strings.ToLower changes UTF-8 byte lengths (e.g. 'İ', 'K').
-func applySearchHighlight(text, search string, base lipgloss.Style) string {
+func applySearchHighlight(text, search string, base, searchHl lipgloss.Style) string {
 	if search == "" {
 		return base.Render(text)
 	}
@@ -199,7 +189,7 @@ func applySearchHighlight(text, search string, base lipgloss.Style) string {
 		return base.Render(text)
 	}
 	if len(lowerText) != len(text) {
-		return applySearchHighlightRunes(text, lowerSearch, base)
+		return applySearchHighlightRunes(text, lowerSearch, base, searchHl)
 	}
 	var out strings.Builder
 	pos := 0
@@ -218,13 +208,13 @@ func applySearchHighlight(text, search string, base lipgloss.Style) string {
 		if matchEnd > len(text) {
 			matchEnd = len(text)
 		}
-		out.WriteString(styleSearchHl.Render(text[pos+idx : matchEnd]))
+		out.WriteString(searchHl.Render(text[pos+idx : matchEnd]))
 		pos = matchEnd
 	}
 	return out.String()
 }
 
-func applySearchHighlightRunes(text, lowerSearch string, base lipgloss.Style) string {
+func applySearchHighlightRunes(text, lowerSearch string, base, searchHl lipgloss.Style) string {
 	origRunes := []rune(text)
 	// Map each rune of origRunes to its lowercased string and build byte-offset map in lowerBuf.
 	var lowerBuf strings.Builder
@@ -264,7 +254,7 @@ func applySearchHighlightRunes(text, lowerSearch string, base lipgloss.Style) st
 			out.WriteString(base.Render(string(origRunes[lastRune:rStart])))
 		}
 		if rEnd > rStart {
-			out.WriteString(styleSearchHl.Render(string(origRunes[rStart:rEnd])))
+			out.WriteString(searchHl.Render(string(origRunes[rStart:rEnd])))
 		}
 		lastRune = rEnd
 		posBytes = mEndByte
