@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"k666s/internal/k8s"
+	"k666s/internal/rbac"
 )
 
 // Severity ranks Incident Response findings from Critical to Info.
@@ -267,6 +268,8 @@ type MultiIRReport struct {
 	NodeRisks       []NodeRisk            `json:"nodeRisks"`
 	QuarantinedPods []QuarantinedPod      `json:"quarantinedPods"`
 	RuntimeResults  []RuntimeTargetResult `json:"runtimeResults,omitempty"`
+	AttackPaths     []*rbac.AttackPath    `json:"attackPaths,omitempty"`
+	PodBlastRadius  map[string]string     `json:"podBlastRadius,omitempty"` // "ns/pod" or "cluster/ns/pod" -> concise blast radius summary
 	Warnings        []string              `json:"warnings,omitempty"`
 	CriticalCount   int                   `json:"criticalCount"`
 	HighCount       int                   `json:"highCount"`

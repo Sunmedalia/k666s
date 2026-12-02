@@ -603,6 +603,15 @@ func (p *IRPage) renderFindingsTab(w, h int) []string {
 			"  "+styles.Muted.Render("(Enter: Jump | Q: Quarantine | B: Evidence | E: Report)"))
 		lines = append(lines, " "+styles.SubTitle.Render("Evidence:    ")+styles.Text.Render(styles.PadTrunc(sel.Evidence, styles.MaxInt(w-15, 20))))
 		lines = append(lines, " "+styles.OK.Render("Remediation: ")+styles.Text.Render(styles.PadTrunc(sel.Remediation, styles.MaxInt(w-15, 20))))
+		if sel.Kind == k8s.KindPods && p.report != nil && len(p.report.PodBlastRadius) > 0 {
+			br := p.report.PodBlastRadius[sel.Cluster+"/"+sel.Namespace+"/"+sel.Name]
+			if br == "" {
+				br = p.report.PodBlastRadius[sel.Namespace+"/"+sel.Name]
+			}
+			if br != "" {
+				lines = append(lines, " "+styles.Err.Render("BlastRadius: ")+styles.Warn.Render(styles.PadTrunc(br, styles.MaxInt(w-15, 20))))
+			}
+		}
 	}
 	return lines
 }

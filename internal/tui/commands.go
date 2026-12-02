@@ -12,9 +12,11 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/yaml"
 	"k666s/internal/config"
 	"k666s/internal/diag"
 	"k666s/internal/format"
@@ -24,6 +26,7 @@ import (
 	"k666s/internal/k8s/logstream"
 	"k666s/internal/k8s/render"
 	"k666s/internal/k8s/store"
+	"k666s/internal/rbac"
 	"k666s/internal/tui/appctx"
 	"k666s/internal/tui/focus"
 	"k666s/internal/tui/modals"
@@ -51,7 +54,7 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		}
 		cmds := []tea.Cmd{a.tickCmd()}
 		if a.isRootView() && !a.modal.IsOpen() && !a.table.CapturingInput() {
-			if a.activeKind != k8s.KindIR {
+			if a.activeKind != k8s.KindIR && a.activeKind != k8s.KindRBACAudit {
 				cmds = append(cmds, a.fetchSnapshotCmd())
 				if a.activeKind != k8s.KindOverview && a.activeKind != k8s.KindHealth && (a.activeMeta != nil || !isSnapshotBackedKind(a.activeKind)) {
 					cmds = append(cmds, a.fetchActiveListCmd())
@@ -128,11 +131,15 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 				}
 				if !okGVR || dirty || a.table.List() == nil {
 					if list, ok := k8s.BuildListFromSnapshot(snap, a.activeKind, a.ctx.Namespace); ok {
+						a.enrichSAListWithRBAC(list)
 						a.table.SetData(list)
 					}
 				}
 			}
 			cmds = append(cmds, a.scheduleDebouncedDiagCmd(snap, a.ctx.ScopeGen))
+			if a.activeKind == k8s.KindRBACAudit || a.rbac.Report() != nil {
+				cmds = append(cmds, a.scheduleDebouncedRBACCmd(snap, a.ctx.ScopeGen))
+			}
 		}
 		if a.watchCh != nil {
 			cmds = append(cmds, waitWatchBatchCmd(msg.Batch.Generation, a.watchCh))
@@ -173,11 +180,56 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		a.health.SetReport(msg.Report)
 		if a.isRootView() && isSnapshotBackedKind(a.activeKind) {
 			if list, ok := k8s.BuildListFromSnapshot(msg.Snap, a.activeKind, a.ctx.Namespace); ok {
+				a.enrichSAListWithRBAC(list)
 				a.table.SetData(list)
 			}
 		}
 		a.ctx.LastRefresh = time.Now()
+		if a.rbac.Report() == nil && msg.Snap != nil {
+			return a.scheduleDebouncedRBACCmd(msg.Snap, a.ctx.ScopeGen)
+		}
 		return nil
+
+	case appctx.RBACReportLoadedMsg:
+		if a.ctx.StaleScope(msg.Seq) {
+			return nil
+		}
+		a.ctx.Loading = false
+		a.rbac.SetScanning(false)
+		if msg.Err != nil {
+			a.setToast("RBAC Audit failed: "+msg.Err.Error(), true)
+			return nil
+		}
+		a.ctx.RBACReport = msg.Report
+		a.rbac.SetReport(msg.Report, msg.Matrix)
+		if a.isRootView() && a.activeKind == k8s.KindServiceAccounts {
+			if list := a.table.List(); list != nil {
+				a.enrichSAListWithRBAC(list)
+				a.table.SetData(list)
+			}
+		}
+		return nil
+
+	case appctx.RemediationResultMsg:
+		matched := a.modal.SetRemediationResult(msg.Seq, msg.DryRun, msg.Msg, msg.Err)
+		if msg.Err != nil {
+			if !matched {
+				a.setToast("RBAC remediation failed: "+msg.Err.Error(), true)
+			}
+			return nil
+		}
+		if msg.DryRun {
+			return nil
+		}
+		if matched {
+			a.modal.Close()
+			a.focus.Remove(focus.AreaModal)
+		}
+		a.setToast(msg.Msg, false)
+		if a.ctx.Store != nil {
+			return tea.Batch(a.fetchRBACAuditCmd(), a.refreshFromStoreCmd())
+		}
+		return tea.Batch(a.fetchRBACAuditCmd(), a.fetchSnapshotCmd())
 
 	case appctx.ListLoadedMsg:
 		if a.ctx.StaleScope(msg.Seq) {
@@ -189,6 +241,7 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		if msg.Kind == a.activeKind {
+			a.enrichSAListWithRBAC(msg.List)
 			a.table.SetData(msg.List)
 			a.ctx.LastRefresh = time.Now()
 		}
@@ -219,9 +272,11 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		a.ctx.BumpScope()
 		a.ctx.Snapshot = nil
 		a.ctx.Report = nil
+		a.ctx.RBACReport = nil
 		a.ctx.Warnings = nil
 		a.table.ClearList()
 		a.ir.ClearReport()
+		a.rbac.ClearReport()
 		if msg.JumpRef != nil {
 			if msg.JumpRef.Namespace != "" {
 				a.ctx.Namespace = msg.JumpRef.Namespace
@@ -241,6 +296,8 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			cmds := []tea.Cmd{a.startWatchScopeCmd(), a.fetchNamespacesCmd(), a.refreshDiscoveryCmd()}
 			if a.activeKind == k8s.KindIR {
 				cmds = append(cmds, a.fetchIRScanCmd())
+			} else if a.activeKind == k8s.KindRBACAudit {
+				cmds = append(cmds, a.fetchRBACAuditCmd())
 			} else if !isSnapshotBackedKind(a.activeKind) {
 				cmds = append(cmds, a.fetchActiveListCmd())
 			}
@@ -248,6 +305,9 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		}
 		if a.activeKind == k8s.KindIR {
 			return tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd(), a.fetchNamespacesCmd(), a.refreshDiscoveryCmd())
+		}
+		if a.activeKind == k8s.KindRBACAudit {
+			return tea.Batch(a.fetchSnapshotCmd(), a.fetchRBACAuditCmd(), a.fetchNamespacesCmd(), a.refreshDiscoveryCmd())
 		}
 		cmds := []tea.Cmd{a.fetchSnapshotCmd(), a.fetchNamespacesCmd(), a.refreshDiscoveryCmd()}
 		if !isSnapshotBackedKind(a.activeKind) {
@@ -286,7 +346,7 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			a.yaml.Resize(a.ctx.Width, a.ctx.Height-3)
 			return a.router.Push(a.yaml, a.ctx)
 		}
-		a.detail.SetDetail(msg.Detail, a.findingsList())
+		a.detail.SetDetailWithRBAC(msg.Detail, a.findingsList(), a.rbac.Report())
 		return a.router.Push(a.detail, a.ctx)
 
 	case appctx.ContainersLoadedMsg:
@@ -367,6 +427,12 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			}
 			return tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd())
 		}
+		if a.activeKind == k8s.KindRBACAudit {
+			if a.ctx.Store != nil {
+				return tea.Batch(a.refreshFromStoreCmd(), a.fetchRBACAuditCmd())
+			}
+			return tea.Batch(a.fetchSnapshotCmd(), a.fetchRBACAuditCmd())
+		}
 		if a.ctx.Store != nil {
 			if a.activeMeta == nil && isSnapshotBackedKind(a.activeKind) {
 				return nil // Informer Watch event will push the mutation automatically
@@ -413,7 +479,7 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			a.modal.SetInputError(msg.Err.Error())
 			return nil
 		}
-		a.modal.SetCanIResult(msg.Res)
+		a.modal.SetCanIResultWithTrace(msg.Res, msg.LocalMatches)
 		return nil
 
 	case appctx.IRScanLoadedMsg:
@@ -562,7 +628,7 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 
 	case appctx.OpenDetailMsg:
 		if msg.Detail != nil {
-			a.detail.SetDetail(msg.Detail, a.findingsList())
+			a.detail.SetDetailWithRBAC(msg.Detail, a.findingsList(), a.rbac.Report())
 			return a.router.Push(a.detail, a.ctx)
 		}
 		a.ctx.Loading = true
@@ -661,9 +727,121 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		if a.ctx.Client == nil {
 			return nil
 		}
+		localMatches := a.lookupLocalCanITrace(msg.SANamespace, msg.SAName, msg.TargetNS, msg.Verb, msg.Resource, msg.ResourceName)
 		return a.tasks.Run("cani", 8*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
-			res, err := a.ctx.Client.CheckPermission(ctx, msg.SANamespace, msg.SAName, msg.TargetNS, msg.Verb, msg.Resource, "")
-			return appctx.CanIResultMsg{Res: res, Err: err}
+			res, err := a.ctx.Client.CheckPermissionWithName(ctx, msg.SANamespace, msg.SAName, msg.TargetNS, msg.Verb, msg.Resource, "", msg.ResourceName)
+			return appctx.CanIResultMsg{Res: res, LocalMatches: localMatches, Err: err}
+		})
+
+	case appctx.OpenWhoCanModalMsg:
+		ns := msg.DefaultNS
+		if ns == "" {
+			ns = a.ctx.Namespace
+		}
+		a.modal.OpenWhoCan(ns)
+		a.focus.Push(focus.AreaModal)
+		return nil
+
+	case appctx.RunWhoCanMsg:
+		fields := strings.Fields(strings.TrimSpace(msg.Query))
+		if len(fields) < 2 {
+			a.modal.SetWhoCanMatches(nil, "Format: <verb> <resource>[/sub] [namespace] [name], e.g.: get secrets kube-system")
+			return nil
+		}
+		idx := a.rbacIndex()
+		if idx == nil {
+			a.modal.SetWhoCanMatches(nil, "No RBAC snapshot loaded yet; press 'r' to sync cluster first")
+			return nil
+		}
+		ns := a.ctx.Namespace
+		if len(fields) >= 3 {
+			ns = fields[2]
+		}
+		resName := ""
+		if len(fields) >= 4 {
+			resName = fields[3]
+		}
+		matches := rbac.WhoCan(idx, rbac.WhoCanQuery{
+			Verb:         fields[0],
+			Resource:     fields[1],
+			Namespace:    ns,
+			ResourceName: resName,
+			ExpandGroups: msg.ExpandGroups,
+		})
+		a.modal.SetWhoCanMatches(matches, "")
+		return nil
+
+	case appctx.OpenRemediationModalMsg:
+		a.modal.OpenRemediation(msg.ChokePoint, msg.Plan, a.ctx.IsReadOnly())
+		a.focus.Push(focus.AreaModal)
+		return nil
+
+	case appctx.RunRemediationMsg:
+		if a.ctx.Client == nil || msg.Plan == nil {
+			return nil
+		}
+		if a.ctx.IsReadOnly() {
+			a.modal.SetRemediationResult(msg.Seq, msg.DryRun, "", k8s.ErrReadOnly)
+			return nil
+		}
+		plan := msg.Plan
+		dryRun := msg.DryRun
+		seq := msg.Seq
+		return a.tasks.Run("rbac-remediate", 12*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+			out, err := a.ctx.Client.ApplyRBACRemediation(ctx, plan.TargetKind, plan.Namespace, plan.Name, plan.PatchType, plan.NativePatch, plan.DeleteTarget, dryRun)
+			return appctx.RemediationResultMsg{Seq: seq, DryRun: dryRun, Msg: out, Err: err}
+		})
+
+	case appctx.SaveRemediationMsg:
+		if msg.Plan == nil {
+			return nil
+		}
+		plan := msg.Plan
+		a.modal.Close()
+		a.focus.Remove(focus.AreaModal)
+		return a.tasks.Run("rbac-save-remediation", 5*time.Second, func(_ context.Context, _ uint64) tea.Msg {
+			fname, err := saveRemediationToFile(plan)
+			if err != nil {
+				return appctx.ToastMsg{Text: "Export failed: " + err.Error(), IsErr: true}
+			}
+			return appctx.ToastMsg{Text: "Saved remediation -> ./" + fname, IsErr: false}
+		})
+
+	case appctx.OpenPolicyPreviewMsg:
+		if msg.Detail == nil {
+			return nil
+		}
+		a.openTightenedPolicyPreview(msg.Detail)
+		a.focus.Push(focus.AreaModal)
+		return nil
+
+	case appctx.SavePolicyPreviewMsg:
+		yamlText := strings.TrimSpace(msg.YAMLText)
+		if yamlText == "" {
+			return nil
+		}
+		a.modal.Close()
+		a.focus.Remove(focus.AreaModal)
+		return a.tasks.Run("rbac-save-policy", 5*time.Second, func(_ context.Context, _ uint64) tea.Msg {
+			fname := fmt.Sprintf("k666s-least-priv-policy-%s.yaml", time.Now().Format("20060102-150405"))
+			if err := os.WriteFile(fname, []byte(yamlText+"\n"), 0o600); err != nil {
+				return appctx.ToastMsg{Text: "Save failed: " + err.Error(), IsErr: true}
+			}
+			return appctx.ToastMsg{Text: "Saved least-privilege YAML -> ./" + fname, IsErr: false}
+		})
+
+	case appctx.ExportRBACReportMsg:
+		rep := msg.Report
+		if rep == nil {
+			a.setToast("No RBAC report loaded yet", true)
+			return nil
+		}
+		return a.tasks.Run("rbac-export", 10*time.Second, func(_ context.Context, _ uint64) tea.Msg {
+			out, err := rbac.ExportReport(rep, "markdown", "")
+			if err != nil {
+				return appctx.ToastMsg{Text: "Export RBAC report failed: " + err.Error(), IsErr: true}
+			}
+			return appctx.ToastMsg{Text: "Exported RBAC Markdown report -> ./" + out, IsErr: false}
 		})
 
 	case appctx.IssueSATokenMsg:
@@ -743,11 +921,15 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		a.tasks.CancelAll()
 		a.ctx.BumpScope()
 		a.ctx.Namespace = msg.Namespace
+		a.ctx.RBACReport = nil
+		a.rbac.ClearReport()
 		a.setToast("Switched namespace -> "+msg.Namespace, false)
 		if a.ctx.Store != nil {
 			cmds := []tea.Cmd{a.startWatchScopeCmd()}
 			if a.activeKind == k8s.KindIR {
 				cmds = append(cmds, a.fetchIRScanCmd())
+			} else if a.activeKind == k8s.KindRBACAudit {
+				cmds = append(cmds, a.fetchRBACAuditCmd())
 			} else if a.activeMeta != nil || !isSnapshotBackedKind(a.activeKind) {
 				a.table.ClearList()
 				cmds = append(cmds, a.fetchActiveListCmd())
@@ -758,6 +940,9 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		a.ctx.Loading = true
 		if a.activeKind == k8s.KindIR {
 			return tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd())
+		}
+		if a.activeKind == k8s.KindRBACAudit {
+			return tea.Batch(a.fetchSnapshotCmd(), a.fetchRBACAuditCmd())
 		}
 		cmds := []tea.Cmd{a.fetchSnapshotCmd()}
 		if a.activeMeta != nil || !isSnapshotBackedKind(a.activeKind) {
@@ -847,6 +1032,7 @@ func (a *App) refreshFromStoreCmd() tea.Cmd {
 	a.ctx.LastRefresh = time.Now()
 	if a.isRootView() && isSnapshotBackedKind(a.activeKind) {
 		if list, ok := k8s.BuildListFromSnapshot(snap, a.activeKind, a.ctx.Namespace); ok {
+			a.enrichSAListWithRBAC(list)
 			a.table.SetData(list)
 		}
 	}
@@ -879,7 +1065,7 @@ func (a *App) fetchSnapshotCmd() tea.Cmd {
 }
 
 func (a *App) fetchListCmd(kind k8s.ResourceKind) tea.Cmd {
-	if a.ctx.Client == nil || kind == k8s.KindOverview || kind == k8s.KindHealth || kind == k8s.KindIR {
+	if a.ctx.Client == nil || kind == k8s.KindOverview || kind == k8s.KindHealth || kind == k8s.KindIR || kind == k8s.KindRBACAudit {
 		return nil
 	}
 	ns := a.ctx.Namespace
@@ -1504,4 +1690,269 @@ func parseIOCInput(raw string) *ir.IOCQuery {
 		q.Keywords = append(q.Keywords, tok)
 	}
 	return q
+}
+
+func (a *App) fetchRBACAuditCmd() tea.Cmd {
+	if a.ctx.Client == nil {
+		return nil
+	}
+	a.rbac.SetScanning(true)
+	ns := a.ctx.Namespace
+	seq := a.ctx.ScopeGen
+	cl := a.ctx.Client
+	return a.tasks.Run("rbac-audit", 20*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		snap, err := cl.FetchRBACSnapshot(ctx, ns, false)
+		if err != nil {
+			return appctx.RBACReportLoadedMsg{Seq: seq, Err: err}
+		}
+		rep := rbac.Analyze(rbac.InputFromIRSnapshot(snap), rbac.AnalyzeOptions{
+			MaxDepth:       6,
+			MaxTotalPaths:  150,
+			TopChokePoints: 10,
+		})
+		var mat *rbac.AccessMatrix
+		if rep != nil && rep.Index != nil {
+			mat = rbac.BuildAccessMatrix(rep.Index, rbac.MatrixOptions{
+				Namespace:     rep.Namespace,
+				OnlyRisky:     false,
+				ExpandGroups:  true,
+				IncludeSystem: false,
+			})
+		}
+		return appctx.RBACReportLoadedMsg{Seq: seq, Report: rep, Matrix: mat}
+	})
+}
+
+// scheduleDebouncedRBACCmd recomputes the RBAC attack graph & matrix asynchronously from an
+// existing ClusterSnapshot so WatchBatch events never block the UI event loop.
+func (a *App) scheduleDebouncedRBACCmd(snap *k8s.ClusterSnapshot, seq uint64) tea.Cmd {
+	if snap == nil {
+		return nil
+	}
+	ctxName := "offline"
+	if a.ctx.Client != nil {
+		ctxName = a.ctx.Client.CurrentContext()
+	}
+	return a.tasks.Run("rbac-analyze", 12*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		timer := time.NewTimer(600 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-timer.C:
+		}
+		rep := rbac.Analyze(rbac.InputFromClusterSnapshot(ctxName, snap), rbac.AnalyzeOptions{
+			MaxDepth:       6,
+			MaxTotalPaths:  150,
+			TopChokePoints: 10,
+		})
+		var mat *rbac.AccessMatrix
+		if rep != nil && rep.Index != nil {
+			mat = rbac.BuildAccessMatrix(rep.Index, rbac.MatrixOptions{
+				Namespace:     rep.Namespace,
+				OnlyRisky:     false,
+				ExpandGroups:  true,
+				IncludeSystem: false,
+			})
+		}
+		return appctx.RBACReportLoadedMsg{Seq: seq, Report: rep, Matrix: mat}
+	})
+}
+
+func (a *App) rbacIndex() *rbac.IndexedRBAC {
+	if rep := a.rbac.Report(); rep != nil && rep.Index != nil {
+		return rep.Index
+	}
+	if a.ctx.Snapshot != nil {
+		ctxName := "offline"
+		if a.ctx.Client != nil {
+			ctxName = a.ctx.Client.CurrentContext()
+		}
+		return rbac.BuildIndex(rbac.InputFromClusterSnapshot(ctxName, a.ctx.Snapshot))
+	}
+	return nil
+}
+
+func (a *App) lookupLocalCanITrace(saNS, saName, targetNS, verb, resource, resName string) []rbac.WhoCanMatch {
+	idx := a.rbacIndex()
+	if idx == nil {
+		return nil
+	}
+	matches := rbac.WhoCan(idx, rbac.WhoCanQuery{
+		Verb:          verb,
+		Resource:      resource,
+		Namespace:     targetNS,
+		ResourceName:  resName,
+		ExpandGroups:  true,
+		IncludeSystem: true,
+	})
+	if saName == "" {
+		return matches
+	}
+	if saNS == "" {
+		saNS = "default"
+	}
+	wantKey := rbac.CanonicalSubjectKey(rbacv1.ServiceAccountKind, saNS, saName)
+	var out []rbac.WhoCanMatch
+	for _, m := range matches {
+		if m.Subject.Key == wantKey {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (a *App) enrichSAListWithRBAC(list *k8s.ResourceList) {
+	rep := a.rbac.Report()
+	if list == nil || list.Kind != k8s.KindServiceAccounts || rep == nil {
+		return
+	}
+	for _, c := range list.Columns {
+		if c.Title == "RISK" {
+			return
+		}
+	}
+	scoreBySA := make(map[string]rbac.SubjectRiskScore, len(rep.SubjectScores))
+	for _, sc := range rep.SubjectScores {
+		if sc.Subject.Kind == rbacv1.ServiceAccountKind {
+			scoreBySA[sc.Subject.Namespace+"/"+sc.Subject.Name] = sc
+		}
+	}
+	list.Columns = append(list.Columns,
+		k8s.TableColumn{Title: "RISK", Weight: 8, Min: 6},
+		k8s.TableColumn{Title: "PATHS", Weight: 7, Min: 6},
+	)
+	for i := range list.Items {
+		it := &list.Items[i]
+		sc, ok := scoreBySA[it.Namespace+"/"+it.Name]
+		if !ok {
+			it.Cells = append(it.Cells, "0", "0")
+			continue
+		}
+		it.Cells = append(it.Cells, fmt.Sprintf("%d", sc.Score), fmt.Sprintf("%d", sc.PathCount))
+		if !sc.IsSystem && sc.Score >= 75 {
+			it.Health = k8s.HealthError
+		} else if !sc.IsSystem && sc.Score >= 50 && it.Health == k8s.HealthOK {
+			it.Health = k8s.HealthWarn
+		}
+	}
+}
+
+func saveRemediationToFile(plan *rbac.RemediationPlan) (string, error) {
+	if plan == nil {
+		return "", fmt.Errorf("no remediation plan available")
+	}
+	safeName := sanitizeTempToken(plan.Name)
+	var content strings.Builder
+	ext := "yaml"
+	if plan.SuggestedYAML != "" {
+		content.WriteString("# k666s Minimal-Change RBAC Remediation\n")
+		content.WriteString("# Action: " + plan.ActionType + "\n")
+		content.WriteString("# Impact: " + plan.Impact + "\n")
+		content.WriteString("# Command: " + plan.KubectlCmd + "\n")
+		content.WriteString("# Safety: " + plan.SafetyNotes + "\n---\n")
+		content.WriteString(plan.SuggestedYAML)
+		if !strings.HasSuffix(plan.SuggestedYAML, "\n") {
+			content.WriteString("\n")
+		}
+	} else {
+		ext = "sh"
+		content.WriteString("#!/usr/bin/env sh\n")
+		content.WriteString("# k666s Minimal-Change RBAC Remediation\n")
+		content.WriteString("# Action: " + plan.ActionType + "\n")
+		content.WriteString("# Impact: " + plan.Impact + "\n")
+		content.WriteString("# Safety: " + plan.SafetyNotes + "\n")
+		content.WriteString(plan.KubectlCmd + "\n")
+	}
+	fname := fmt.Sprintf("k666s-remediation-%s-%s.%s", safeName, time.Now().Format("20060102-150405"), ext)
+	if err := os.WriteFile(fname, []byte(content.String()), 0o600); err != nil {
+		return "", err
+	}
+	return fname, nil
+}
+
+func (a *App) openTightenedPolicyPreview(d *k8s.ResourceDetail) {
+	if d == nil {
+		return
+	}
+	switch obj := d.RawObject.(type) {
+	case *rbacv1.Role:
+		safeRules, stripped := rbac.StripHighRiskRules(obj.Rules, false)
+		rCopy := obj.DeepCopy()
+		rCopy.ManagedFields = nil
+		rCopy.ResourceVersion = ""
+		rCopy.UID = ""
+		rCopy.Rules = safeRules
+		rCopy.TypeMeta = metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "Role"}
+		y, _ := yaml.Marshal(rCopy)
+		a.modal.OpenPolicyPreview(
+			fmt.Sprintf("Least-Privilege Role YAML (%s/%s)", obj.Namespace, obj.Name),
+			fmt.Sprintf("Stripped %d high-risk rule(s); kept %d least-privilege rule(s).", stripped, len(safeRules)),
+			string(y),
+		)
+	case *rbacv1.ClusterRole:
+		safeRules, stripped := rbac.StripHighRiskRules(obj.Rules, true)
+		crCopy := obj.DeepCopy()
+		crCopy.ManagedFields = nil
+		crCopy.ResourceVersion = ""
+		crCopy.UID = ""
+		crCopy.Rules = safeRules
+		crCopy.TypeMeta = metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRole"}
+		y, _ := yaml.Marshal(crCopy)
+		a.modal.OpenPolicyPreview(
+			fmt.Sprintf("Least-Privilege ClusterRole YAML (%s)", obj.Name),
+			fmt.Sprintf("Stripped %d high-risk rule(s); kept %d least-privilege rule(s).", stripped, len(safeRules)),
+			string(y),
+		)
+	default:
+		ns := d.Namespace
+		if ns == "" {
+			ns = "default"
+		}
+		var safeRules []rbacv1.PolicyRule
+		stripped := 0
+		if idx := a.rbacIndex(); idx != nil && d.Kind == k8s.KindServiceAccounts {
+			eff := idx.EffectiveRulesForSubject(rbac.CanonicalSubject{
+				Key:       rbac.CanonicalSubjectKey(rbacv1.ServiceAccountKind, d.Namespace, d.Name),
+				Kind:      rbacv1.ServiceAccountKind,
+				Namespace: d.Namespace,
+				Name:      d.Name,
+			}, false)
+			raw := make([]rbacv1.PolicyRule, 0, len(eff))
+			for _, er := range eff {
+				raw = append(raw, er.Rule)
+			}
+			safeRules, stripped = rbac.StripHighRiskRules(raw, false)
+		}
+		if len(safeRules) == 0 {
+			if genRes, gerr := rbac.GenerateLeastPrivilegePolicy(rbac.PolicyGenOptions{
+				Kind:                   "Role",
+				Namespace:              ns,
+				Name:                   d.Name + "-least-priv",
+				AllowVerbs:             []string{"get", "list", "watch"},
+				IncludeDefaultDenylist: true,
+			}, rbac.DefaultK8sAPIResources); gerr == nil {
+				a.modal.OpenPolicyPreview(
+					fmt.Sprintf("Least-Privilege Policy Suggestion (%s/%s)", ns, d.Name),
+					fmt.Sprintf("Stripped %d high-risk rule(s); %s", stripped, genRes.Summary),
+					genRes.YAML,
+				)
+				return
+			}
+			safeRules = []rbacv1.PolicyRule{
+				{APIGroups: []string{""}, Resources: []string{"pods", "services", "endpoints", "events"}, Verbs: []string{"get", "list", "watch"}},
+			}
+		}
+		roleObj := &rbacv1.Role{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "Role"},
+			ObjectMeta: metav1.ObjectMeta{Name: d.Name + "-least-priv", Namespace: ns},
+			Rules:      safeRules,
+		}
+		y, _ := yaml.Marshal(roleObj)
+		a.modal.OpenPolicyPreview(
+			fmt.Sprintf("Least-Privilege Policy Suggestion (%s/%s)", ns, d.Name),
+			fmt.Sprintf("Stripped %d high-risk rule(s); generated safe Role template without secrets/exec/wildcards.", stripped),
+			string(y),
+		)
+	}
 }

@@ -12,6 +12,7 @@ import (
 	"k666s/internal/k8s/discovery"
 	"k666s/internal/k8s/logstream"
 	"k666s/internal/k8s/store"
+	"k666s/internal/rbac"
 )
 
 // ---- Inbound Async Results ----
@@ -145,8 +146,23 @@ type TokenIssuedMsg struct {
 }
 
 type CanIResultMsg struct {
-	Res *k8s.PermissionCheckResult
-	Err error
+	Res          *k8s.PermissionCheckResult
+	LocalMatches []rbac.WhoCanMatch
+	Err          error
+}
+
+type RBACReportLoadedMsg struct {
+	Seq    uint64
+	Report *rbac.RBACReport
+	Matrix *rbac.AccessMatrix
+	Err    error
+}
+
+type RemediationResultMsg struct {
+	Seq    uint64
+	DryRun bool
+	Msg    string
+	Err    error
 }
 
 type IRScanLoadedMsg struct {
@@ -316,11 +332,49 @@ type OpenCanIModalMsg struct {
 }
 
 type RunCanIMsg struct {
-	SANamespace string
-	SAName      string
-	TargetNS    string
-	Verb        string
-	Resource    string
+	SANamespace  string
+	SAName       string
+	TargetNS     string
+	Verb         string
+	Resource     string
+	ResourceName string
+}
+
+type OpenWhoCanModalMsg struct {
+	DefaultNS string
+}
+
+type RunWhoCanMsg struct {
+	Query        string
+	ExpandGroups bool
+}
+
+type OpenRemediationModalMsg struct {
+	ChokePoint *rbac.ChokePoint
+	Plan       *rbac.RemediationPlan
+}
+
+type RunRemediationMsg struct {
+	Seq    uint64
+	Plan   *rbac.RemediationPlan
+	DryRun bool
+}
+
+type SaveRemediationMsg struct {
+	Plan *rbac.RemediationPlan
+}
+
+type OpenPolicyPreviewMsg struct {
+	Detail *k8s.ResourceDetail
+}
+
+type SavePolicyPreviewMsg struct {
+	Title    string
+	YAMLText string
+}
+
+type ExportRBACReportMsg struct {
+	Report *rbac.RBACReport
 }
 
 type IssueSATokenMsg struct {

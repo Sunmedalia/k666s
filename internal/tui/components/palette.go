@@ -105,6 +105,7 @@ func (p *CommandPalette) refreshSuggestions() {
 		{label: "overview", command: "overview", desc: "Cluster Overview [1]"},
 		{label: "health", command: "health", desc: "Health Diagnostics [2]"},
 		{label: "ir", command: "ir", desc: "IR Threat Hunt [0]"},
+		{label: "rbac", command: "rbac", desc: "RBAC Governance & Attack Paths"},
 		{label: "ns <name>", command: "ns ", desc: "Switch namespace (or pick)"},
 		{label: "ctx <name>", command: "ctx ", desc: "Switch Kubernetes context"},
 		{label: "logs <selector>", command: "logs ", desc: "Multi-Pod live logs (label/regex)"},
@@ -224,6 +225,8 @@ func (p *CommandPalette) execute() tea.Cmd {
 		return tea.Batch(closeCmd, appctx.EmitCmd(p.ctx, appctx.NavigateKindMsg{Kind: k8s.KindHealth}))
 	case "ir", "hunt":
 		return tea.Batch(closeCmd, appctx.EmitCmd(p.ctx, appctx.NavigateKindMsg{Kind: k8s.KindIR}))
+	case "rbac", "audit", "rbac-audit":
+		return tea.Batch(closeCmd, appctx.EmitCmd(p.ctx, appctx.NavigateKindMsg{Kind: k8s.KindRBACAudit}))
 	case "ns", "namespace":
 		if arg == "" {
 			return tea.Batch(closeCmd, appctx.EmitCmd(p.ctx, appctx.OpenNamespacePickerMsg{}))
@@ -260,6 +263,8 @@ func (p *CommandPalette) execute() tea.Cmd {
 			return tea.Batch(closeCmd, appctx.EmitCmd(p.ctx, appctx.NavigateKindMsg{Kind: k8s.KindHealth}))
 		case "ir":
 			return tea.Batch(closeCmd, appctx.EmitCmd(p.ctx, appctx.NavigateKindMsg{Kind: k8s.KindIR}))
+		case "rbac":
+			return tea.Batch(closeCmd, appctx.EmitCmd(p.ctx, appctx.NavigateKindMsg{Kind: k8s.KindRBACAudit}))
 		}
 	}
 

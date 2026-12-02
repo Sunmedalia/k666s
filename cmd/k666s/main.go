@@ -109,8 +109,9 @@ func main() {
 	}
 
 	irCmd := newIRCommand(&kubeconfig, &ctxName, &namespace, &readOnly)
+	rbacCmd := newRBACCommand(&kubeconfig, &ctxName, &namespace, &readOnly)
 
-	rootCmd.AddCommand(doctorCmd, irCmd, versionCmd)
+	rootCmd.AddCommand(doctorCmd, irCmd, rbacCmd, versionCmd)
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)

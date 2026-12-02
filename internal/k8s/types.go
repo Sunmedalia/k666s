@@ -23,6 +23,7 @@ const (
 	KindOverview        ResourceKind = "overview"
 	KindHealth          ResourceKind = "health"
 	KindIR              ResourceKind = "ir"
+	KindRBACAudit       ResourceKind = "rbac-audit"
 	KindPods            ResourceKind = "pods"
 	KindDeployments     ResourceKind = "deployments"
 	KindStatefulSets    ResourceKind = "statefulsets"
@@ -67,6 +68,8 @@ func (k ResourceKind) DisplayName() string {
 		return "Health Diagnostics"
 	case KindIR:
 		return "IR Hunt"
+	case KindRBACAudit:
+		return "RBAC Audit"
 	case KindPods:
 		return "Pods"
 	case KindDeployments:
@@ -243,18 +246,22 @@ type PolicyRuleView struct {
 	ResourceNames string
 	Verbs         string
 	HighRisk      bool
+	RiskSeverity  string // "CRITICAL", "HIGH", "MEDIUM", "LOW", or ""
+	RuleIDs       string // e.g. "RBAC-008,RBAC-009"
 }
 
 // PermissionCheckResult holds the outcome of a SubjectAccessReview check.
 type PermissionCheckResult struct {
-	Subject   string
-	Namespace string
-	Verb      string
-	Resource  string
-	APIGroup  string
-	Allowed   bool
-	Denied    bool
-	Reason    string
+	Subject      string
+	Namespace    string
+	Verb         string
+	Resource     string
+	Subresource  string
+	ResourceName string
+	APIGroup     string
+	Allowed      bool
+	Denied       bool
+	Reason       string
 }
 
 // SATokenResult holds a newly requested short-lived ServiceAccount token.
@@ -325,16 +332,27 @@ type ClusterSnapshot struct {
 	Warnings            []string
 }
 
+// SecretMetadata captures strictly non-sensitive metadata about a Secret (never Secret.Data).
+type SecretMetadata struct {
+	Namespace          string            `json:"namespace"`
+	Name               string            `json:"name"`
+	Type               string            `json:"type,omitempty"`
+	ServiceAccountName string            `json:"serviceAccountName,omitempty"`
+	Annotations        map[string]string `json:"annotations,omitempty"`
+}
+
 // IRSnapshot extends ClusterSnapshot with security- and persistence-relevant resources.
 type IRSnapshot struct {
 	*ClusterSnapshot
 	ClusterName        string
+	Namespaces         []corev1.Namespace
 	CronJobs           []batchv1.CronJob
 	Jobs               []batchv1.Job
 	Ingresses          []networkingv1.Ingress
 	NetworkPolicies    []networkingv1.NetworkPolicy
 	MutatingWebhooks   []admissionv1.MutatingWebhookConfiguration
 	ValidatingWebhooks []admissionv1.ValidatingWebhookConfiguration
+	SecretMeta         []SecretMetadata
 	Warnings           []string
 }
 

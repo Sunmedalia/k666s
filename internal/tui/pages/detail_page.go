@@ -12,6 +12,7 @@ import (
 	"k666s/internal/diag"
 	"k666s/internal/format"
 	"k666s/internal/k8s"
+	"k666s/internal/rbac"
 	"k666s/internal/tui/appctx"
 	"k666s/internal/tui/keys"
 	"k666s/internal/tui/styles"
@@ -24,6 +25,7 @@ const (
 	TabSummary DetailTabKind = iota
 	TabConfig
 	TabRules
+	TabAttackPaths
 	TabYAML
 	TabEvents
 	TabRelations
@@ -39,6 +41,9 @@ type DetailPage struct {
 	ctx             *appctx.Context
 	detail          *k8s.ResourceDetail
 	findings        []diag.Finding
+	attackPaths     []*rbac.AttackPath
+	subjectScore    *rbac.SubjectRiskScore
+	workloadScore   *rbac.WorkloadRiskScore
 	tabs            []detailTabDef
 	activeTabIdx    int
 	vp              viewport.Model
@@ -72,8 +77,9 @@ func NewDetailPage(ctx *appctx.Context) *DetailPage {
 func (dp *DetailPage) Init() tea.Cmd             { return nil }
 func (dp *DetailPage) ID() string                { return "detail" }
 func (dp *DetailPage) SetSize(w, h int)          { dp.width = w; dp.height = h }
-func (dp *DetailPage) Detail() *k8s.ResourceDetail { return dp.detail }
-func (dp *DetailPage) YAMLSubPage() *YAMLPage    { return dp.yaml }
+func (dp *DetailPage) Detail() *k8s.ResourceDetail    { return dp.detail }
+func (dp *DetailPage) AttackPaths() []*rbac.AttackPath { return dp.attackPaths }
+func (dp *DetailPage) YAMLSubPage() *YAMLPage         { return dp.yaml }
 func (dp *DetailPage) InvalidateRenderCache() {
 	dp.cachedDetail = nil
 	if dp.yaml != nil {
@@ -105,6 +111,10 @@ func (dp *DetailPage) CapturingInput() bool {
 }
 
 func (dp *DetailPage) SetDetail(d *k8s.ResourceDetail, allFindings []diag.Finding) {
+	dp.SetDetailWithRBAC(d, allFindings, nil)
+}
+
+func (dp *DetailPage) SetDetailWithRBAC(d *k8s.ResourceDetail, allFindings []diag.Finding, rbacRep *rbac.RBACReport) {
 	dp.detail = d
 	dp.configKeyIdx = 0
 	dp.configKeyOffset = 0
@@ -113,6 +123,9 @@ func (dp *DetailPage) SetDetail(d *k8s.ResourceDetail, allFindings []diag.Findin
 	dp.relationOffset = 0
 	dp.cachedDetail = nil
 	dp.findings = nil
+	dp.attackPaths = nil
+	dp.subjectScore = nil
+	dp.workloadScore = nil
 	if d != nil {
 		for _, f := range allFindings {
 			if f.Kind == d.Kind && f.Namespace == d.Namespace && f.Name == d.Name {
@@ -121,6 +134,9 @@ func (dp *DetailPage) SetDetail(d *k8s.ResourceDetail, allFindings []diag.Findin
 		}
 		dp.yaml.SetObject(d.Kind, d.Namespace, d.Name, d.RawObject)
 		dp.yaml.SetResourceMeta(d.GVR, d.Namespaced, d.IsCRD)
+		if rbacRep != nil {
+			dp.matchRBACContext(d, rbacRep)
+		}
 	}
 
 	dp.tabs = []detailTabDef{{kind: TabSummary, label: "Summary"}}
@@ -131,6 +147,7 @@ func (dp *DetailPage) SetDetail(d *k8s.ResourceDetail, allFindings []diag.Findin
 		}
 		dp.tabs = append(dp.tabs, detailTabDef{kind: TabConfig, label: lbl})
 	}
+	isRBACObj := d != nil && isRBACTableKind(d.Kind)
 	if d != nil && (len(d.Rules) > 0 || d.Kind == k8s.KindServiceAccounts || d.Kind == k8s.KindRoles || d.Kind == k8s.KindClusterRoles) {
 		lbl := fmt.Sprintf("Rules (%d)", len(d.Rules))
 		if d.Kind == k8s.KindServiceAccounts {
@@ -138,11 +155,17 @@ func (dp *DetailPage) SetDetail(d *k8s.ResourceDetail, allFindings []diag.Findin
 		}
 		dp.tabs = append(dp.tabs, detailTabDef{kind: TabRules, label: lbl})
 	}
+	if isRBACObj {
+		dp.tabs = append(dp.tabs, detailTabDef{kind: TabAttackPaths, label: fmt.Sprintf("Attack Paths (%d)", len(dp.attackPaths))})
+	}
 	dp.tabs = append(dp.tabs,
 		detailTabDef{kind: TabYAML, label: "YAML"},
 		detailTabDef{kind: TabEvents, label: fmt.Sprintf("Events (%d)", lenSafeEvents(d))},
 		detailTabDef{kind: TabRelations, label: fmt.Sprintf("Relations (%d)", lenSafeRels(d))},
 	)
+	if !isRBACObj && len(dp.attackPaths) > 0 {
+		dp.tabs = append(dp.tabs, detailTabDef{kind: TabAttackPaths, label: fmt.Sprintf("Attack Paths (%d)", len(dp.attackPaths))})
+	}
 
 	dp.activeTabIdx = 0
 	if d != nil && (d.Kind == k8s.KindConfigMaps || d.Kind == k8s.KindSecrets) && len(d.ConfigEntries) > 0 {
@@ -157,6 +180,64 @@ func (dp *DetailPage) SetDetail(d *k8s.ResourceDetail, allFindings []diag.Findin
 	}
 	if dp.vpReady {
 		dp.vp.GotoTop()
+	}
+}
+
+func (dp *DetailPage) matchRBACContext(d *k8s.ResourceDetail, rep *rbac.RBACReport) {
+	if d == nil || rep == nil {
+		return
+	}
+	for _, p := range rep.Paths {
+		for _, n := range p.Nodes {
+			if n == nil {
+				continue
+			}
+			if n.ResourceKind == d.Kind && n.Name == d.Name && (!d.Kind.IsNamespaced() || n.Namespace == d.Namespace) {
+				dp.attackPaths = append(dp.attackPaths, p)
+				break
+			}
+			if d.Kind == k8s.KindPods && n.Kind == rbac.NodeWorkload && n.Namespace == d.Namespace {
+				matched := false
+				for _, sp := range n.SamplePods {
+					if sp == d.Name {
+						dp.attackPaths = append(dp.attackPaths, p)
+						matched = true
+						break
+					}
+				}
+				if matched {
+					break
+				}
+			}
+		}
+	}
+	if d.Kind == k8s.KindServiceAccounts {
+		for i := range rep.SubjectScores {
+			sc := rep.SubjectScores[i]
+			if sc.Subject.Namespace == d.Namespace && sc.Subject.Name == d.Name {
+				cp := sc
+				dp.subjectScore = &cp
+				break
+			}
+		}
+	} else {
+		for i := range rep.WorkloadScores {
+			ws := rep.WorkloadScores[i]
+			matched := ws.Namespace == d.Namespace && ws.Name == d.Name
+			if !matched && ws.Namespace == d.Namespace {
+				for _, sp := range ws.SamplePods {
+					if sp == d.Name {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				cp := ws
+				dp.workloadScore = &cp
+				break
+			}
+		}
 	}
 }
 
@@ -283,6 +364,19 @@ func (dp *DetailPage) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			ns = dp.ctx.Namespace
 		}
 		return dp, appctx.EmitCmd(dp.ctx, appctx.OpenCanIModalMsg{DefaultNS: ns})
+	case "W":
+		ns := "all"
+		if dp.detail != nil && dp.detail.Namespace != "" {
+			ns = dp.detail.Namespace
+		} else if dp.ctx != nil && dp.ctx.Namespace != "" {
+			ns = dp.ctx.Namespace
+		}
+		return dp, appctx.EmitCmd(dp.ctx, appctx.OpenWhoCanModalMsg{DefaultNS: ns})
+	case "G":
+		// Keep 'G' as GotoBottom() on YAML/Events tabs; open Least-Privilege Policy Preview on RBAC summary/rules/paths tabs.
+		if dp.detail != nil && isRBACTableKind(dp.detail.Kind) && dp.ActiveTab() != TabYAML && dp.ActiveTab() != TabEvents {
+			return dp, appctx.EmitCmd(dp.ctx, appctx.OpenPolicyPreviewMsg{Detail: dp.detail})
+		}
 	}
 
 	switch dp.ActiveTab() {
@@ -412,6 +506,9 @@ func (dp *DetailPage) buildSummaryOrEventsContent(width int) string {
 	}
 	if dp.ActiveTab() == TabRules {
 		return dp.buildRulesContent(width)
+	}
+	if dp.ActiveTab() == TabAttackPaths {
+		return dp.buildAttackPathsContent(width)
 	}
 	var b strings.Builder
 
@@ -550,6 +647,72 @@ func (dp *DetailPage) buildRulesContent(width int) string {
 		} else {
 			b.WriteString(styles.Text.Render(line) + "\n")
 		}
+	}
+	return b.String()
+}
+
+func (dp *DetailPage) buildAttackPathsContent(width int) string {
+	var b strings.Builder
+	if dp.subjectScore != nil {
+		sc := dp.subjectScore
+		b.WriteString(fmt.Sprintf(" %s  %s  %s\n",
+			styles.Title.Render(fmt.Sprintf("Subject Risk Score: %d/100 [%s]", sc.Score, sc.Severity.String())),
+			styles.Muted.Render(fmt.Sprintf("Paths: %d", sc.PathCount)),
+			styles.Muted.Render("Sinks: "+strings.Join(sc.ReachableSinks, ", ")),
+		))
+		for _, f := range sc.Breakdown {
+			b.WriteString(fmt.Sprintf("   %s %s %s\n",
+				styles.SubTitle.Render(styles.PadTrunc(f.Name, 18)),
+				styles.Warn.Render(styles.PadTrunc(f.Impact, 7)),
+				styles.Text.Render(f.Detail),
+			))
+		}
+		b.WriteString("\n")
+	} else if dp.workloadScore != nil {
+		ws := dp.workloadScore
+		b.WriteString(fmt.Sprintf(" %s  %s\n",
+			styles.Title.Render(fmt.Sprintf("Workload Joint Risk Score: %d/100 [%s]", ws.Score, ws.Severity.String())),
+			styles.Muted.Render("Sinks: "+strings.Join(ws.ReachableSinks, ", ")),
+		))
+		for _, f := range ws.Breakdown {
+			b.WriteString(fmt.Sprintf("   %s %s %s\n",
+				styles.SubTitle.Render(styles.PadTrunc(f.Name, 18)),
+				styles.Warn.Render(styles.PadTrunc(f.Impact, 7)),
+				styles.Text.Render(f.Detail),
+			))
+		}
+		b.WriteString("\n")
+	}
+
+	if len(dp.attackPaths) == 0 {
+		b.WriteString("\n  " + styles.OK.Render("OK: This resource does not participate in any detected privilege escalation attack paths."))
+		b.WriteString("\n  " + styles.Muted.Render("Press 'W' for Who-Can lookup or 'G' to generate least-privilege YAML."))
+		return b.String()
+	}
+
+	b.WriteString(" " + styles.Title.Render(fmt.Sprintf("Participating Attack Paths (%d)", len(dp.attackPaths))) +
+		"  " + styles.Muted.Render("(G: Gen Least-Privilege YAML | W: Who-Can)") + "\n")
+	b.WriteString(styles.Muted.Render(strings.Repeat("─", styles.MaxInt(width, 20))) + "\n")
+	for i, ap := range dp.attackPaths {
+		if i >= 12 {
+			b.WriteString(styles.Muted.Render(fmt.Sprintf("  ... (%d more path(s); open RBAC Audit for full view)\n", len(dp.attackPaths)-12)))
+			break
+		}
+		b.WriteString(fmt.Sprintf(" %s  %s -> %s  %s\n",
+			styleForRBACSeverity(ap.Severity).Bold(true).Render(fmt.Sprintf("[%s %d/100]", shortRBACSevLabel(ap.Severity), ap.Score)),
+			styles.Text.Render(ap.Entry.DisplayName()),
+			styles.Err.Render(ap.Sink.ID),
+			styles.Muted.Render("("+strings.Join(ap.KeyPrimitives, " -> ")+")"),
+		))
+		for hi, n := range ap.Nodes {
+			if hi == 0 {
+				b.WriteString("    [1] " + styles.Text.Render(n.DisplayName()) + "\n")
+			} else {
+				e := ap.Edges[hi-1]
+				b.WriteString(fmt.Sprintf("      └─(%s %s)─> [%d] %s\n", e.Kind, e.RuleID, hi+1, n.DisplayName()))
+			}
+		}
+		b.WriteString("\n")
 	}
 	return b.String()
 }

@@ -680,10 +680,32 @@ func (tp *TablePage) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			ns = tp.ctx.Namespace
 		}
 		return tp, appctx.EmitCmd(tp.ctx, appctx.OpenCanIModalMsg{DefaultNS: ns})
+	case "W":
+		if isRBACTableKind(tp.kind) {
+			ns := "all"
+			if tp.ctx != nil && tp.ctx.Namespace != "" {
+				ns = tp.ctx.Namespace
+			}
+			return tp, appctx.EmitCmd(tp.ctx, appctx.OpenWhoCanModalMsg{DefaultNS: ns})
+		}
+		return tp, tp.tryTriggerPlugin(k)
+	case "A":
+		if isRBACTableKind(tp.kind) {
+			return tp, appctx.EmitCmd(tp.ctx, appctx.NavigateKindMsg{Kind: k8s.KindRBACAudit})
+		}
+		return tp, tp.tryTriggerPlugin(k)
 	default:
 		return tp, tp.tryTriggerPlugin(k)
 	}
 	return tp, nil
+}
+
+func isRBACTableKind(kind k8s.ResourceKind) bool {
+	return kind == k8s.KindServiceAccounts ||
+		kind == k8s.KindRoles ||
+		kind == k8s.KindClusterRoles ||
+		kind == k8s.KindRoleBindings ||
+		kind == k8s.KindClusterRoleBindings
 }
 
 func (tp *TablePage) tryTriggerPlugin(keyStr string) tea.Cmd {

@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"k666s/internal/k8s"
+	"k666s/internal/rbac"
 	"k666s/internal/tui/appctx"
 	"k666s/internal/tui/styles"
 )
@@ -26,6 +27,9 @@ const (
 	KindCreateSA
 	KindBindSA
 	KindCanI
+	KindWhoCan
+	KindRemediation
+	KindPolicyPreview
 	KindTokenResult
 	KindIRHunt
 	KindIRClusters
@@ -49,8 +53,25 @@ type Host struct {
 	targetName string
 	forExec    bool
 
-	canIResult  *k8s.PermissionCheckResult
-	tokenResult *k8s.SATokenResult
+	canIResult       *k8s.PermissionCheckResult
+	canILocalMatches []rbac.WhoCanMatch
+	tokenResult      *k8s.SATokenResult
+
+	whoCanExpandGroups bool
+	whoCanQueried      bool
+	whoCanMatches      []rbac.WhoCanMatch
+
+	remSeq          uint64
+	remChoke        *rbac.ChokePoint
+	remPlan         *rbac.RemediationPlan
+	remDryRunOK     bool
+	remDryRunMsg    string
+	remConfirmApply bool
+	remReadOnly     bool
+
+	policyTitle   string
+	policyYAML    string
+	policySummary string
 
 	irHuntMode     int // 0=All Pods in NS, 1=Suspicious Pods, 2=Deep Node Probe
 	irHuntFocus    int // 0=IOCs input, 1=Probe Image input (when irHuntMode==2)
@@ -75,11 +96,50 @@ func (h *Host) IRHuntMode() int           { return h.irHuntMode }
 func (h *Host) IRHuntFocus() int          { return h.irHuntFocus }
 func (h *Host) IRProbeImage() string      { return h.irProbeImage }
 
-func (h *Host) SetInputError(msg string) { h.inputErr = msg }
+func (h *Host) SetInputError(msg string)           { h.inputErr = msg }
+func (h *Host) InputErr() string                   { return h.inputErr }
+func (h *Host) WhoCanMatches() []rbac.WhoCanMatch  { return h.whoCanMatches }
+func (h *Host) RemReadOnly() bool                  { return h.remReadOnly }
+func (h *Host) RemPlan() *rbac.RemediationPlan     { return h.remPlan }
+func (h *Host) RemSeq() uint64                     { return h.remSeq }
 
 func (h *Host) SetCanIResult(res *k8s.PermissionCheckResult) {
+	h.SetCanIResultWithTrace(res, nil)
+}
+
+func (h *Host) SetCanIResultWithTrace(res *k8s.PermissionCheckResult, localMatches []rbac.WhoCanMatch) {
 	h.inputErr = ""
 	h.canIResult = res
+	h.canILocalMatches = localMatches
+}
+
+func (h *Host) SetWhoCanMatches(matches []rbac.WhoCanMatch, errMsg string) {
+	h.inputErr = errMsg
+	if errMsg == "" {
+		h.whoCanQueried = true
+		h.cursor = 0
+		h.whoCanMatches = matches
+	}
+}
+
+// SetRemediationResult updates dry-run/apply status ONLY if the modal is still open on the matching request seq.
+func (h *Host) SetRemediationResult(seq uint64, dryRun bool, msg string, err error) (matched bool) {
+	if h.kind != KindRemediation || (seq != 0 && seq != h.remSeq) {
+		return false
+	}
+	if err != nil {
+		h.remDryRunOK = false
+		h.remConfirmApply = false
+		h.remDryRunMsg = err.Error()
+		h.inputErr = err.Error()
+		return true
+	}
+	h.inputErr = ""
+	if dryRun {
+		h.remDryRunOK = true
+		h.remDryRunMsg = msg
+	}
+	return true
 }
 
 func (h *Host) OpenHelp() {
@@ -167,6 +227,50 @@ func (h *Host) OpenCanI(saNS, saName, defaultNS string) {
 	h.input = "get pods " + nsHint
 	h.inputErr = ""
 	h.canIResult = nil
+	h.canILocalMatches = nil
+}
+
+func (h *Host) OpenWhoCan(defaultNS string) {
+	h.kind = KindWhoCan
+	h.title = "Who-Can Reverse RBAC Lookup (In-Memory)"
+	nsHint := defaultNS
+	if nsHint == "" || nsHint == "all" {
+		nsHint = "all"
+	}
+	h.input = "get secrets " + nsHint
+	h.inputErr = ""
+	h.cursor = 0
+	h.whoCanExpandGroups = true
+	h.whoCanQueried = false
+	h.whoCanMatches = nil
+}
+
+func (h *Host) OpenRemediation(cp *rbac.ChokePoint, plan *rbac.RemediationPlan, readOnly bool) {
+	h.kind = KindRemediation
+	h.remSeq++
+	h.title = "Minimal-Change RBAC Remediation Preview"
+	if plan != nil {
+		tgt := plan.Name
+		if plan.Namespace != "" {
+			tgt = plan.Namespace + "/" + plan.Name
+		}
+		h.title = fmt.Sprintf("Remediation Preview (%s %s)", plan.TargetKind.DisplayName(), tgt)
+	}
+	h.remChoke = cp
+	h.remPlan = plan
+	h.remDryRunOK = false
+	h.remDryRunMsg = ""
+	h.remConfirmApply = false
+	h.remReadOnly = readOnly
+	h.inputErr = ""
+}
+
+func (h *Host) OpenPolicyPreview(title, summary, yamlText string) {
+	h.kind = KindPolicyPreview
+	h.policyTitle = title
+	h.policySummary = summary
+	h.policyYAML = yamlText
+	h.inputErr = ""
 }
 
 func (h *Host) OpenTokenResult(res *k8s.SATokenResult) {
@@ -210,6 +314,15 @@ func (h *Host) Close() {
 	h.input = ""
 	h.inputErr = ""
 	h.canIResult = nil
+	h.canILocalMatches = nil
+	h.whoCanMatches = nil
+	h.whoCanQueried = false
+	h.remChoke = nil
+	h.remPlan = nil
+	h.remDryRunOK = false
+	h.remDryRunMsg = ""
+	h.remConfirmApply = false
+	h.policyYAML = ""
 	h.tokenResult = nil
 }
 
@@ -234,6 +347,12 @@ func (h *Host) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return h, h.handleBindSAKey(km)
 	case KindCanI:
 		return h, h.handleCanIKey(km)
+	case KindWhoCan:
+		return h, h.handleWhoCanKey(km)
+	case KindRemediation:
+		return h, h.handleRemediationKey(km)
+	case KindPolicyPreview:
+		return h, h.handlePolicyPreviewKey(km)
 	case KindTokenResult:
 		return h, h.handleTokenResultKey(km)
 	case KindIRHunt:
@@ -267,7 +386,13 @@ func (h *Host) View() string {
 	case KindBindSA:
 		boxW, content = h.renderBindSA()
 	case KindCanI:
-		boxW, content = h.renderCanI()
+		boxW, content = h.renderCanI(termW)
+	case KindWhoCan:
+		boxW, content = h.renderWhoCan(termW, termH)
+	case KindRemediation:
+		boxW, content = h.renderRemediation(termW)
+	case KindPolicyPreview:
+		boxW, content = h.renderPolicyPreview(termW, termH)
 	case KindTokenResult:
 		boxW, content = h.renderTokenResult()
 	case KindIRHunt:

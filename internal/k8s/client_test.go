@@ -16,6 +16,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	authzv1 "k8s.io/api/authorization/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -422,6 +423,206 @@ func TestListResourcesAndRBACHelpers(t *testing.T) {
 	}
 	if len(list.Items) != 1 || list.Items[0].Status != "cluster-admin (!)" || list.Items[0].Health != HealthWarn {
 		t.Fatalf("unexpected SA row: %+v", list.Items)
+	}
+}
+
+func TestCheckPermissionSplitsSubresourceAndInfersAPIGroup(t *testing.T) {
+	var gotSAR authzv1.SubjectAccessReview
+	cl := newMockK8sClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/apis/authorization.k8s.io/v1/subjectaccessreviews" {
+			_ = json.NewDecoder(r.Body).Decode(&gotSAR)
+			gotSAR.Status.Allowed = true
+			gotSAR.Status.Reason = "RBAC: allowed by RoleBinding"
+			writeK8sJSON(w, http.StatusCreated, gotSAR)
+			return
+		}
+		writeK8sJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+	}, true)
+
+	res, err := cl.CheckPermissionWithName(context.Background(), "prod", "ci-bot", "prod", "create", "pods/exec", "", "web-0")
+	if err != nil {
+		t.Fatalf("CheckPermissionWithName failed: %v", err)
+	}
+	if !res.Allowed || res.Resource != "pods/exec" || res.Subresource != "exec" || res.ResourceName != "web-0" {
+		t.Fatalf("unexpected PermissionCheckResult: %+v", res)
+	}
+	ra := gotSAR.Spec.ResourceAttributes
+	if ra == nil || ra.Resource != "pods" || ra.Subresource != "exec" || ra.Name != "web-0" || ra.Group != "" {
+		t.Fatalf("SAR ResourceAttributes did not split subresource properly: %+v", ra)
+	}
+
+	// Verify extended API group inference
+	if g := inferAPIGroup("certificatesigningrequests/approval"); g != "certificates.k8s.io" {
+		t.Fatalf("expected certificates.k8s.io for CSR approval, got %q", g)
+	}
+	if g := inferAPIGroup("mutatingwebhookconfigurations"); g != "admissionregistration.k8s.io" {
+		t.Fatalf("expected admissionregistration.k8s.io for webhooks, got %q", g)
+	}
+}
+
+func TestServiceAccountDetailNoNPlusOneImplicitGroupsAndAggregatedOrigin(t *testing.T) {
+	var mu sync.Mutex
+	roleGetCount := 0
+	crGetCount := 0
+
+	cl := newMockK8sClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/namespaces/prod/serviceaccounts/app-sa":
+			writeK8sJSON(w, http.StatusOK, corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "app-sa",
+					Namespace:   "prod",
+					Annotations: map[string]string{"eks.amazonaws.com/role-arn": "arn:aws:iam::123456789012:role/app-role"},
+				},
+			})
+		case "/apis/rbac.authorization.k8s.io/v1/roles":
+			writeK8sJSON(w, http.StatusOK, rbacv1.RoleList{
+				Items: []rbacv1.Role{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "secret-reader", Namespace: "prod"},
+						Rules: []rbacv1.PolicyRule{
+							{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get"}},
+						},
+					},
+				},
+			})
+		case "/apis/rbac.authorization.k8s.io/v1/clusterroles":
+			writeK8sJSON(w, http.StatusOK, rbacv1.ClusterRoleList{
+				Items: []rbacv1.ClusterRole{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "edit"},
+						AggregationRule: &rbacv1.AggregationRule{
+							ClusterRoleSelectors: []metav1.LabelSelector{
+								{MatchLabels: map[string]string{"rbac.authorization.k8s.io/aggregate-to-edit": "true"}},
+							},
+						},
+					},
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:   "thirdparty-exec-ext",
+							Labels: map[string]string{"rbac.authorization.k8s.io/aggregate-to-edit": "true"},
+						},
+						Rules: []rbacv1.PolicyRule{
+							{APIGroups: []string{""}, Resources: []string{"pods/exec"}, Verbs: []string{"create"}},
+						},
+					},
+				},
+			})
+		case "/apis/rbac.authorization.k8s.io/v1/rolebindings":
+			writeK8sJSON(w, http.StatusOK, rbacv1.RoleBindingList{
+				Items: []rbacv1.RoleBinding{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "direct-secrets", Namespace: "prod"},
+						RoleRef:    rbacv1.RoleRef{Kind: "Role", Name: "secret-reader"},
+						Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: "prod", Name: "app-sa"}},
+					},
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "implicit-ns-edit", Namespace: "prod"},
+						RoleRef:    rbacv1.RoleRef{Kind: "ClusterRole", Name: "edit"},
+						Subjects:   []rbacv1.Subject{{Kind: rbacv1.GroupKind, Name: "system:serviceaccounts:prod"}},
+					},
+				},
+			})
+		case "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings":
+			writeK8sJSON(w, http.StatusOK, rbacv1.ClusterRoleBindingList{})
+		default:
+			if strings.HasPrefix(r.URL.Path, "/apis/rbac.authorization.k8s.io/v1/namespaces/prod/roles/") {
+				mu.Lock()
+				roleGetCount++
+				mu.Unlock()
+			}
+			if strings.HasPrefix(r.URL.Path, "/apis/rbac.authorization.k8s.io/v1/clusterroles/") {
+				mu.Lock()
+				crGetCount++
+				mu.Unlock()
+			}
+			writeK8sJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+		}
+	}, true)
+
+	det, err := cl.GetDetail(context.Background(), KindServiceAccounts, "prod", "app-sa")
+	if err != nil {
+		t.Fatalf("GetDetail SA failed: %v", err)
+	}
+	if roleGetCount != 0 || crGetCount != 0 {
+		t.Fatalf("expected 0 per-binding Role/ClusterRole Get calls (no N+1), got roleGets=%d crGets=%d", roleGetCount, crGetCount)
+	}
+	if len(det.Rules) != 2 {
+		t.Fatalf("expected 2 effective rules (direct secret read + implicit aggregated pods/exec), got %d: %+v", len(det.Rules), det.Rules)
+	}
+	foundSecret, foundImplicitAgg := false, false
+	for _, r := range det.Rules {
+		if r.Resources == "secrets" && r.HighRisk {
+			foundSecret = true
+		}
+		if r.Resources == "pods/exec" && strings.Contains(r.Source, "Group:system:serviceaccounts:prod") && strings.Contains(r.Source, "Aggregated<-thirdparty-exec-ext") {
+			foundImplicitAgg = true
+		}
+	}
+	if !foundSecret {
+		t.Fatalf("expected get secrets rule flagged HighRisk, got %+v", det.Rules)
+	}
+	if !foundImplicitAgg {
+		t.Fatalf("expected implicit group + aggregated child source annotation, got %+v", det.Rules)
+	}
+
+	// Verify IsHighRiskRule bug fix: get secrets = true, wildcard verb on benign events = false
+	if !IsHighRiskRule(rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get"}}) {
+		t.Fatalf("IsHighRiskRule must flag get secrets")
+	}
+	if IsHighRiskRule(rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"*"}}) {
+		t.Fatalf("IsHighRiskRule must NOT blindly flag wildcard verbs on benign resource 'events'")
+	}
+}
+
+func TestFetchLegacySATokenSecretMetadataAndRemediationGuard(t *testing.T) {
+	var gotAccept, gotFieldSelector string
+	var gotDryRun string
+	cl := newMockK8sClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/secrets":
+			gotAccept = r.Header.Get("Accept")
+			gotFieldSelector = r.URL.Query().Get("fieldSelector")
+			writeK8sJSON(w, http.StatusOK, metav1.PartialObjectMetadataList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "meta.k8s.io/v1", Kind: "PartialObjectMetadataList"},
+				Items: []metav1.PartialObjectMetadata{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Namespace:   "prod",
+							Name:        "legacy-sa-token-abc",
+							Annotations: map[string]string{"kubernetes.io/service-account.name": "legacy-sa"},
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/namespaces/prod/serviceaccounts/legacy-sa":
+			gotDryRun = r.URL.Query().Get("dryRun")
+			writeK8sJSON(w, http.StatusOK, corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "legacy-sa"}})
+		default:
+			writeK8sJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+		}
+	}, false)
+
+	meta, warns := cl.FetchLegacySATokenSecretMetadata(context.Background(), "all")
+	if len(warns) != 0 || len(meta) != 1 || meta[0].ServiceAccountName != "legacy-sa" {
+		t.Fatalf("unexpected SecretMeta: meta=%+v warns=%v", meta, warns)
+	}
+	if !strings.Contains(gotAccept, "PartialObjectMetadataList") || gotFieldSelector != "type=kubernetes.io/service-account-token" {
+		t.Fatalf("expected PartialObjectMetadataList + type fieldSelector, got Accept=%q fieldSelector=%q", gotAccept, gotFieldSelector)
+	}
+
+	// Verify Server-Side Dry-Run query param is passed to API server
+	msg, err := cl.ApplyRBACRemediation(context.Background(), KindServiceAccounts, "prod", "legacy-sa", "application/merge-patch+json", []byte(`{"automountServiceAccountToken":false}`), false, true)
+	if err != nil || !strings.Contains(msg, "Dry-Run OK") || gotDryRun != metav1.DryRunAll {
+		t.Fatalf("expected Dry-Run OK with dryRun=All, got msg=%q err=%v dryRun=%q", msg, err, gotDryRun)
+	}
+
+	// Verify --readonly strictly blocks ApplyRBACRemediation
+	roCl := newMockK8sClient(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected HTTP call in read-only mode: %s %s", r.Method, r.URL.Path)
+	}, true)
+	if _, err := roCl.ApplyRBACRemediation(context.Background(), KindServiceAccounts, "prod", "legacy-sa", "application/merge-patch+json", []byte(`{}`), false, false); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly in read-only mode, got %v", err)
 	}
 }
 

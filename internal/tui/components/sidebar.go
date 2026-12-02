@@ -55,6 +55,7 @@ var NavEntries = []NavEntry{
 	{Title: "Events", Kind: k8s.KindEvents, Hotkey: "8"},
 
 	{IsHeader: true, Title: "RBAC & AUTH"},
+	{Title: "RBAC Audit", Kind: k8s.KindRBACAudit},
 	{Title: "ServiceAccounts", Kind: k8s.KindServiceAccounts, Hotkey: "9"},
 	{Title: "Roles", Kind: k8s.KindRoles},
 	{Title: "ClusterRoles", Kind: k8s.KindClusterRoles},
@@ -74,6 +75,7 @@ type Sidebar struct {
 	activeKind k8s.ResourceKind
 	issueCount int
 	irAlerts   int
+	rbacCrit   int
 }
 
 // NewSidebar constructs a Sidebar starting on Pods.
@@ -99,6 +101,10 @@ func (s *Sidebar) SetSize(w, h int)     { s.width = w; s.height = h }
 func (s *Sidebar) SetBadges(issues, irAlerts int) {
 	s.issueCount = issues
 	s.irAlerts = irAlerts
+}
+
+func (s *Sidebar) SetRBACCritBadge(rbacCrit int) {
+	s.rbacCrit = rbacCrit
 }
 
 // SetDynamicEntries replaces optional dynamic entries appended after built-ins (e.g. CRDs in Phase 3).
@@ -243,6 +249,8 @@ func (s *Sidebar) View() string {
 			label = fmt.Sprintf("Health (%d)", s.issueCount)
 		} else if e.Kind == k8s.KindIR && s.irAlerts > 0 {
 			label = fmt.Sprintf("IR Hunt (%d)", s.irAlerts)
+		} else if e.Kind == k8s.KindRBACAudit && s.rbacCrit > 0 {
+			label = fmt.Sprintf("RBAC Audit (%d)", s.rbacCrit)
 		}
 		prefix := "  "
 		if e.Kind == s.activeKind {
@@ -263,7 +271,7 @@ func (s *Sidebar) View() string {
 			lines = append(lines, styles.SelectedRow.Render(line))
 		case e.Kind == s.activeKind:
 			lines = append(lines, lipgloss.NewStyle().Foreground(styles.ColorPrimary).Bold(true).Render(line))
-		case (e.Kind == k8s.KindHealth && s.issueCount > 0) || (e.Kind == k8s.KindIR && s.irAlerts > 0):
+		case (e.Kind == k8s.KindHealth && s.issueCount > 0) || (e.Kind == k8s.KindIR && s.irAlerts > 0) || (e.Kind == k8s.KindRBACAudit && s.rbacCrit > 0):
 			lines = append(lines, styles.Err.Render(line))
 		default:
 			lines = append(lines, styles.Text.Render(line))

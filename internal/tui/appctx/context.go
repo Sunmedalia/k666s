@@ -9,6 +9,7 @@ import (
 	"k666s/internal/k8s"
 	"k666s/internal/k8s/discovery"
 	"k666s/internal/k8s/store"
+	"k666s/internal/rbac"
 	"k666s/internal/tui/task"
 )
 
@@ -29,6 +30,7 @@ type Context struct {
 	Tasks       *task.Manager
 	Snapshot    *k8s.ClusterSnapshot
 	Report      *diag.Report
+	RBACReport  *rbac.RBACReport
 	Namespaces  []string
 	LastRefresh time.Time
 	Loading     bool

@@ -57,6 +57,7 @@ type App struct {
 	overview *pages.OverviewPage
 	health   *pages.HealthPage
 	ir       *pages.IRPage
+	rbac     *pages.RBACPage
 	detail   *pages.DetailPage
 	logs     *pages.LogPage
 	yaml     *pages.YAMLPage
@@ -136,6 +137,7 @@ func NewAppWithOptions(client *k8s.Client, namespace string, refresh time.Durati
 		overview:        pages.NewOverviewPage(ctx),
 		health:          pages.NewHealthPage(ctx),
 		ir:              pages.NewIRPage(ctx),
+		rbac:            pages.NewRBACPage(ctx),
 		detail:          pages.NewDetailPage(ctx),
 		logs:            logPage,
 		yaml:            pages.NewYAMLPage(ctx, true),
@@ -160,6 +162,7 @@ func (a *App) ActiveKind() k8s.ResourceKind   { return a.activeKind }
 func (a *App) TablePage() *pages.TablePage    { return a.table }
 func (a *App) HealthPage() *pages.HealthPage  { return a.health }
 func (a *App) IRPage() *pages.IRPage          { return a.ir }
+func (a *App) RBACPage() *pages.RBACPage      { return a.rbac }
 func (a *App) DetailPage() *pages.DetailPage  { return a.detail }
 func (a *App) LogPage() *pages.LogPage        { return a.logs }
 func (a *App) YAMLPage() *pages.YAMLPage      { return a.yaml }
@@ -339,6 +342,14 @@ func (a *App) handleRootGlobalKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 			}
 			return true, tea.Batch(a.fetchIRScanCmd(), a.fetchSnapshotCmd())
 		}
+		if a.activeKind == k8s.KindRBACAudit {
+			a.ctx.Loading = true
+			a.setToast("Refreshing RBAC attack path graph...", false)
+			if a.ctx.Store != nil {
+				return true, tea.Batch(a.fetchRBACAuditCmd(), a.refreshFromStoreCmd())
+			}
+			return true, tea.Batch(a.fetchRBACAuditCmd(), a.fetchSnapshotCmd())
+		}
 		if a.ctx.Store != nil {
 			a.setToast("Refreshed from live informer cache", false)
 			cmds := []tea.Cmd{a.refreshFromStoreCmd(), a.fetchNamespacesCmd()}
@@ -357,7 +368,7 @@ func (a *App) handleRootGlobalKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 func (a *App) cycleBaseFocus() {
 	switch a.focus.Base() {
 	case focus.AreaMain:
-		if a.quick.IsOpen() && a.activeKind != k8s.KindOverview && a.activeKind != k8s.KindIR {
+		if a.quick.IsOpen() && a.activeKind != k8s.KindOverview && a.activeKind != k8s.KindIR && a.activeKind != k8s.KindRBACAudit {
 			a.focus.SetBase(focus.AreaQuick)
 		} else if !a.sidebar.Collapsed() {
 			a.focus.SetBase(focus.AreaSidebar)
@@ -404,7 +415,7 @@ func (a *App) mainPaneDims() (sideW, mainW, bodyH int) {
 }
 
 func (a *App) mainSplitHeights(bodyH int) (topH, bottomH int) {
-	if !a.quick.IsOpen() || a.activeKind == k8s.KindOverview || a.activeKind == k8s.KindIR || bodyH < 16 {
+	if !a.quick.IsOpen() || a.activeKind == k8s.KindOverview || a.activeKind == k8s.KindIR || a.activeKind == k8s.KindRBACAudit || bodyH < 16 {
 		return bodyH, 0
 	}
 	bottomH = styles.MaxInt(bodyH*45/100, 9)
@@ -424,6 +435,7 @@ func (a *App) syncPageSizes() {
 	a.overview.SetSize(mainW, bodyH)
 	a.health.SetSize(mainW, topH)
 	a.ir.SetSize(mainW, topH)
+	a.rbac.SetSize(mainW, bodyH)
 	a.quick.SetSize(mainW, bottomH)
 	fullH := styles.MaxInt(a.ctx.Height-3, 8)
 	a.detail.SetSize(a.ctx.Width, fullH)
@@ -452,7 +464,7 @@ func (a *App) popSubPage() tea.Cmd {
 	if a.ctx.Store != nil {
 		return nil
 	}
-	if a.isRootView() && a.ctx.Client != nil && time.Since(a.ctx.LastRefresh) >= a.refreshInterval && a.activeKind != k8s.KindIR {
+	if a.isRootView() && a.ctx.Client != nil && time.Since(a.ctx.LastRefresh) >= a.refreshInterval && a.activeKind != k8s.KindIR && a.activeKind != k8s.KindRBACAudit {
 		if a.activeMeta == nil && (isSnapshotBackedKind(a.activeKind) || a.activeKind == k8s.KindOverview || a.activeKind == k8s.KindHealth) {
 			return a.fetchSnapshotCmd()
 		}
@@ -469,6 +481,8 @@ func (a *App) rootPageForKind(kind k8s.ResourceKind) router.Page {
 		return a.health
 	case k8s.KindIR:
 		return a.ir
+	case k8s.KindRBACAudit:
+		return a.rbac
 	default:
 		a.table.SetKind(kind)
 		return a.table
@@ -476,7 +490,7 @@ func (a *App) rootPageForKind(kind k8s.ResourceKind) router.Page {
 }
 
 func (a *App) switchKind(kind k8s.ResourceKind) tea.Cmd {
-	if a.activeKind == kind && a.activeMeta == nil && a.isRootView() && a.table.List() != nil && kind != k8s.KindOverview && kind != k8s.KindHealth {
+	if a.activeKind == kind && a.activeMeta == nil && a.isRootView() && a.table.List() != nil && kind != k8s.KindOverview && kind != k8s.KindHealth && kind != k8s.KindRBACAudit {
 		return nil
 	}
 	a.activeKind = kind
@@ -502,15 +516,24 @@ func (a *App) switchKind(kind k8s.ResourceKind) tea.Cmd {
 		a.ctx.Loading = true
 		return a.fetchIRScanCmd()
 	}
+	if kind == k8s.KindRBACAudit {
+		if a.rbac.Report() == nil {
+			a.ctx.Loading = true
+			return a.fetchRBACAuditCmd()
+		}
+		return nil
+	}
 	if a.ctx.Store != nil && isSnapshotBackedKind(kind) {
 		snap := a.ctx.Store.SnapshotFromCache(a.ctx.Namespace)
 		a.ctx.Snapshot = snap
 		if list, ok := k8s.BuildListFromSnapshot(snap, kind, a.ctx.Namespace); ok {
+			a.enrichSAListWithRBAC(list)
 			a.table.SetData(list)
 			return nil
 		}
 	}
 	if list, ok := k8s.BuildListFromSnapshot(a.ctx.Snapshot, kind, a.ctx.Namespace); ok {
+		a.enrichSAListWithRBAC(list)
 		a.table.SetData(list)
 		return nil
 	}
@@ -626,11 +649,12 @@ func (a *App) View() string {
 		a.overview.SetFocused(mainFocused)
 		a.health.SetFocused(mainFocused)
 		a.ir.SetFocused(mainFocused)
+		a.rbac.SetFocused(mainFocused)
 		a.table.SetFocused(mainFocused)
 
 		var mainPanel string
 		if cur := a.router.Current(); cur != nil {
-			if a.activeKind == k8s.KindOverview {
+			if a.activeKind == k8s.KindOverview || a.activeKind == k8s.KindRBACAudit {
 				cur.SetSize(mainW, bodyH)
 			} else {
 				cur.SetSize(mainW, topH)
@@ -650,6 +674,7 @@ func (a *App) View() string {
 			a.sidebar.SetSize(sideW, bodyH)
 			a.sidebar.SetFocused(a.focus.Top() == focus.AreaSidebar)
 			a.sidebar.SetBadges(issues, a.ir.AlertBadgeCount())
+			a.sidebar.SetRBACCritBadge(a.rbac.CriticalBadgeCount())
 			body = lipgloss.JoinHorizontal(lipgloss.Top, a.sidebar.View(), mainPanel)
 		} else {
 			body = mainPanel
