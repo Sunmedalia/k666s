@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+	"k666s/internal/rbac/rules"
 )
 
 func (c *Client) listServiceAccounts(ctx context.Context, ns string, allNS bool) (*ResourceList, error) {
@@ -263,56 +264,116 @@ func (c *Client) getServiceAccountDetail(ctx context.Context, namespace, name st
 	}
 
 	// Resolve all RoleBindings & ClusterRoleBindings granting permissions to this SA
-	var rules []PolicyRuleView
+	// Batch-list Roles and ClusterRoles once to eliminate N+1 API requests.
+	roleMap := make(map[string]rbacv1.Role)
+	if allRoles, rerr := cs.RbacV1().Roles(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); rerr == nil {
+		for _, r := range allRoles.Items {
+			roleMap[r.Namespace+"/"+r.Name] = r
+		}
+	} else if nsRoles, nerr := cs.RbacV1().Roles(sa.Namespace).List(ctx, metav1.ListOptions{}); nerr == nil {
+		for _, r := range nsRoles.Items {
+			roleMap[r.Namespace+"/"+r.Name] = r
+		}
+	}
+	var expandedCRs map[string]*rules.ExpandedClusterRole
+	if allCRs, cerr := cs.RbacV1().ClusterRoles().List(ctx, metav1.ListOptions{}); cerr == nil {
+		expandedCRs = rules.ExpandAggregatedClusterRoles(allCRs.Items)
+	}
+
+	resolveRoleRules := func(roleKind, roleNS, roleName string) []rules.AttributedRule {
+		if roleKind == "ClusterRole" {
+			if expandedCRs != nil {
+				if exp, ok := expandedCRs[roleName]; ok {
+					return exp.Rules
+				}
+			}
+			// Fallback single Get only if ClusterRole list was forbidden.
+			if cr, cerr := cs.RbacV1().ClusterRoles().Get(ctx, roleName, metav1.GetOptions{}); cerr == nil {
+				out := make([]rules.AttributedRule, 0, len(cr.Rules))
+				for _, r := range cr.Rules {
+					out = append(out, rules.AttributedRule{Rule: r})
+				}
+				return out
+			}
+			return nil
+		}
+		if r, ok := roleMap[roleNS+"/"+roleName]; ok {
+			out := make([]rules.AttributedRule, 0, len(r.Rules))
+			for _, pr := range r.Rules {
+				out = append(out, rules.AttributedRule{Rule: pr})
+			}
+			return out
+		}
+		if r, rerr := cs.RbacV1().Roles(roleNS).Get(ctx, roleName, metav1.GetOptions{}); rerr == nil {
+			out := make([]rules.AttributedRule, 0, len(r.Rules))
+			for _, pr := range r.Rules {
+				out = append(out, rules.AttributedRule{Rule: pr})
+			}
+			return out
+		}
+		return nil
+	}
+
+	var effRules []PolicyRuleView
 	var rels []ResourceRef
 	bindingCount := 0
+	implicitBindingCount := 0
 
 	if rbs, err := cs.RbacV1().RoleBindings(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); err == nil {
 		for _, rb := range rbs.Items {
-			if !subjectsContainSA(rb.Subjects, rb.Namespace, sa.Namespace, sa.Name) {
+			matched, viaGroup := rules.SubjectsMatchSA(rb.Subjects, rb.Namespace, sa.Namespace, sa.Name)
+			if !matched {
 				continue
 			}
 			bindingCount++
+			viaTag := ""
+			relLabel := "RoleBinding"
+			if viaGroup != "" {
+				implicitBindingCount++
+				viaTag = " [via " + viaGroup + "]"
+				relLabel = "Implicit RB"
+			}
 			rels = append(rels, ResourceRef{
-				Relation:  "RoleBinding",
+				Relation:  relLabel,
 				Kind:      KindRoleBindings,
 				Namespace: rb.Namespace,
 				Name:      rb.Name,
-				Status:    rb.RoleRef.Kind + "/" + rb.RoleRef.Name,
+				Status:    rb.RoleRef.Kind + "/" + rb.RoleRef.Name + viaTag,
 				Health:    HealthOK,
 			})
 			rk := KindRoles
 			rns := rb.Namespace
-			var prules []rbacv1.PolicyRule
 			if rb.RoleRef.Kind == "ClusterRole" {
 				rk = KindClusterRoles
 				rns = ""
-				if cr, cerr := cs.RbacV1().ClusterRoles().Get(ctx, rb.RoleRef.Name, metav1.GetOptions{}); cerr == nil {
-					prules = cr.Rules
-				}
-			} else {
-				if r, rerr := cs.RbacV1().Roles(rb.Namespace).Get(ctx, rb.RoleRef.Name, metav1.GetOptions{}); rerr == nil {
-					prules = r.Rules
-				}
 			}
+			arules := resolveRoleRules(rb.RoleRef.Kind, rb.Namespace, rb.RoleRef.Name)
 			rels = append(rels, ResourceRef{
 				Relation:  "Granted " + rb.RoleRef.Kind,
 				Kind:      rk,
 				Namespace: rns,
 				Name:      rb.RoleRef.Name,
-				Status:    "scope: " + rb.Namespace,
+				Status:    "scope: " + rb.Namespace + viaTag,
 			})
-			src := fmt.Sprintf("%s/%s (via RB %s)", rb.RoleRef.Kind, rb.RoleRef.Name, rb.Name)
-			rules = append(rules, policyRulesToViews(prules, rb.Namespace, src)...)
+			src := fmt.Sprintf("%s/%s (via RB %s)%s", rb.RoleRef.Kind, rb.RoleRef.Name, rb.Name, viaTag)
+			effRules = append(effRules, attributedRulesToViews(arules, rb.Namespace, src, false)...)
 		}
 	}
 
 	if crbs, err := cs.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{}); err == nil {
 		for _, crb := range crbs.Items {
-			if !subjectsContainSA(crb.Subjects, "", sa.Namespace, sa.Name) {
+			matched, viaGroup := rules.SubjectsMatchSA(crb.Subjects, "", sa.Namespace, sa.Name)
+			if !matched {
 				continue
 			}
 			bindingCount++
+			viaTag := ""
+			relLabel := "ClusterRoleBinding"
+			if viaGroup != "" {
+				implicitBindingCount++
+				viaTag = " [via " + viaGroup + "]"
+				relLabel = "Implicit CRB"
+			}
 			hl := HealthOK
 			if crb.RoleRef.Name == "cluster-admin" && !isSystemNamespace(sa.Namespace) {
 				hl = HealthWarn
@@ -320,23 +381,22 @@ func (c *Client) getServiceAccountDetail(ctx context.Context, namespace, name st
 				detail.Status = "cluster-admin"
 			}
 			rels = append(rels, ResourceRef{
-				Relation: "ClusterRoleBinding",
+				Relation: relLabel,
 				Kind:     KindClusterRoleBindings,
 				Name:     crb.Name,
-				Status:   "ClusterRole/" + crb.RoleRef.Name,
+				Status:   "ClusterRole/" + crb.RoleRef.Name + viaTag,
 				Health:   hl,
 			})
 			rels = append(rels, ResourceRef{
 				Relation: "Granted ClusterRole",
 				Kind:     KindClusterRoles,
 				Name:     crb.RoleRef.Name,
-				Status:   "scope: * (cluster-wide)",
+				Status:   "scope: * (cluster-wide)" + viaTag,
 				Health:   hl,
 			})
-			if cr, cerr := cs.RbacV1().ClusterRoles().Get(ctx, crb.RoleRef.Name, metav1.GetOptions{}); cerr == nil {
-				src := fmt.Sprintf("ClusterRole/%s (via CRB %s)", crb.RoleRef.Name, crb.Name)
-				rules = append(rules, policyRulesToViews(cr.Rules, "*", src)...)
-			}
+			arules := resolveRoleRules("ClusterRole", "", crb.RoleRef.Name)
+			src := fmt.Sprintf("ClusterRole/%s (via CRB %s)%s", crb.RoleRef.Name, crb.Name, viaTag)
+			effRules = append(effRules, attributedRulesToViews(arules, "*", src, true)...)
 		}
 	}
 
@@ -365,7 +425,22 @@ func (c *Client) getServiceAccountDetail(ctx context.Context, namespace, name st
 		rels = append(rels, ResourceRef{Relation: "Secret", Kind: KindSecrets, Namespace: sa.Namespace, Name: s.Name})
 	}
 
-	detail.Rules = rules
+	bindDesc := fmt.Sprintf("%d bindings (%d via implicit groups) | %d effective rules (switch to Rules tab)", bindingCount, implicitBindingCount, len(effRules))
+	if implicitBindingCount == 0 {
+		bindDesc = fmt.Sprintf("%d bindings | %d effective rules (switch to Rules tab)", bindingCount, len(effRules))
+	}
+
+	cloudIAMs := rules.DetectCloudIAMAnnotations(sa.Annotations)
+	cloudDisp := "-"
+	if len(cloudIAMs) > 0 {
+		parts := make([]string, 0, len(cloudIAMs))
+		for _, ciam := range cloudIAMs {
+			parts = append(parts, fmt.Sprintf("%s: %s", ciam.Provider, ciam.Identity))
+		}
+		cloudDisp = strings.Join(parts, "; ")
+	}
+
+	detail.Rules = effRules
 	detail.Relations = rels
 	detail.Sections = []DetailSection{
 		{
@@ -374,11 +449,13 @@ func (c *Client) getServiceAccountDetail(ctx context.Context, namespace, name st
 				{Key: "Name", Value: sa.Name},
 				{Key: "Namespace", Value: sa.Namespace},
 				{Key: "RBAC Subject", Value: fmt.Sprintf("system:serviceaccount:%s:%s", sa.Namespace, sa.Name)},
-				{Key: "Bindings / Rules", Value: fmt.Sprintf("%d bindings | %d effective rules (switch to Rules tab)", bindingCount, len(rules)), Level: detail.Health},
+				{Key: "Implicit Groups", Value: fmt.Sprintf("system:serviceaccounts:%s, system:serviceaccounts, system:authenticated", sa.Namespace)},
+				{Key: "Bindings / Rules", Value: bindDesc, Level: detail.Health},
 				{Key: "Automount Token", Value: autoMount},
+				{Key: "Cloud IAM", Value: cloudDisp},
 				{Key: "Secrets", Value: emptyDash(strings.Join(secNames, ", "))},
 				{Key: "ImagePullSecrets", Value: emptyDash(strings.Join(imgPulls, ", "))},
-				{Key: "Quick Actions", Value: "B Bind Role | T Issue Token & Export kubeconfig | I Can-I Check"},
+				{Key: "Quick Actions", Value: "B Bind Role | T Issue Token & Export kubeconfig | I Can-I Check | G Gen Policy"},
 				{Key: "Created", Value: formatTimestamp(sa.CreationTimestamp.Time)},
 			},
 		},
@@ -443,12 +520,44 @@ func (c *Client) getClusterRoleDetail(ctx context.Context, name string) (*Resour
 	if err != nil {
 		return nil, err
 	}
-	summary, highRisk := summarizePolicyRules(cr.Rules)
+
+	var ruleViews []PolicyRuleView
+	var contributing []string
+	rawRules := cr.Rules
+	if cr.AggregationRule != nil && len(cr.AggregationRule.ClusterRoleSelectors) > 0 {
+		if allCRs, lerr := cs.RbacV1().ClusterRoles().List(ctx, metav1.ListOptions{}); lerr == nil {
+			expanded := rules.ExpandAggregatedClusterRoles(allCRs.Items)
+			if exp, ok := expanded[cr.Name]; ok {
+				contributing = exp.ContributingRoles
+				ruleViews = attributedRulesToViews(exp.Rules, "*", "ClusterRole/"+cr.Name, true)
+				rawRules = make([]rbacv1.PolicyRule, 0, len(exp.Rules))
+				for _, ar := range exp.Rules {
+					rawRules = append(rawRules, ar.Rule)
+				}
+			}
+		}
+	}
+	if ruleViews == nil {
+		ruleViews = policyRulesToViews(cr.Rules, "*", "ClusterRole/"+cr.Name)
+	}
+
+	summary, highRisk := summarizePolicyRules(rawRules)
 	hl := HealthOK
 	st := "Normal"
 	if highRisk && !strings.HasPrefix(cr.Name, "system:") {
 		hl = HealthWarn
 		st = "HighPrivilege"
+	}
+	overviewItems := []KeyValue{
+		{Key: "Name", Value: cr.Name},
+		{Key: "Rules", Value: fmt.Sprintf("%d rules (%s)", len(ruleViews), summary), Level: hl},
+		{Key: "Created", Value: formatTimestamp(cr.CreationTimestamp.Time)},
+	}
+	if len(contributing) > 0 {
+		overviewItems = append(overviewItems, KeyValue{
+			Key:   "Aggregated From",
+			Value: strings.Join(contributing, ", "),
+		})
 	}
 	detail := &ResourceDetail{
 		Kind:      KindClusterRoles,
@@ -456,18 +565,22 @@ func (c *Client) getClusterRoleDetail(ctx context.Context, name string) (*Resour
 		Status:    st,
 		Health:    hl,
 		RawObject: cr,
-		Rules:     policyRulesToViews(cr.Rules, "*", "ClusterRole/"+cr.Name),
+		Rules:     ruleViews,
 		Sections: []DetailSection{
 			{
 				Title: "ClusterRole Overview",
-				Items: []KeyValue{
-					{Key: "Name", Value: cr.Name},
-					{Key: "Rules", Value: fmt.Sprintf("%d rules (%s)", len(cr.Rules), summary), Level: hl},
-					{Key: "Created", Value: formatTimestamp(cr.CreationTimestamp.Time)},
-				},
+				Items: overviewItems,
 			},
 			buildMapSection("Labels", cr.Labels),
 		},
+	}
+	for _, child := range contributing {
+		detail.Relations = append(detail.Relations, ResourceRef{
+			Relation: "Aggregated Child",
+			Kind:     KindClusterRoles,
+			Name:     child,
+			Status:   "contributes rules",
+		})
 	}
 	if crbs, err := cs.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{}); err == nil {
 		for _, crb := range crbs.Items {
@@ -788,25 +901,36 @@ func (c *Client) ExportSAKubeconfig(res *SATokenResult) (string, error) {
 }
 
 // CheckPermission runs a SubjectAccessReview (for a ServiceAccount) or SelfSubjectAccessReview (current user).
+// Supports subresources such as "pods/exec" or "serviceaccounts/token".
 func (c *Client) CheckPermission(ctx context.Context, saNS, saName, targetNS, verb, resource, apiGroup string) (*PermissionCheckResult, error) {
+	return c.CheckPermissionWithName(ctx, saNS, saName, targetNS, verb, resource, apiGroup, "")
+}
+
+// CheckPermissionWithName runs a SubjectAccessReview or SelfSubjectAccessReview with full subresource
+// and optional resourceName support.
+func (c *Client) CheckPermissionWithName(ctx context.Context, saNS, saName, targetNS, verb, resource, apiGroup, resourceName string) (*PermissionCheckResult, error) {
 	verb = strings.TrimSpace(strings.ToLower(verb))
-	resource = strings.TrimSpace(strings.ToLower(resource))
-	if verb == "" || resource == "" {
-		return nil, fmt.Errorf("provide verb and resource, e.g.: get pods default")
+	res, sub := rules.ParseResourceSubresource(resource)
+	if verb == "" || res == "" {
+		return nil, fmt.Errorf("provide verb and resource, e.g.: get pods default or create pods/exec prod")
 	}
 	if apiGroup == "" {
-		apiGroup = inferAPIGroup(resource)
+		apiGroup = rules.InferAPIGroup(res)
 	}
 	if targetNS == "all" || targetNS == "*" {
 		targetNS = ""
 	}
+	resourceName = strings.TrimSpace(resourceName)
 	ra := &authzv1.ResourceAttributes{
-		Namespace: targetNS,
-		Verb:      verb,
-		Group:     apiGroup,
-		Resource:  resource,
+		Namespace:   targetNS,
+		Verb:        verb,
+		Group:       apiGroup,
+		Resource:    res,
+		Subresource: sub,
+		Name:        resourceName,
 	}
 
+	dispResource := rules.FormatResourceSubresource(res, sub)
 	cs := c.Clientset()
 	if saName != "" {
 		if saNS == "" {
@@ -825,14 +949,16 @@ func (c *Client) CheckPermission(ctx context.Context, saNS, saName, targetNS, ve
 			return nil, fmt.Errorf("SubjectAccessReview failed: %w", err)
 		}
 		return &PermissionCheckResult{
-			Subject:   user,
-			Namespace: targetNS,
-			Verb:      verb,
-			Resource:  resource,
-			APIGroup:  apiGroup,
-			Allowed:   resp.Status.Allowed,
-			Denied:    resp.Status.Denied,
-			Reason:    resp.Status.Reason,
+			Subject:      user,
+			Namespace:    targetNS,
+			Verb:         verb,
+			Resource:     dispResource,
+			Subresource:  sub,
+			ResourceName: resourceName,
+			APIGroup:     apiGroup,
+			Allowed:      resp.Status.Allowed,
+			Denied:       resp.Status.Denied,
+			Reason:       resp.Status.Reason,
 		}, nil
 	}
 
@@ -846,37 +972,35 @@ func (c *Client) CheckPermission(ctx context.Context, saNS, saName, targetNS, ve
 		return nil, fmt.Errorf("SelfSubjectAccessReview failed: %w", err)
 	}
 	return &PermissionCheckResult{
-		Subject:   "Current User (" + c.CurrentContext() + ")",
-		Namespace: targetNS,
-		Verb:      verb,
-		Resource:  resource,
-		APIGroup:  apiGroup,
-		Allowed:   resp.Status.Allowed,
-		Denied:    resp.Status.Denied,
-		Reason:    resp.Status.Reason,
+		Subject:      "Current User (" + c.CurrentContext() + ")",
+		Namespace:    targetNS,
+		Verb:         verb,
+		Resource:     dispResource,
+		Subresource:  sub,
+		ResourceName: resourceName,
+		APIGroup:     apiGroup,
+		Allowed:      resp.Status.Allowed,
+		Denied:       resp.Status.Denied,
+		Reason:       resp.Status.Reason,
 	}, nil
 }
 
 func inferAPIGroup(resource string) string {
-	switch resource {
-	case "deployments", "deploy", "statefulsets", "sts", "daemonsets", "ds", "replicasets", "rs":
-		return "apps"
-	case "jobs", "cronjobs", "cj":
-		return "batch"
-	case "ingresses", "ing", "networkpolicies", "netpol":
-		return "networking.k8s.io"
-	case "roles", "clusterroles", "rolebindings", "clusterrolebindings":
-		return "rbac.authorization.k8s.io"
-	case "storageclasses", "sc":
-		return "storage.k8s.io"
-	default:
-		return ""
-	}
+	return rules.InferAPIGroup(resource)
 }
 
-func policyRulesToViews(rules []rbacv1.PolicyRule, scope, source string) []PolicyRuleView {
-	out := make([]PolicyRuleView, 0, len(rules))
-	for _, r := range rules {
+func policyRulesToViews(policyRules []rbacv1.PolicyRule, scope, source string) []PolicyRuleView {
+	arules := make([]rules.AttributedRule, 0, len(policyRules))
+	for _, r := range policyRules {
+		arules = append(arules, rules.AttributedRule{Rule: r})
+	}
+	return attributedRulesToViews(arules, scope, source, scope == "*")
+}
+
+func attributedRulesToViews(arules []rules.AttributedRule, scope, source string, clusterScoped bool) []PolicyRuleView {
+	out := make([]PolicyRuleView, 0, len(arules))
+	for _, ar := range arules {
+		r := ar.Rule
 		groups := make([]string, 0, len(r.APIGroups))
 		for _, g := range r.APIGroups {
 			if g == "" {
@@ -891,47 +1015,40 @@ func policyRulesToViews(rules []rbacv1.PolicyRule, scope, source string) []Polic
 				resources = append(resources, "url:"+u)
 			}
 		}
+		src := source
+		if ar.AggregatedFrom != "" {
+			src += " [Aggregated<-" + ar.AggregatedFrom + "]"
+		}
+		matches := rules.ClassifyPolicyRule(r, clusterScoped)
+		highRisk := false
+		riskSev := ""
+		var ids []string
+		if len(matches) > 0 {
+			best := rules.HighestSeverity(matches)
+			riskSev = best.String()
+			highRisk = best <= rules.SeverityHigh
+			for _, m := range matches {
+				ids = append(ids, m.RuleID)
+			}
+		}
 		out = append(out, PolicyRuleView{
 			Scope:         scope,
-			Source:        source,
+			Source:        src,
 			APIGroups:     emptyDash(strings.Join(groups, ",")),
 			Resources:     emptyDash(strings.Join(resources, ",")),
 			ResourceNames: emptyDash(strings.Join(r.ResourceNames, ",")),
 			Verbs:         emptyDash(strings.Join(r.Verbs, ",")),
-			HighRisk:      IsHighRiskRule(r),
+			HighRisk:      highRisk,
+			RiskSeverity:  riskSev,
+			RuleIDs:       strings.Join(ids, ","),
 		})
 	}
 	return out
 }
 
-// IsHighRiskRule flags wildcard or dangerous privilege-escalation RBAC rules.
+// IsHighRiskRule delegates to the unified RBAC risk dictionary in internal/rbac/rules.
 func IsHighRiskRule(r rbacv1.PolicyRule) bool {
-	hasWildcardRes := false
-	hasSecret := false
-	for _, res := range r.Resources {
-		if res == "*" {
-			hasWildcardRes = true
-		}
-		if res == "secrets" || res == "pods/exec" {
-			hasSecret = true
-		}
-	}
-	for _, v := range r.Verbs {
-		switch v {
-		case "*":
-			if hasWildcardRes || hasSecret {
-				return true
-			}
-			return true
-		case "escalate", "bind", "impersonate":
-			return true
-		case "delete", "create", "patch", "update":
-			if hasWildcardRes {
-				return true
-			}
-		}
-	}
-	return false
+	return rules.IsHighRiskRule(r)
 }
 
 func summarizePolicyRules(rules []rbacv1.PolicyRule) (string, bool) {
@@ -985,22 +1102,6 @@ func formatSubjects(subs []rbacv1.Subject, defaultNS string) string {
 		}
 	}
 	return strings.Join(parts, ", ")
-}
-
-func subjectsContainSA(subs []rbacv1.Subject, bindingNS, saNS, saName string) bool {
-	for _, s := range subs {
-		if s.Kind != rbacv1.ServiceAccountKind {
-			continue
-		}
-		ns := s.Namespace
-		if ns == "" {
-			ns = bindingNS
-		}
-		if ns == saNS && s.Name == saName {
-			return true
-		}
-	}
-	return false
 }
 
 // IsSystemNamespace reports whether ns is a well-known Kubernetes control-plane/system namespace.

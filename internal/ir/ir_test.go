@@ -441,3 +441,58 @@ func TestSecurityHardeningBypassFixes(t *testing.T) {
 		t.Fatalf("node collector script should inspect host filesystem under /host")
 	}
 }
+
+func TestIRUnifiedRBACDetectsImplicitGroupsCSRAndNodeProxy(t *testing.T) {
+	now := time.Now()
+	snap := &k8s.IRSnapshot{
+		ClusterName: "c1",
+		ClusterSnapshot: &k8s.ClusterSnapshot{
+			Pods: []corev1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "web-0"},
+					Spec:       corev1.PodSpec{ServiceAccountName: "web-sa"},
+					Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+				},
+			},
+			ClusterRoles: []rbacv1.ClusterRole{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "csr-signer-custom"},
+					Rules: []rbacv1.PolicyRule{
+						{APIGroups: []string{"certificates.k8s.io"}, Resources: []string{"certificatesigningrequests"}, Verbs: []string{"create"}},
+						{APIGroups: []string{"certificates.k8s.io"}, Resources: []string{"certificatesigningrequests/approval"}, Verbs: []string{"update"}},
+						{APIGroups: []string{"certificates.k8s.io"}, Resources: []string{"signers"}, Verbs: []string{"approve"}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "kubelet-proxy-custom"},
+					Rules: []rbacv1.PolicyRule{
+						{APIGroups: []string{""}, Resources: []string{"nodes/proxy"}, Verbs: []string{"get"}},
+					},
+				},
+			},
+			ClusterRoleBindings: []rbacv1.ClusterRoleBinding{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "implicit-csr-crb", CreationTimestamp: metav1.NewTime(now)},
+					RoleRef:    rbacv1.RoleRef{Kind: "ClusterRole", Name: "csr-signer-custom"},
+					Subjects:   []rbacv1.Subject{{Kind: rbacv1.GroupKind, Name: "system:serviceaccounts:prod"}},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "node-proxy-crb", CreationTimestamp: metav1.NewTime(now)},
+					RoleRef:    rbacv1.RoleRef{Kind: "ClusterRole", Name: "kubelet-proxy-custom"},
+					Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: "prod", Name: "proxy-sa"}},
+				},
+			},
+		},
+	}
+
+	rep := AnalyzeSnapshot(snap, 24*time.Hour)
+	all := ""
+	for _, f := range rep.Findings {
+		all += f.Severity.String() + "|" + f.Name + "|" + f.Title + "|" + f.Evidence + "\n"
+	}
+	for _, want := range []string{"RBAC-011", "RBAC-013", "Pod mounts high-privilege SA token (web-sa)", "Group:system:serviceaccounts:prod"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("expected unified IR RBAC finding containing %q, got:\n%s", want, all)
+		}
+	}
+}

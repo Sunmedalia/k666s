@@ -2,12 +2,12 @@ package ir
 
 import (
 	"fmt"
-	"path"
 	"regexp"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k666s/internal/k8s"
+	"k666s/internal/rbac"
 )
 
 var (
@@ -23,37 +23,6 @@ var (
 		{regexp.MustCompile(`(?i)xmrig|stratum\+tcp|kdevtmpfsi|kinsing|minerd|cpuminer|cryptonight`), "Cryptominer indicator in command/args", "T1496 Resource Hijacking", SeverityCritical},
 		{regexp.MustCompile(`(?i)base64\s+-d.*\|\s*(ba)?sh|python[23]?\s+-c\s+['"].*socket|perl\s+-e\s+['"].*socket`), "Encoded or scripted reverse-shell execution", "T1027 Obfuscated Execution", SeverityHigh},
 		{regexp.MustCompile(`(?i)chmod\s+\+x\s+/(tmp|dev/shm|var/tmp)/`), "Staged executable in temporary directory", "T1105 Ingress Tool Transfer", SeverityHigh},
-	}
-
-	sensitiveHostPaths = map[string]struct {
-		sev  Severity
-		desc string
-	}{
-		"/":                                   {SeverityCritical, "Full host root filesystem mount"},
-		"/etc":                                {SeverityCritical, "Host /etc configuration directory"},
-		"/etc/kubernetes":                     {SeverityCritical, "Kubernetes control-plane manifests & PKI"},
-		"/root":                               {SeverityCritical, "Host root home directory & SSH keys"},
-		"/var/run/docker.sock":                {SeverityCritical, "Docker daemon socket (trivial container escape)"},
-		"/run/docker.sock":                    {SeverityCritical, "Docker daemon socket (trivial container escape)"},
-		"/run/containerd/containerd.sock":     {SeverityCritical, "containerd runtime socket (container escape)"},
-		"/var/run/containerd/containerd.sock": {SeverityCritical, "containerd runtime socket (container escape)"},
-		"/var/run/crio/crio.sock":             {SeverityCritical, "CRI-O runtime socket (container escape)"},
-		"/proc":                               {SeverityCritical, "Host /proc filesystem"},
-		"/sys":                                {SeverityHigh, "Host /sys filesystem"},
-		"/var/log":                            {SeverityMedium, "Host /var/log directory (log tampering/token leak)"},
-		"/var/lib/kubelet":                    {SeverityHigh, "Kubelet state & pod volumes"},
-	}
-
-	dangerousCaps = map[string]Severity{
-		"SYS_ADMIN":       SeverityCritical,
-		"SYS_PTRACE":      SeverityCritical,
-		"SYS_MODULE":      SeverityCritical,
-		"DAC_READ_SEARCH": SeverityCritical,
-		"ALL":             SeverityCritical,
-		"NET_ADMIN":       SeverityHigh,
-		"NET_RAW":         SeverityMedium,
-		"SYS_RAWIO":       SeverityCritical,
-		"DAC_OVERRIDE":    SeverityHigh,
 	}
 
 	expectedControlPlaneStaticPrefixes = []string{
@@ -239,8 +208,8 @@ func analyzeWorkloadsAndPods(snap *k8s.IRSnapshot, highPrivSAs map[string]string
 					var badCaps []string
 					maxSev := SeverityLow
 					for _, capName := range c.SecurityContext.Capabilities.Add {
-						upper := strings.ToUpper(strings.TrimPrefix(string(capName), "CAP_"))
-						if sev, ok := dangerousCaps[upper]; ok {
+						if rsev, upper, ok := rbac.ClassifyCapability(string(capName)); ok {
+							sev := mapRBACSeverity(rsev)
 							badCaps = append(badCaps, upper)
 							if sev < maxSev {
 								maxSev = sev
@@ -346,26 +315,11 @@ func analyzeWorkloadsAndPods(snap *k8s.IRSnapshot, highPrivSAs map[string]string
 }
 
 func classifyHostPath(p string) (Severity, string, bool) {
-	trimmed := strings.TrimSpace(p)
-	if trimmed == "" {
+	rsev, desc, risky := rbac.ClassifyHostPath(p)
+	if !risky {
 		return SeverityInfo, "", false
 	}
-	cleaned := path.Clean(trimmed)
-	if !strings.HasPrefix(cleaned, "/") {
-		cleaned = "/" + cleaned
-	}
-	if info, ok := sensitiveHostPaths[cleaned]; ok {
-		return info.sev, info.desc, true
-	}
-	for prefix, info := range sensitiveHostPaths {
-		if prefix == "/" {
-			continue
-		}
-		if strings.HasPrefix(cleaned, prefix+"/") {
-			return info.sev, info.desc, true
-		}
-	}
-	return SeverityInfo, "", false
+	return mapRBACSeverity(rsev), desc, true
 }
 
 func isStaticMirrorPod(p *corev1.Pod) bool {

@@ -7,6 +7,7 @@ import (
 
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k666s/internal/k8s"
+	"k666s/internal/rbac"
 )
 
 var (
@@ -23,12 +24,12 @@ var (
 	}
 	ruleRBACOverPrivileged = RuleMeta{
 		ID:              "K6D-SEC-007",
-		Name:            "Over-Privileged ServiceAccount Binding",
+		Name:            "Over-Privileged ServiceAccount, Group, or Anonymous Binding",
 		Pillar:          PillarSecurity,
 		DefaultSeverity: SeverityCritical,
 		DefaultWeight:   8,
 		MinProfile:      ProfileTriage,
-		Description:     "Detects non-system ServiceAccounts granted cluster-admin or default ServiceAccounts bound to high-privilege roles.",
+		Description:     "Detects non-system ServiceAccounts granted cluster-admin-equivalent roles, unauthenticated/anonymous bindings, tampered cluster-admin bindings, implicit group escalations, or elevated default ServiceAccounts using the authoritative internal/rbac engine.",
 		Remediation:     "Replace broad privileges with a dedicated least-privilege ServiceAccount and Role.",
 		RequiredRes:     nil,
 	}
@@ -39,7 +40,7 @@ var (
 		DefaultSeverity: SeverityWarning,
 		DefaultWeight:   7,
 		MinProfile:      ProfileAudit,
-		Description:     "Inspects actual PolicyRules on bound non-system Roles/ClusterRoles for */* wildcards, secrets read, pods/exec, impersonate, escalate, or bind.",
+		Description:     "Inspects actual PolicyRules (including aggregated ClusterRoles) on bound non-system Roles/ClusterRoles for wildcards, secrets read, pods/exec, impersonate, escalate, bind, and RBAC escalation vectors.",
 		Remediation:     "Replace wildcard and privilege-escalation verbs/resources with explicit least-privilege rules.",
 		RequiredRes:     nil,
 	}
@@ -60,7 +61,7 @@ type rbacAnalyzer struct{}
 
 func (a *rbacAnalyzer) ID() string { return "rbac" }
 func (a *rbacAnalyzer) Description() string {
-	return "Checks RBAC dangling RoleRefs, missing ServiceAccounts, over-privileged bindings, deep PolicyRules, and default SA token mounting"
+	return "Checks RBAC dangling RoleRefs, missing ServiceAccounts, over-privileged/anonymous bindings, deep PolicyRules via internal/rbac, and default SA token mounting"
 }
 func (a *rbacAnalyzer) RequiredResources() []ResourceKey { return nil }
 func (a *rbacAnalyzer) OptionalResources() []ResourceKey {
@@ -91,22 +92,71 @@ func (a *rbacAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Analyzer
 		return AnalyzerResult{}, nil
 	}
 
+	idx := rbac.BuildIndex(rbac.InputFromClusterSnapshot(ac.Cluster, snap))
+	wl := rbac.DefaultWhitelist()
+
+	roleRiskInfo := func(roleKind, roleNS, roleName string, clusterScoped bool) (highPriv bool, isClusterAdminEquiv bool, reasons []string, summary string) {
+		var matches []rbac.RiskMatch
+		var aggFrom []string
+		if roleKind == "ClusterRole" {
+			rs := rbac.EvaluateClusterRoleRisks(idx, roleName)
+			matches = rs.Matches
+			aggFrom = rs.ContributingRoles
+		} else {
+			rs := rbac.EvaluateRoleRisks(idx, roleNS, roleName)
+			matches = rs.Matches
+		}
+		seenReason := make(map[string]bool)
+		addReason := func(r string) {
+			if r != "" && !seenReason[r] {
+				seenReason[r] = true
+				reasons = append(reasons, r)
+			}
+		}
+		for _, m := range matches {
+			if m.Severity <= rbac.SeverityHigh {
+				highPriv = true
+				addReason(m.RuleID + ":" + m.Evidence)
+			}
+			if m.RuleID == "RBAC-001" && clusterScoped {
+				isClusterAdminEquiv = true
+			}
+		}
+		if roleName == "cluster-admin" {
+			highPriv = true
+			if clusterScoped {
+				isClusterAdminEquiv = true
+			}
+			if len(reasons) == 0 {
+				addReason("cluster-admin")
+			}
+		} else if roleName == "admin" || roleName == "edit" {
+			highPriv = true
+			if len(reasons) == 0 {
+				addReason(roleName)
+			}
+		}
+		summary = strings.Join(reasons, "; ")
+		if len(aggFrom) > 0 && summary != "" {
+			summary += fmt.Sprintf(" [aggregated from: %s]", strings.Join(aggFrom, ", "))
+		}
+		return highPriv, isClusterAdminEquiv, reasons, summary
+	}
+
 	allNS := snap.Namespace == "" || snap.Namespace == "all" || snap.Namespace == "*"
 	hasRoles := ac.HasResource(ResRoles) && len(snap.Roles) > 0
 	hasClusterRoles := ac.HasResource(ResClusterRoles) && len(snap.ClusterRoles) > 0
 	hasSAs := ac.HasResource(ResServiceAccounts) && len(snap.ServiceAccounts) > 0
 
-	// Track which non-system Roles & ClusterRoles are actively bound (and by which bindings) for K6D-SEC-008.
+	// Track which non-system Roles & ClusterRoles are actively bound for K6D-SEC-008.
 	boundRoles := make(map[string][]k8s.ResourceRef)        // "ns/name" -> bindings
 	boundClusterRoles := make(map[string][]k8s.ResourceRef) // "name" -> bindings
 
 	rbEvaluated := 0
 	for i := range snap.RoleBindings {
 		rb := &snap.RoleBindings[i]
-		if isSystemRBAC(rb.Namespace, rb.Name) {
-			continue
-		}
-		rbEvaluated++
+		isSys := wl.IsBindingExempt("RoleBinding", rb.Namespace, rb.Name)
+		highPriv, _, _, riskSummary := roleRiskInfo(rb.RoleRef.Kind, rb.Namespace, rb.RoleRef.Name, false)
 
 		rbRef := k8s.ResourceRef{
 			Relation:  "RoleBinding",
@@ -116,35 +166,64 @@ func (a *rbacAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Analyzer
 			Status:    rb.RoleRef.Kind + "/" + rb.RoleRef.Name,
 			Health:    k8s.HealthWarn,
 		}
-		if rb.RoleRef.Kind == "Role" {
-			boundRoles[rb.Namespace+"/"+rb.RoleRef.Name] = append(boundRoles[rb.Namespace+"/"+rb.RoleRef.Name], rbRef)
-		} else if rb.RoleRef.Kind == "ClusterRole" {
-			boundClusterRoles[rb.RoleRef.Name] = append(boundClusterRoles[rb.RoleRef.Name], rbRef)
-		}
 
-		if enDangling {
-			if rb.RoleRef.Kind == "Role" && hasRoles && ac.Index.RolesByKey[rb.Namespace+"/"+rb.RoleRef.Name] == nil {
-				f := ac.NewFinding(ruleRBACDanglingRef, SeverityWarning, "RBAC DanglingRef", k8s.KindRoleBindings, rb.Namespace, rb.Name)
-				f.Title = fmt.Sprintf("Missing Role/%s", rb.RoleRef.Name)
-				f.RootCause = fmt.Sprintf("RoleBinding %s/%s references missing Role/%s", rb.Namespace, rb.Name, rb.RoleRef.Name)
-				f.Suggestion = "Create the missing Role or update roleRef.name / remove the stale RoleBinding"
-				f.TUIHint = "Enter: Inspect RoleBinding | y: Edit YAML"
-				f.Labels = rb.Labels
-				f.Annotations = rb.Annotations
-				out = append(out, f)
-			} else if rb.RoleRef.Kind == "ClusterRole" && hasClusterRoles && ac.Index.ClusterRolesByName[rb.RoleRef.Name] == nil {
-				f := ac.NewFinding(ruleRBACDanglingRef, SeverityWarning, "RBAC DanglingRef", k8s.KindRoleBindings, rb.Namespace, rb.Name)
-				f.Title = fmt.Sprintf("Missing ClusterRole/%s", rb.RoleRef.Name)
-				f.RootCause = fmt.Sprintf("RoleBinding %s/%s references missing ClusterRole/%s", rb.Namespace, rb.Name, rb.RoleRef.Name)
-				f.Suggestion = "Verify ClusterRole name or delete the stale RoleBinding"
-				f.TUIHint = "Enter: Inspect RoleBinding | y: YAML"
-				f.Labels = rb.Labels
-				f.Annotations = rb.Annotations
-				out = append(out, f)
+		if !isSys {
+			rbEvaluated++
+			if rb.RoleRef.Kind == "Role" {
+				boundRoles[rb.Namespace+"/"+rb.RoleRef.Name] = append(boundRoles[rb.Namespace+"/"+rb.RoleRef.Name], rbRef)
+			} else if rb.RoleRef.Kind == "ClusterRole" {
+				boundClusterRoles[rb.RoleRef.Name] = append(boundClusterRoles[rb.RoleRef.Name], rbRef)
+			}
+
+			if enDangling {
+				if rb.RoleRef.Kind == "Role" && hasRoles && ac.Index.RolesByKey[rb.Namespace+"/"+rb.RoleRef.Name] == nil {
+					f := ac.NewFinding(ruleRBACDanglingRef, SeverityWarning, "RBAC DanglingRef", k8s.KindRoleBindings, rb.Namespace, rb.Name)
+					f.Title = fmt.Sprintf("Missing Role/%s", rb.RoleRef.Name)
+					f.RootCause = fmt.Sprintf("RoleBinding %s/%s references missing Role/%s", rb.Namespace, rb.Name, rb.RoleRef.Name)
+					f.Suggestion = "Create the missing Role or update roleRef.name / remove the stale RoleBinding"
+					f.TUIHint = "Enter: Inspect RoleBinding | y: Edit YAML"
+					f.Labels = rb.Labels
+					f.Annotations = rb.Annotations
+					out = append(out, f)
+				} else if rb.RoleRef.Kind == "ClusterRole" && hasClusterRoles && ac.Index.ClusterRolesByName[rb.RoleRef.Name] == nil {
+					f := ac.NewFinding(ruleRBACDanglingRef, SeverityWarning, "RBAC DanglingRef", k8s.KindRoleBindings, rb.Namespace, rb.Name)
+					f.Title = fmt.Sprintf("Missing ClusterRole/%s", rb.RoleRef.Name)
+					f.RootCause = fmt.Sprintf("RoleBinding %s/%s references missing ClusterRole/%s", rb.Namespace, rb.Name, rb.RoleRef.Name)
+					f.Suggestion = "Verify ClusterRole name or delete the stale RoleBinding"
+					f.TUIHint = "Enter: Inspect RoleBinding | y: YAML"
+					f.Labels = rb.Labels
+					f.Annotations = rb.Annotations
+					out = append(out, f)
+				}
 			}
 		}
 
 		for _, sub := range rb.Subjects {
+			if enOverPriv && rbac.IsAnonymousSubject(sub) && !rbac.IsExpectedAnonymousRole(rb.RoleRef.Name) {
+				f := ac.NewFinding(ruleRBACOverPrivileged, SeverityCritical, "RBAC Anonymous", k8s.KindRoleBindings, rb.Namespace, rb.Name)
+				f.Title = fmt.Sprintf("Unauthenticated subject %s bound to %s", sub.Name, rb.RoleRef.Name)
+				f.RootCause = fmt.Sprintf("RoleBinding %s/%s grants %s/%s to %s/%s", rb.Namespace, rb.Name, rb.RoleRef.Kind, rb.RoleRef.Name, sub.Kind, sub.Name)
+				f.Suggestion = "Remove system:anonymous / system:unauthenticated subject from RoleBinding immediately"
+				f.TUIHint = "Enter: Inspect RoleBinding | A: RBAC Audit"
+				f.Labels = rb.Labels
+				f.Annotations = rb.Annotations
+				out = append(out, f)
+				continue
+			}
+			if isSys {
+				continue
+			}
+			if enOverPriv && sub.Kind == rbacv1.GroupKind && highPriv && isImplicitSAGroup(sub.Name) {
+				f := ac.NewFinding(ruleRBACOverPrivileged, SeverityWarning, "RBAC OverPrivileged", k8s.KindRoleBindings, rb.Namespace, rb.Name)
+				f.Title = fmt.Sprintf("Broad implicit group %s bound to high-risk %s", sub.Name, rb.RoleRef.Name)
+				f.RootCause = fmt.Sprintf("RoleBinding %s/%s grants high-risk permissions (%s) to implicit group %s", rb.Namespace, rb.Name, riskSummary, sub.Name)
+				f.Suggestion = "Replace broad implicit group subject with explicit least-privilege ServiceAccounts"
+				f.TUIHint = "Enter: Inspect RoleBinding | A: RBAC Audit"
+				f.Labels = rb.Labels
+				f.Annotations = rb.Annotations
+				out = append(out, f)
+				continue
+			}
 			if sub.Kind != rbacv1.ServiceAccountKind {
 				continue
 			}
@@ -162,10 +241,10 @@ func (a *rbacAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Analyzer
 				f.Annotations = rb.Annotations
 				out = append(out, f)
 			}
-			if enOverPriv && sub.Name == "default" && isHighPrivilegeRoleName(rb.RoleRef.Name) {
+			if enOverPriv && sub.Name == "default" && highPriv {
 				f := ac.NewFinding(ruleRBACOverPrivileged, SeverityWarning, "RBAC OverPrivileged", k8s.KindServiceAccounts, sns, sub.Name)
 				f.Title = fmt.Sprintf("default SA bound to %s", rb.RoleRef.Name)
-				f.RootCause = fmt.Sprintf("Default ServiceAccount %s/default receives %s via RoleBinding/%s", sns, rb.RoleRef.Name, rb.Name)
+				f.RootCause = fmt.Sprintf("Default ServiceAccount %s/default receives high-risk %s (%s) via RoleBinding/%s", sns, rb.RoleRef.Name, riskSummary, rb.Name)
 				f.Suggestion = "Create a dedicated least-privilege ServiceAccount instead of elevating the default SA"
 				f.TUIHint = "Enter: Effective Rules | I: Can-I Check"
 				f.Related = append(f.Related, rbRef)
@@ -177,7 +256,36 @@ func (a *rbacAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Analyzer
 	crbEvaluated := 0
 	for i := range snap.ClusterRoleBindings {
 		crb := &snap.ClusterRoleBindings[i]
-		if isSystemRBAC("", crb.Name) {
+		isSys := wl.IsBindingExempt("ClusterRoleBinding", "", crb.Name)
+		highPriv, isAdminEquiv, _, riskSummary := roleRiskInfo("ClusterRole", "", crb.RoleRef.Name, true)
+
+		// Unconditional anonymous & built-in cluster-admin tampering checks.
+		if enOverPriv {
+			for _, sub := range crb.Subjects {
+				if rbac.IsAnonymousSubject(sub) && !rbac.IsExpectedAnonymousRole(crb.RoleRef.Name) {
+					f := ac.NewFinding(ruleRBACOverPrivileged, SeverityCritical, "RBAC Anonymous", k8s.KindClusterRoleBindings, "", crb.Name)
+					f.Title = fmt.Sprintf("Unauthenticated subject %s bound to %s", sub.Name, crb.RoleRef.Name)
+					f.RootCause = fmt.Sprintf("ClusterRoleBinding %s grants %s to %s/%s", crb.Name, crb.RoleRef.Name, sub.Kind, sub.Name)
+					f.Suggestion = "Delete or restrict ClusterRoleBinding immediately; never bind anonymous/unauthenticated to privileged roles"
+					f.TUIHint = "Enter: Inspect ClusterRoleBinding | A: RBAC Audit"
+					f.Labels = crb.Labels
+					f.Annotations = crb.Annotations
+					out = append(out, f)
+				}
+				if crb.Name == "cluster-admin" && rbac.IsClusterAdminTamperedSubject(sub) {
+					f := ac.NewFinding(ruleRBACOverPrivileged, SeverityCritical, "RBAC ClusterAdmin", k8s.KindClusterRoleBindings, "", crb.Name)
+					f.Title = fmt.Sprintf("Built-in cluster-admin tampered with %s/%s", sub.Kind, sub.Name)
+					f.RootCause = fmt.Sprintf("Built-in ClusterRoleBinding/cluster-admin includes unexpected subject %s/%s", sub.Kind, sub.Name)
+					f.Suggestion = "Audit ClusterRoleBinding/cluster-admin and remove unauthorized subjects immediately"
+					f.TUIHint = "Enter: Inspect ClusterRoleBinding | A: RBAC Audit"
+					f.Labels = crb.Labels
+					f.Annotations = crb.Annotations
+					out = append(out, f)
+				}
+			}
+		}
+
+		if isSys {
 			continue
 		}
 		if !allNS && !crbTouchesNamespace(crb.Subjects, snap.Namespace) {
@@ -208,6 +316,21 @@ func (a *rbacAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Analyzer
 		}
 
 		for _, sub := range crb.Subjects {
+			if enOverPriv && sub.Kind == rbacv1.GroupKind && highPriv && isImplicitSAGroup(sub.Name) {
+				sev := SeverityWarning
+				if isAdminEquiv {
+					sev = SeverityCritical
+				}
+				f := ac.NewFinding(ruleRBACOverPrivileged, sev, "RBAC OverPrivileged", k8s.KindClusterRoleBindings, "", crb.Name)
+				f.Title = fmt.Sprintf("Implicit group %s has cluster-wide %s", sub.Name, crb.RoleRef.Name)
+				f.RootCause = fmt.Sprintf("ClusterRoleBinding %s grants %s (%s) to implicit group %s", crb.Name, crb.RoleRef.Name, riskSummary, sub.Name)
+				f.Suggestion = "Never bind high-privilege ClusterRoles to system:authenticated or system:serviceaccounts"
+				f.TUIHint = "Enter: Inspect Binding | A: RBAC Audit"
+				f.Labels = crb.Labels
+				f.Annotations = crb.Annotations
+				out = append(out, f)
+				continue
+			}
 			if sub.Kind != rbacv1.ServiceAccountKind {
 				continue
 			}
@@ -221,12 +344,12 @@ func (a *rbacAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Analyzer
 				f.Annotations = crb.Annotations
 				out = append(out, f)
 			}
-			if enOverPriv && !isSystemNS(sub.Namespace) && crb.RoleRef.Name == "cluster-admin" {
+			if enOverPriv && !isSystemNS(sub.Namespace) && isAdminEquiv {
 				f := ac.NewFinding(ruleRBACOverPrivileged, SeverityCritical, "RBAC ClusterAdmin", k8s.KindClusterRoleBindings, "", crb.Name)
-				f.Title = fmt.Sprintf("Non-system SA %s/%s has cluster-admin", sub.Namespace, sub.Name)
-				f.RootCause = fmt.Sprintf("ClusterRoleBinding %s grants cluster-admin to %s/%s", crb.Name, sub.Namespace, sub.Name)
-				f.Suggestion = "Review binding and restrict to a least-privilege Role or ClusterRole; run 'k666s ir scan' for forensic triage"
-				f.TUIHint = "Enter: Inspect Binding | 0: IR Threat Hunt"
+				f.Title = fmt.Sprintf("Non-system SA %s/%s has %s", sub.Namespace, sub.Name, crb.RoleRef.Name)
+				f.RootCause = fmt.Sprintf("ClusterRoleBinding %s grants cluster-admin equivalent privileges (%s) to %s/%s", crb.Name, riskSummary, sub.Namespace, sub.Name)
+				f.Suggestion = "Review binding and restrict to a least-privilege Role or ClusterRole; run 'k666s rbac audit' for attack paths"
+				f.TUIHint = "Enter: Inspect Binding | A: RBAC Audit"
 				f.Labels = crb.Labels
 				f.Annotations = crb.Annotations
 				f.Related = append(f.Related, k8s.ResourceRef{
@@ -234,15 +357,15 @@ func (a *rbacAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Analyzer
 					Kind:      k8s.KindServiceAccounts,
 					Namespace: sub.Namespace,
 					Name:      sub.Name,
-					Status:    "cluster-admin",
+					Status:    crb.RoleRef.Name,
 					Health:    k8s.HealthError,
 				})
 				out = append(out, f)
 			}
-			if enOverPriv && sub.Name == "default" && !isSystemNS(sub.Namespace) && isHighPrivilegeRoleName(crb.RoleRef.Name) {
+			if enOverPriv && sub.Name == "default" && !isSystemNS(sub.Namespace) && highPriv {
 				f := ac.NewFinding(ruleRBACOverPrivileged, SeverityWarning, "RBAC OverPrivileged", k8s.KindServiceAccounts, sub.Namespace, sub.Name)
 				f.Title = fmt.Sprintf("default SA bound to cluster role %s", crb.RoleRef.Name)
-				f.RootCause = fmt.Sprintf("Default SA %s/default receives cluster-wide %s via ClusterRoleBinding/%s", sub.Namespace, crb.RoleRef.Name, crb.Name)
+				f.RootCause = fmt.Sprintf("Default SA %s/default receives cluster-wide %s (%s) via ClusterRoleBinding/%s", sub.Namespace, crb.RoleRef.Name, riskSummary, crb.Name)
 				f.Suggestion = "Remove cluster-wide privileges from default SA and use a dedicated ServiceAccount"
 				f.TUIHint = "Enter: Effective Rules | I: Can-I Check"
 				f.Related = append(f.Related, crbRef)
@@ -260,12 +383,12 @@ func (a *rbacAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Analyzer
 		st.eval(ac, ruleRBACOverPrivileged, k8s.KindClusterRoleBindings, crbEvaluated)
 	}
 
-	// K6D-SEC-008: Deep PolicyRule inspection on bound non-system Roles & ClusterRoles
+	// K6D-SEC-008: Deep PolicyRule inspection on bound non-system Roles & ClusterRoles (delegating to internal/rbac)
 	if enDeepRules {
 		rolesEval := 0
 		for i := range snap.Roles {
 			r := &snap.Roles[i]
-			if isSystemRBAC(r.Namespace, r.Name) {
+			if isSystemNS(r.Namespace) || strings.HasPrefix(r.Name, "system:") {
 				continue
 			}
 			bindings := boundRoles[r.Namespace+"/"+r.Name]
@@ -273,12 +396,13 @@ func (a *rbacAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Analyzer
 				continue
 			}
 			rolesEval++
-			if risks := analyzePolicyRules(r.Rules); len(risks) > 0 {
+			_, _, risks, summary := roleRiskInfo("Role", r.Namespace, r.Name, false)
+			if len(risks) > 0 {
 				f := ac.NewFinding(ruleRBACDangerousRules, SeverityWarning, "RBAC RiskyRules", k8s.KindRoles, r.Namespace, r.Name)
 				f.Title = fmt.Sprintf("High-Risk PolicyRules (%s)", strings.Join(risks, ", "))
-				f.RootCause = fmt.Sprintf("Bound Role %s/%s grants sensitive permissions: %s", r.Namespace, r.Name, strings.Join(risks, "; "))
+				f.RootCause = fmt.Sprintf("Bound Role %s/%s grants sensitive permissions: %s", r.Namespace, r.Name, summary)
 				f.Suggestion = "Replace wildcard verbs/resources and restrict access to secrets, pods/exec, impersonate, or escalate"
-				f.TUIHint = "Enter: Inspect Rules Tab | I: Can-I Check"
+				f.TUIHint = "Enter: Inspect Rules Tab | G: Least-Priv YAML"
 				f.Labels = r.Labels
 				f.Annotations = r.Annotations
 				f.Evidence = risks
@@ -291,7 +415,7 @@ func (a *rbacAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Analyzer
 		crEval := 0
 		for i := range snap.ClusterRoles {
 			cr := &snap.ClusterRoles[i]
-			if isSystemRBAC("", cr.Name) {
+			if strings.HasPrefix(cr.Name, "system:") {
 				continue
 			}
 			bindings := boundClusterRoles[cr.Name]
@@ -299,12 +423,13 @@ func (a *rbacAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Analyzer
 				continue
 			}
 			crEval++
-			if risks := analyzePolicyRules(cr.Rules); len(risks) > 0 {
+			_, _, risks, summary := roleRiskInfo("ClusterRole", "", cr.Name, true)
+			if len(risks) > 0 {
 				f := ac.NewFinding(ruleRBACDangerousRules, SeverityWarning, "RBAC RiskyRules", k8s.KindClusterRoles, "", cr.Name)
 				f.Title = fmt.Sprintf("High-Risk ClusterRole Rules (%s)", strings.Join(risks, ", "))
-				f.RootCause = fmt.Sprintf("Bound ClusterRole %s grants sensitive cluster permissions: %s", cr.Name, strings.Join(risks, "; "))
+				f.RootCause = fmt.Sprintf("Bound ClusterRole %s grants sensitive cluster permissions: %s", cr.Name, summary)
 				f.Suggestion = "Restrict wildcard verbs/resources and sensitive permissions to scoped least-privilege Roles"
-				f.TUIHint = "Enter: Inspect Rules Tab | 0: IR Threat Hunt"
+				f.TUIHint = "Enter: Inspect Rules Tab | A: RBAC Audit"
 				f.Labels = cr.Labels
 				f.Annotations = cr.Annotations
 				f.Evidence = risks
@@ -333,7 +458,6 @@ func (a *rbacAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Analyzer
 			if sub.Spec.AutomountServiceAccountToken != nil && !*sub.Spec.AutomountServiceAccountToken {
 				continue
 			}
-			// Check if default ServiceAccount itself disables automount
 			if sa := ac.Index.SAByKey[sub.Namespace+"/default"]; sa != nil && sa.AutomountServiceAccountToken != nil && !*sa.AutomountServiceAccountToken {
 				continue
 			}
@@ -354,77 +478,6 @@ func (a *rbacAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Analyzer
 	}, nil
 }
 
-func analyzePolicyRules(rules []rbacv1.PolicyRule) []string {
-	seen := make(map[string]bool)
-	var risks []string
-	add := func(r string) {
-		if !seen[r] {
-			seen[r] = true
-			risks = append(risks, r)
-		}
-	}
-
-	for _, pr := range rules {
-		verbAll := sliceContains(pr.Verbs, "*")
-		resAll := sliceContains(pr.Resources, "*")
-		if verbAll && resAll {
-			add("wildcard */*")
-		} else if resAll && hasMutatingVerb(pr.Verbs) {
-			add("mutating wildcard resources (*)")
-		} else if verbAll && len(pr.Resources) > 0 {
-			add("wildcard verbs (*) on " + strings.Join(pr.Resources, ","))
-		}
-
-		for _, v := range pr.Verbs {
-			switch v {
-			case "impersonate":
-				add("impersonate")
-			case "escalate":
-				add("escalate")
-			case "bind":
-				add("bind")
-			}
-		}
-
-		for _, res := range pr.Resources {
-			switch res {
-			case "secrets":
-				if verbAll || sliceContains(pr.Verbs, "get") || sliceContains(pr.Verbs, "list") || sliceContains(pr.Verbs, "watch") {
-					add("read secrets")
-				}
-			case "pods/exec", "pods/attach":
-				if verbAll || sliceContains(pr.Verbs, "create") {
-					add(res)
-				}
-			case "clusterroles", "roles", "rolebindings", "clusterrolebindings":
-				if verbAll || sliceContains(pr.Verbs, "create") || sliceContains(pr.Verbs, "update") || sliceContains(pr.Verbs, "patch") {
-					add("modify " + res)
-				}
-			}
-		}
-	}
-	return risks
-}
-
-func sliceContains(items []string, target string) bool {
-	for _, s := range items {
-		if s == target {
-			return true
-		}
-	}
-	return false
-}
-
-func hasMutatingVerb(verbs []string) bool {
-	for _, v := range verbs {
-		switch v {
-		case "*", "create", "update", "patch", "delete", "deletecollection":
-			return true
-		}
-	}
-	return false
-}
-
 func hasNonSystemSubject(subs []rbacv1.Subject) bool {
 	for _, s := range subs {
 		if s.Kind == rbacv1.ServiceAccountKind && !isSystemNS(s.Namespace) {
@@ -437,24 +490,20 @@ func hasNonSystemSubject(subs []rbacv1.Subject) bool {
 	return false
 }
 
-func isSystemRBAC(ns, name string) bool {
-	if isSystemNS(ns) {
-		return true
-	}
-	return strings.HasPrefix(name, "system:") || name == "cluster-admin" || strings.HasPrefix(name, "kubeadm:")
-}
-
 func isSystemNS(ns string) bool {
 	return k8s.IsSystemNamespace(ns)
 }
 
-func isHighPrivilegeRoleName(name string) bool {
-	return name == "cluster-admin" || name == "admin" || name == "edit"
+func isImplicitSAGroup(name string) bool {
+	return name == "system:authenticated" || name == "system:serviceaccounts" || strings.HasPrefix(name, "system:serviceaccounts:")
 }
 
 func crbTouchesNamespace(subs []rbacv1.Subject, ns string) bool {
 	for _, s := range subs {
 		if s.Kind == rbacv1.ServiceAccountKind && s.Namespace == ns {
+			return true
+		}
+		if s.Kind == rbacv1.GroupKind && (s.Name == "system:authenticated" || s.Name == "system:serviceaccounts" || s.Name == "system:serviceaccounts:"+ns) {
 			return true
 		}
 	}

@@ -3,11 +3,9 @@ package format
 import (
 	"fmt"
 	"strings"
-
-	"github.com/charmbracelet/lipgloss"
 )
 
-// ProgressBar renders a sleek colored gauge bar for CPU/Memory/Pod utilization.
+// ProgressBar renders a sleek colored gauge bar for CPU/Memory/Pod utilization using the active Theme.
 func ProgressBar(ratio float64, width int) string {
 	if width < 4 {
 		width = 4
@@ -22,14 +20,15 @@ func ProgressBar(ratio float64, width int) string {
 	if filled > width {
 		filled = width
 	}
-	fillColor := lipgloss.Color("#a6e3a1")
+	p := currentPalette()
+	fillStyle := p.barOK
 	if ratio >= 0.85 {
-		fillColor = lipgloss.Color("#f38ba8")
+		fillStyle = p.barErr
 	} else if ratio >= 0.65 {
-		fillColor = lipgloss.Color("#f9e2af")
+		fillStyle = p.barWarn
 	}
-	barFill := lipgloss.NewStyle().Foreground(fillColor).Render(strings.Repeat("█", filled))
-	barEmpty := lipgloss.NewStyle().Foreground(lipgloss.Color("#313244")).Render(strings.Repeat("░", width-filled))
+	barFill := fillStyle.Render(strings.Repeat("█", filled))
+	barEmpty := p.barEmpty.Render(strings.Repeat("░", width-filled))
 	pct := fmt.Sprintf(" %3.0f%%", ratio*100)
-	return barFill + barEmpty + lipgloss.NewStyle().Foreground(lipgloss.Color("#a6adc8")).Render(pct)
+	return barFill + barEmpty + p.barSubtext.Render(pct)
 }

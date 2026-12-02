@@ -14,6 +14,7 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 // ErrReadOnly is returned when a mutating operation is attempted in read-only mode.
@@ -26,6 +27,7 @@ const (
 	KindOverview        ResourceKind = "overview"
 	KindHealth          ResourceKind = "health"
 	KindIR              ResourceKind = "ir"
+	KindRBACAudit       ResourceKind = "rbac-audit"
 	KindPods            ResourceKind = "pods"
 	KindDeployments     ResourceKind = "deployments"
 	KindStatefulSets    ResourceKind = "statefulsets"
@@ -77,6 +79,8 @@ func (k ResourceKind) DisplayName() string {
 		return "Health Diagnostics"
 	case KindIR:
 		return "IR Hunt"
+	case KindRBACAudit:
+		return "RBAC Audit"
 	case KindPods:
 		return "Pods"
 	case KindDeployments:
@@ -143,7 +147,7 @@ func (k ResourceKind) DisplayName() string {
 // SupportsLogs returns true if logs can be streamed for this resource kind.
 func (k ResourceKind) SupportsLogs() bool {
 	switch k {
-	case KindPods, KindDeployments, KindStatefulSets, KindDaemonSets:
+	case KindPods, KindDeployments, KindStatefulSets, KindDaemonSets, KindJobs, KindCronJobs, KindServices:
 		return true
 	default:
 		return false
@@ -177,9 +181,12 @@ type TableColumn struct {
 	Min    int
 }
 
-// ResourceItem is a normalized row for any Kubernetes resource table.
+// ResourceItem is a normalized row for any Kubernetes resource table (built-in or CRD).
 type ResourceItem struct {
 	Kind       ResourceKind
+	GVR        schema.GroupVersionResource
+	Namespaced bool
+	IsCRD      bool
 	Namespace  string
 	Name       string
 	Status     string
@@ -193,6 +200,8 @@ type ResourceItem struct {
 // ResourceList holds columns and rows for a resource view.
 type ResourceList struct {
 	Kind    ResourceKind
+	GVR     schema.GroupVersionResource
+	IsCRD   bool
 	Columns []TableColumn
 	Items   []ResourceItem
 }
@@ -236,6 +245,7 @@ type ContainerInfo struct {
 type ResourceRef struct {
 	Relation  string
 	Kind      ResourceKind
+	GVR       schema.GroupVersionResource
 	Namespace string
 	Name      string
 	Status    string
@@ -259,18 +269,22 @@ type PolicyRuleView struct {
 	ResourceNames string
 	Verbs         string
 	HighRisk      bool
+	RiskSeverity  string // "CRITICAL", "HIGH", "MEDIUM", "LOW", or ""
+	RuleIDs       string // e.g. "RBAC-008,RBAC-009"
 }
 
 // PermissionCheckResult holds the outcome of a SubjectAccessReview check.
 type PermissionCheckResult struct {
-	Subject   string
-	Namespace string
-	Verb      string
-	Resource  string
-	APIGroup  string
-	Allowed   bool
-	Denied    bool
-	Reason    string
+	Subject      string
+	Namespace    string
+	Verb         string
+	Resource     string
+	Subresource  string
+	ResourceName string
+	APIGroup     string
+	Allowed      bool
+	Denied       bool
+	Reason       string
 }
 
 // SATokenResult holds a newly requested short-lived ServiceAccount token.
@@ -281,9 +295,12 @@ type SATokenResult struct {
 	ExpiresAt time.Time
 }
 
-// ResourceDetail holds full structured inspection data for a single object.
+// ResourceDetail holds full structured inspection data for a single object (built-in or CRD).
 type ResourceDetail struct {
 	Kind          ResourceKind
+	GVR           schema.GroupVersionResource
+	Namespaced    bool
+	IsCRD         bool
 	Namespace     string
 	Name          string
 	Status        string
@@ -338,16 +355,27 @@ type ClusterSnapshot struct {
 	Warnings            []string
 }
 
+// SecretMetadata captures strictly non-sensitive metadata about a Secret (never Secret.Data).
+type SecretMetadata struct {
+	Namespace          string            `json:"namespace"`
+	Name               string            `json:"name"`
+	Type               string            `json:"type,omitempty"`
+	ServiceAccountName string            `json:"serviceAccountName,omitempty"`
+	Annotations        map[string]string `json:"annotations,omitempty"`
+}
+
 // IRSnapshot extends ClusterSnapshot with security- and persistence-relevant resources.
 type IRSnapshot struct {
 	*ClusterSnapshot
 	ClusterName        string
+	Namespaces         []corev1.Namespace
 	CronJobs           []batchv1.CronJob
 	Jobs               []batchv1.Job
 	Ingresses          []networkingv1.Ingress
 	NetworkPolicies    []networkingv1.NetworkPolicy
 	MutatingWebhooks   []admissionv1.MutatingWebhookConfiguration
 	ValidatingWebhooks []admissionv1.ValidatingWebhookConfiguration
+	SecretMeta         []SecretMetadata
 	Warnings           []string
 }
 

@@ -9,63 +9,112 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"k666s/internal/k8s"
+	"k666s/internal/k8s/logstream"
 )
 
-var (
-	styleLogTS     = lipgloss.NewStyle().Foreground(lipgloss.Color("#6c7086"))
-	styleLogSys    = lipgloss.NewStyle().Foreground(lipgloss.Color("#f9e2af")).Italic(true)
-	styleLogError  = lipgloss.NewStyle().Foreground(lipgloss.Color("#f38ba8")).Bold(true)
-	styleLogWarn   = lipgloss.NewStyle().Foreground(lipgloss.Color("#f9e2af"))
-	styleLogInfo   = lipgloss.NewStyle().Foreground(lipgloss.Color("#cdd6f4"))
-	styleLogDebug  = lipgloss.NewStyle().Foreground(lipgloss.Color("#7f849c"))
-	styleLogOK     = lipgloss.NewStyle().Foreground(lipgloss.Color("#a6e3a1"))
-	styleJSONKey   = lipgloss.NewStyle().Foreground(lipgloss.Color("#89b4fa"))
-	styleJSONVal   = lipgloss.NewStyle().Foreground(lipgloss.Color("#cdd6f4"))
-	sourcePalette  = []lipgloss.Color{
-		lipgloss.Color("#89dceb"),
-		lipgloss.Color("#a6e3a1"),
-		lipgloss.Color("#cba6f7"),
-		lipgloss.Color("#fab387"),
-		lipgloss.Color("#94e2d5"),
-		lipgloss.Color("#f5c2e7"),
-	}
+// JSONViewMode controls how structured JSON log lines are rendered.
+type JSONViewMode int
+
+const (
+	JSONModeRaw JSONViewMode = iota
+	JSONModeCompact
+	JSONModePretty
 )
+
+func (m JSONViewMode) Label() string {
+	switch m {
+	case JSONModeCompact:
+		return "COMPACT"
+	case JSONModePretty:
+		return "PRETTY"
+	default:
+		return "RAW"
+	}
+}
 
 // LogFormatOpts controls how log lines are styled and formatted.
 type LogFormatOpts struct {
 	ShowTimestamp bool
-	PrettyJSON    bool
+	PrettyJSON    bool         // legacy shorthand: when true and JSONMode==JSONModeRaw, uses JSONModePretty
+	JSONMode      JSONViewMode // Raw, Compact (single-line extract), or Pretty (multi-line)
+	JSONFields    []string     // optional dotted fields to project in Compact mode
 	Search        string
 }
 
-// FormatLogLine renders a LogLine into one or more colored terminal lines.
+// FormatLogLine renders a LogLine into one or more colored terminal lines with
+// dual-layer deterministic Pod/Container coloring and 3-state JSON support.
 func FormatLogLine(line k8s.LogLine, opts LogFormatOpts) []string {
+	p := currentPalette()
 	var prefix strings.Builder
 	if opts.ShowTimestamp && line.Timestamp != "" {
-		prefix.WriteString(styleLogTS.Render(line.Timestamp))
+		prefix.WriteString(p.logTS.Render(line.Timestamp))
 		prefix.WriteByte(' ')
 	}
-	if line.Source != "" {
-		srcStyle := lipgloss.NewStyle().Foreground(colorForSource(line.Source)).Bold(true)
-		prefix.WriteString(srcStyle.Render("[" + line.Source + "]"))
+	if srcRendered := renderDualSource(line, p); srcRendered != "" {
+		prefix.WriteString(srcRendered)
 		prefix.WriteByte(' ')
 	}
 
 	if line.IsSystem {
-		return []string{prefix.String() + applySearchHighlight(line.Text, opts.Search, styleLogSys)}
+		sysStyle := p.logSys
+		switch line.SystemEvent {
+		case "+":
+			sysStyle = p.logSysAdd
+		case "-":
+			sysStyle = p.logSysDel
+		case "err", "cap":
+			sysStyle = p.logWarn
+		}
+		return []string{prefix.String() + applySearchHighlight(line.Text, opts.Search, sysStyle, p.searchHl)}
 	}
 
-	// Optional pretty JSON rendering when line is a JSON object
+	mode := opts.JSONMode
+	if mode == JSONModeRaw && opts.PrettyJSON {
+		mode = JSONModePretty
+	}
+
 	trimmed := strings.TrimSpace(line.Text)
-	if opts.PrettyJSON && strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+	if mode == JSONModePretty && strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && len(obj) > 0 {
-			return renderPrettyJSON(prefix.String(), obj, opts.Search)
+			return renderPrettyJSON(prefix.String(), obj, opts.Search, p)
+		}
+	}
+	if mode == JSONModeCompact && strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+		if compact, lvl, ok := logstream.FormatCompactJSON(trimmed, opts.JSONFields); ok {
+			base := detectLogStyle(lvl+" "+compact, p)
+			return []string{prefix.String() + applySearchHighlight(compact, opts.Search, base, p.searchHl)}
 		}
 	}
 
-	baseStyle := detectLogStyle(line.Text)
-	return []string{prefix.String() + applySearchHighlight(line.Text, opts.Search, baseStyle)}
+	baseStyle := detectLogStyle(line.Text, p)
+	return []string{prefix.String() + applySearchHighlight(line.Text, opts.Search, baseStyle, p.searchHl)}
+}
+
+func renderDualSource(line k8s.LogLine, p *formatPalette) string {
+	pod, cont := line.PodName, line.ContainerName
+	if pod == "" && cont == "" && line.Source != "" {
+		if parts := strings.SplitN(line.Source, "/", 2); len(parts) == 2 {
+			pod, cont = parts[0], parts[1]
+		} else {
+			srcStyle := lipgloss.NewStyle().Foreground(colorFromPalette(line.Source, p.podPalette, p.textColor)).Bold(true)
+			return srcStyle.Render("[" + line.Source + "]")
+		}
+	}
+	if pod != "" && cont != "" {
+		podSt := lipgloss.NewStyle().Foreground(colorFromPalette(pod, p.podPalette, p.textColor)).Bold(true)
+		contSt := lipgloss.NewStyle().Foreground(colorFromPalette(cont, p.containerPalette, p.textColor))
+		return p.yamlPunc.Render("[") + podSt.Render(pod) + p.yamlPunc.Render("/") + contSt.Render(cont) + p.yamlPunc.Render("]")
+	}
+	if pod != "" {
+		podSt := lipgloss.NewStyle().Foreground(colorFromPalette(pod, p.podPalette, p.textColor)).Bold(true)
+		return podSt.Render("[" + pod + "]")
+	}
+	if cont != "" {
+		contSt := lipgloss.NewStyle().Foreground(colorFromPalette(cont, p.containerPalette, p.textColor)).Bold(true)
+		return contSt.Render("[" + cont + "]")
+	}
+	return ""
 }
 
 // MatchesLogSearch returns true if the log line matches the search filter (case-insensitive).
@@ -76,11 +125,12 @@ func MatchesLogSearch(line k8s.LogLine, search string) bool {
 	q := strings.ToLower(search)
 	return strings.Contains(strings.ToLower(line.Text), q) ||
 		strings.Contains(strings.ToLower(line.Source), q) ||
+		strings.Contains(strings.ToLower(line.PodName), q) ||
+		strings.Contains(strings.ToLower(line.ContainerName), q) ||
 		strings.Contains(strings.ToLower(line.Timestamp), q)
 }
 
-func renderPrettyJSON(prefix string, obj map[string]any, search string) []string {
-	// Put well-known log fields first for instant scannability
+func renderPrettyJSON(prefix string, obj map[string]any, search string, p *formatPalette) []string {
 	priority := []string{"ts", "time", "timestamp", "level", "lvl", "severity", "msg", "message", "error", "err"}
 	used := map[string]bool{}
 	var ordered []string
@@ -100,18 +150,18 @@ func renderPrettyJSON(prefix string, obj map[string]any, search string) []string
 	ordered = append(ordered, rest...)
 
 	var lines []string
-	lines = append(lines, prefix+styleYAMLPunc.Render("{"))
+	lines = append(lines, prefix+p.yamlPunc.Render("{"))
 	for _, k := range ordered {
 		v := obj[k]
 		valStr := formatJSONValue(v)
-		valStyle := styleJSONVal
+		valStyle := p.jsonVal
 		lk := strings.ToLower(k)
 		if lk == "level" || lk == "lvl" || lk == "severity" || lk == "error" || lk == "err" {
-			valStyle = detectLogStyle(k + " " + valStr)
+			valStyle = detectLogStyle(k+" "+valStr, p)
 		}
-		lines = append(lines, "  "+applySearchHighlight(k, search, styleJSONKey)+styleYAMLPunc.Render(": ")+applySearchHighlight(valStr, search, valStyle))
+		lines = append(lines, "  "+applySearchHighlight(k, search, p.jsonKey, p.searchHl)+p.yamlPunc.Render(": ")+applySearchHighlight(valStr, search, valStyle, p.searchHl))
 	}
-	lines = append(lines, styleYAMLPunc.Render("}"))
+	lines = append(lines, p.yamlPunc.Render("}"))
 	return lines
 }
 
@@ -132,24 +182,27 @@ func formatJSONValue(v any) string {
 	}
 }
 
-func detectLogStyle(text string) lipgloss.Style {
+func detectLogStyle(text string, p *formatPalette) lipgloss.Style {
 	upper := strings.ToUpper(text)
 	switch {
 	case strings.Contains(upper, "FATAL") || strings.Contains(upper, "PANIC") || strings.Contains(upper, "ERROR") || strings.Contains(upper, "EXCEPTION") || strings.HasPrefix(text, "E") && len(text) > 5 && text[1] >= '0' && text[1] <= '9':
-		return styleLogError
+		return p.logError
 	case strings.Contains(upper, "WARN") || strings.HasPrefix(text, "W") && len(text) > 5 && text[1] >= '0' && text[1] <= '9':
-		return styleLogWarn
+		return p.logWarn
 	case strings.Contains(upper, "DEBUG") || strings.Contains(upper, "TRACE"):
-		return styleLogDebug
+		return p.logDebug
 	case strings.Contains(upper, "SUCCESS") || strings.Contains(upper, "READY") || strings.Contains(upper, "STARTED"):
-		return styleLogOK
+		return p.logOK
 	default:
-		return styleLogInfo
+		return p.logInfo
 	}
 }
 
-func colorForSource(src string) lipgloss.Color {
+func colorFromPalette(src string, palette []lipgloss.Color, fallback lipgloss.Color) lipgloss.Color {
+	if len(palette) == 0 {
+		return fallback
+	}
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(src))
-	return sourcePalette[int(h.Sum32()%uint32(len(sourcePalette)))]
+	return palette[int(h.Sum32()%uint32(len(palette)))]
 }
