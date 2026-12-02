@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k666s/internal/config"
 	"k666s/internal/diag"
 	"k666s/internal/format"
 	"k666s/internal/ir"
@@ -26,6 +27,7 @@ import (
 	"k666s/internal/tui/focus"
 	"k666s/internal/tui/modals"
 	"k666s/internal/tui/pages"
+	"k666s/internal/tui/styles"
 )
 
 func isSnapshotBackedKind(kind k8s.ResourceKind) bool {
@@ -349,6 +351,22 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		}
 		return nil
 
+	case appctx.PluginFinishedMsg:
+		if msg.Err != nil {
+			detail := msg.Err.Error()
+			if msg.Output != "" {
+				detail = detail + ": " + msg.Output
+			}
+			a.setToast(fmt.Sprintf("Plugin %s failed: %s", msg.Name, detail), true)
+			return nil
+		}
+		if msg.Output != "" {
+			a.setToast(fmt.Sprintf("Plugin %s: %s", msg.Name, msg.Output), false)
+		} else {
+			a.setToast(fmt.Sprintf("Plugin %s completed", msg.Name), false)
+		}
+		return nil
+
 	case appctx.TokenIssuedMsg:
 		if msg.Err != nil {
 			a.setToast(msg.Err.Error(), true)
@@ -467,8 +485,10 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		return nil
 
 	case appctx.SwitchSkinMsg:
-		a.setToast("Skin switching available via built-in skins (Phase 5): "+msg.SkinName, false)
-		return nil
+		return a.handleSwitchSkin(msg.SkinName)
+
+	case appctx.TriggerPluginMsg:
+		return a.runPluginCmd(msg.Spec, msg.ExpandedArgs)
 
 	case appctx.OpenSelectorLogsMsg:
 		query := strings.TrimSpace(msg.Query)
@@ -1167,6 +1187,12 @@ func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string) tea.Cmd {
 }
 
 func (a *App) executeConfirmedAction(act appctx.ConfirmAction) tea.Cmd {
+	if act.ActionType == "plugin" {
+		if act.PluginSpec == nil {
+			return nil
+		}
+		return a.runPluginCmd(*act.PluginSpec, act.PluginArgs)
+	}
 	if a.ctx.Client == nil {
 		return nil
 	}
@@ -1280,6 +1306,99 @@ func (a *App) launchEditorCmd(kind k8s.ResourceKind, gvr schema.GroupVersionReso
 			Err:        err,
 		}
 	})
+}
+
+func (a *App) handleSwitchSkin(requested string) tea.Cmd {
+	cfgDir := ""
+	if a.ctx.Config != nil {
+		cfgDir = a.ctx.Config.ConfigDir
+	}
+	avail := config.AvailableSkins(cfgDir)
+	req := strings.ToLower(strings.TrimSpace(requested))
+	if req == "" {
+		cur := ""
+		if a.ctx.Theme != nil {
+			cur = a.ctx.Theme.Name
+		}
+		a.modal.OpenSelect(modals.KindSelectSkin, "Select Color Skin", avail, cur)
+		a.focus.Push(focus.AreaModal)
+		return nil
+	}
+
+	resolved := ""
+	var prefixMatches []string
+	for _, s := range avail {
+		ls := strings.ToLower(s)
+		if ls == req {
+			resolved = s
+			break
+		}
+		if strings.HasPrefix(ls, req) {
+			prefixMatches = append(prefixMatches, s)
+		}
+	}
+	if resolved == "" && len(prefixMatches) == 1 {
+		resolved = prefixMatches[0]
+	}
+	if resolved == "" {
+		a.setToast("Unknown skin "+requested+" (available: "+strings.Join(avail, ", ")+")", true)
+		return nil
+	}
+
+	th, err := config.LoadTheme(cfgDir, resolved)
+	if err != nil {
+		a.setToast("Failed to load skin "+resolved+": "+err.Error(), true)
+		return nil
+	}
+	a.ctx.Theme = th
+	if a.ctx.Config != nil {
+		a.ctx.Config.Skin = th.Name
+	}
+	styles.ApplyTheme(th)
+	a.yaml.RefreshContent()
+	a.detail.InvalidateRenderCache()
+	a.setToast("Switched skin -> "+th.Name, false)
+	return nil
+}
+
+func (a *App) runPluginCmd(spec config.PluginSpec, args []string) tea.Cmd {
+	if a.ctx.IsReadOnly() && !spec.ReadOnly {
+		a.setToast(k8s.ErrReadOnly.Error(), true)
+		return nil
+	}
+	if strings.TrimSpace(spec.Command) == "" {
+		a.setToast("Plugin "+spec.Name+" has empty command", true)
+		return nil
+	}
+	if !spec.Background {
+		c := exec.Command(spec.Command, args...)
+		return tea.ExecProcess(c, func(err error) tea.Msg {
+			return appctx.PluginFinishedMsg{Name: spec.Name, Err: err}
+		})
+	}
+	a.setToast("Running plugin "+spec.Name+"...", false)
+	cmdArgs := append([]string(nil), args...)
+	return a.tasks.Run("plugin:"+spec.Name, 30*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		out, err := exec.CommandContext(ctx, spec.Command, cmdArgs...).CombinedOutput()
+		summary := firstNonEmptyLine(string(out))
+		if len(summary) > 100 {
+			summary = summary[:100]
+		}
+		return appctx.PluginFinishedMsg{
+			Name:   spec.Name,
+			Output: summary,
+			Err:    err,
+		}
+	})
+}
+
+func firstNonEmptyLine(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 func parseIOCInput(raw string) *ir.IOCQuery {

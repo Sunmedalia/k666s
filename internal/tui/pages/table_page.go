@@ -1,6 +1,7 @@
 package pages
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -9,7 +10,10 @@ import (
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k666s/internal/config"
 	"k666s/internal/k8s"
+	"k666s/internal/k8s/render"
 	"k666s/internal/tui/appctx"
 	"k666s/internal/tui/keys"
 	"k666s/internal/tui/styles"
@@ -29,6 +33,7 @@ type TablePage struct {
 	abnormalOnly      bool
 	sortCol           int
 	sortDesc          bool
+	sortUserSet       bool
 	sortSelecting     bool
 	sortCursor        int
 	pendingSelectNS   string
@@ -96,6 +101,7 @@ func (tp *TablePage) ResetState() {
 func (tp *TablePage) ResetSort() {
 	tp.sortCol = 0
 	tp.sortDesc = false
+	tp.sortUserSet = false
 	tp.sortSelecting = false
 	tp.sortCursor = 0
 }
@@ -123,12 +129,14 @@ func (tp *TablePage) ApplySortAtCursor() string {
 		tp.sortCol = tp.sortCursor
 		tp.sortDesc = false
 	}
+	tp.sortUserSet = true
 	tp.ApplyFilter()
 	return tp.SortLabel()
 }
 
 func (tp *TablePage) ToggleSortOrder() string {
 	tp.sortDesc = !tp.sortDesc
+	tp.sortUserSet = true
 	tp.ApplyFilter()
 	return tp.SortLabel()
 }
@@ -158,6 +166,23 @@ func (tp *TablePage) SetData(list *k8s.ResourceList) {
 	} else if sel := tp.Selected(); sel != nil {
 		targetNS, targetName = sel.Namespace, sel.Name
 	}
+	if list != nil && tp.ctx != nil && tp.ctx.Config != nil {
+		if vc, ok := tp.ctx.Config.ViewFor(viewKeyCandidates(tp.kind, list.GVR)...); ok {
+			if len(vc.Columns) > 0 {
+				list = render.ApplyColumnFilter(list, vc.Columns)
+			}
+			if vc.SortBy != "" && !tp.sortUserSet {
+				want := strings.ToUpper(strings.TrimSpace(vc.SortBy))
+				for i, col := range list.Columns {
+					if strings.ToUpper(strings.TrimSpace(col.Title)) == want {
+						tp.sortCol = i
+						tp.sortDesc = vc.SortDesc
+						break
+					}
+				}
+			}
+		}
+	}
 	tp.list = list
 	if tp.list != nil && tp.sortCol >= len(tp.list.Columns) {
 		tp.sortCol = 0
@@ -174,6 +199,49 @@ func (tp *TablePage) SetData(list *k8s.ResourceList) {
 	if tp.cursor >= len(tp.filtered) {
 		tp.cursor = styles.MaxInt(0, len(tp.filtered)-1)
 	}
+}
+
+func formatGVRString(gvr schema.GroupVersionResource) string {
+	if gvr.Resource == "" {
+		return ""
+	}
+	if gvr.Group != "" {
+		return gvr.Group + "/" + gvr.Version + "/" + gvr.Resource
+	}
+	if gvr.Version != "" {
+		return gvr.Version + "/" + gvr.Resource
+	}
+	return gvr.Resource
+}
+
+func viewKeyCandidates(kind k8s.ResourceKind, gvr schema.GroupVersionResource) []string {
+	var keys []string
+	if gvrStr := formatGVRString(gvr); gvrStr != "" {
+		keys = append(keys, gvrStr)
+	}
+	if gvr.Group != "" && gvr.Resource != "" {
+		keys = append(keys, gvr.Resource+"."+gvr.Group)
+	}
+	if gvr.Resource != "" {
+		keys = append(keys, gvr.Resource)
+	}
+	if kind != "" {
+		keys = append(keys, string(kind))
+	}
+	return keys
+}
+
+func (tp *TablePage) activeGVR() schema.GroupVersionResource {
+	if tp.list != nil && tp.list.GVR.Resource != "" {
+		return tp.list.GVR
+	}
+	if sel := tp.Selected(); sel != nil && sel.GVR.Resource != "" {
+		return sel.GVR
+	}
+	if gvr, _, ok := k8s.ResourceKindToGVR(tp.kind); ok {
+		return gvr
+	}
+	return schema.GroupVersionResource{}
 }
 
 func (tp *TablePage) ApplyFilter() {
@@ -400,6 +468,19 @@ func (tp *TablePage) HelpBindings(readOnly bool) []key.Binding {
 		keys.Hint(":", "Cmd"),
 		keys.Hint("?", "Help"),
 	)
+	if tp.ctx != nil && tp.ctx.Plugins != nil {
+		gvrStr := formatGVRString(tp.activeGVR())
+		for _, p := range tp.ctx.Plugins.ForScope(string(tp.kind), gvrStr, readOnly) {
+			lbl := strings.TrimSpace(p.Description)
+			if lbl == "" {
+				lbl = p.Name
+			}
+			if len(lbl) > 16 {
+				lbl = lbl[:16]
+			}
+			h = append(h, keys.Hint(p.ShortCut, lbl))
+		}
+	}
 	return h
 }
 
@@ -599,8 +680,72 @@ func (tp *TablePage) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			ns = tp.ctx.Namespace
 		}
 		return tp, appctx.EmitCmd(tp.ctx, appctx.OpenCanIModalMsg{DefaultNS: ns})
+	default:
+		return tp, tp.tryTriggerPlugin(k)
 	}
 	return tp, nil
+}
+
+func (tp *TablePage) tryTriggerPlugin(keyStr string) tea.Cmd {
+	if tp.ctx == nil || tp.ctx.Plugins == nil {
+		return nil
+	}
+	gvr := tp.activeGVR()
+	gvrStr := formatGVRString(gvr)
+	spec, err := tp.ctx.Plugins.MatchKey(keyStr, string(tp.kind), gvrStr, tp.readOnlyBlocked())
+	if errors.Is(err, k8s.ErrReadOnly) {
+		return toastCmd(tp.ctx, k8s.ErrReadOnly.Error(), true)
+	}
+	if err != nil || spec == nil {
+		return nil
+	}
+
+	sel := tp.Selected()
+	pctx := config.PluginContext{
+		Context:   tp.ctx.CurrentContextName(),
+		Namespace: tp.ctx.Namespace,
+		Kind:      string(tp.kind),
+		GVR:       gvrStr,
+	}
+	if sel != nil {
+		if sel.Namespace != "" {
+			pctx.Namespace = sel.Namespace
+		}
+		pctx.Name = sel.Name
+		if sel.Kind != "" {
+			pctx.Kind = string(sel.Kind)
+		}
+		if sGVR := formatGVRString(sel.GVR); sGVR != "" {
+			pctx.GVR = sGVR
+		}
+	} else {
+		for _, a := range spec.Args {
+			if strings.Contains(a, "$NAME") || strings.Contains(a, "${NAME}") {
+				return toastCmd(tp.ctx, "Select a resource before running plugin "+spec.Name, true)
+			}
+		}
+	}
+
+	expanded := config.ExpandArgs(spec.Args, pctx)
+	if spec.ShouldConfirm() {
+		specCopy := *spec
+		return appctx.EmitCmd(tp.ctx, appctx.OpenConfirmModalMsg{
+			Title: "Confirm Plugin: " + spec.Name,
+			Action: appctx.ConfirmAction{
+				ActionType: "plugin",
+				Kind:       tp.kind,
+				Namespace:  pctx.Namespace,
+				Name:       pctx.Name,
+				PluginSpec: &specCopy,
+				PluginArgs: expanded,
+				Message:    fmt.Sprintf("Execute external plugin %q?\n\nCommand:\n  %s", spec.Name, config.CommandPreview(spec.Command, expanded)),
+			},
+		})
+	}
+	return appctx.EmitCmd(tp.ctx, appctx.TriggerPluginMsg{
+		Spec:         *spec,
+		ExpandedArgs: expanded,
+	})
 }
 
 func (tp *TablePage) promptDeleteSelected() tea.Cmd {

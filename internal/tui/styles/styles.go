@@ -6,6 +6,8 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/mattn/go-runewidth"
+	"k666s/internal/config"
+	"k666s/internal/format"
 	"k666s/internal/k8s"
 )
 
@@ -33,26 +35,43 @@ type Palette struct {
 
 // DefaultPalette returns Catppuccin Mocha inspired high-contrast tokens.
 func DefaultPalette() Palette {
-	return Palette{
-		Name:       "catppuccin-mocha",
-		Primary:    lipgloss.Color("#89b4fa"),
-		Accent:     lipgloss.Color("#cba6f7"),
-		Cyan:       lipgloss.Color("#89dceb"),
-		Green:      lipgloss.Color("#a6e3a1"),
-		Yellow:     lipgloss.Color("#f9e2af"),
-		Red:        lipgloss.Color("#f38ba8"),
-		Peach:      lipgloss.Color("#fab387"),
-		Text:       lipgloss.Color("#cdd6f4"),
-		Subtext:    lipgloss.Color("#a6adc8"),
-		Muted:      lipgloss.Color("#6c7086"),
-		Border:     lipgloss.Color("#45475a"),
-		Surface:    lipgloss.Color("#1e1e2e"),
-		HeaderBg:   lipgloss.Color("#181825"),
-		SelectBg:   lipgloss.Color("#313244"),
-		SelectFg:   lipgloss.Color("#ffffff"),
-		BadgeText:  lipgloss.Color("#11111b"),
-		Whitespace: lipgloss.Color("#11111b"),
+	return PaletteFromTheme(config.DefaultTheme())
+}
+
+// PaletteFromTheme converts a *config.Theme into a TUI Palette.
+func PaletteFromTheme(t *config.Theme) Palette {
+	if t == nil {
+		t = config.DefaultTheme()
 	}
+	return Palette{
+		Name:       t.Name,
+		Primary:    lipgloss.Color(t.Primary),
+		Accent:     lipgloss.Color(t.Accent),
+		Cyan:       lipgloss.Color(t.Cyan),
+		Green:      lipgloss.Color(t.Green),
+		Yellow:     lipgloss.Color(t.Yellow),
+		Red:        lipgloss.Color(t.Red),
+		Peach:      lipgloss.Color(t.Peach),
+		Text:       lipgloss.Color(t.Text),
+		Subtext:    lipgloss.Color(t.Subtext),
+		Muted:      lipgloss.Color(t.Muted),
+		Border:     lipgloss.Color(t.Border),
+		Surface:    lipgloss.Color(t.Surface),
+		HeaderBg:   lipgloss.Color(t.HeaderBg),
+		SelectBg:   lipgloss.Color(t.SelectBg),
+		SelectFg:   lipgloss.Color(t.SelectFg),
+		BadgeText:  lipgloss.Color(t.BadgeText),
+		Whitespace: lipgloss.Color(t.Whitespace),
+	}
+}
+
+// ApplyTheme applies a *config.Theme uniformly to both TUI styles and internal/format highlighters.
+func ApplyTheme(t *config.Theme) {
+	if t == nil {
+		t = config.DefaultTheme()
+	}
+	ApplyPalette(PaletteFromTheme(t))
+	format.ApplyTheme(t)
 }
 
 // Active holds the currently active semantic palette and prebuilt Lipgloss styles.

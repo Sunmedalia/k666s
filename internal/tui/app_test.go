@@ -9,6 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k666s/internal/config"
 	"k666s/internal/diag"
 	"k666s/internal/format"
 	"k666s/internal/ir"
@@ -20,6 +21,7 @@ import (
 	"k666s/internal/tui/focus"
 	"k666s/internal/tui/modals"
 	"k666s/internal/tui/pages"
+	"k666s/internal/tui/styles"
 )
 
 func samplePodList() *k8s.ResourceList {
@@ -1121,4 +1123,131 @@ func BenchmarkLogPageView20KLines(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = app.View()
 	}
+}
+
+func TestSkinHotSwapViewsOverrideAndPluginsReadOnlyGuard(t *testing.T) {
+	t.Cleanup(func() { ApplyTheme(config.DefaultTheme()) })
+
+	cfg := config.DefaultConfig()
+	cfg.Views["pods"] = config.ViewColumnConfig{
+		Columns:  []string{"NAME", "STATUS", "RESTARTS"},
+		SortBy:   "RESTARTS",
+		SortDesc: true,
+	}
+	confirmFalse := false
+	plugins := config.NewPluginRegistry([]config.PluginSpec{
+		{
+			Name:        "mutate-pod",
+			ShortCut:    "Shift-P",
+			Description: "Mutate Pod",
+			Scopes:      []string{"pods"},
+			ReadOnly:    false,
+			// Confirm omitted -> must default to true
+			Command: "/bin/echo",
+			Args:    []string{"mutate", "$NAMESPACE/$NAME"},
+		},
+		{
+			Name:        "inspect-echo",
+			ShortCut:    "Shift-V",
+			Description: "Inspect Pod",
+			Scopes:      []string{"pods"},
+			ReadOnly:    true,
+			Confirm:     &confirmFalse,
+			Background:  true,
+			Command:     "/bin/echo",
+			Args:        []string{"hello", "$NAMESPACE/$NAME"},
+		},
+	})
+
+	app := NewAppWithOptions(nil, "all", 4*time.Second, AppOptions{
+		Config:  cfg,
+		Theme:   config.DefaultTheme(),
+		Plugins: plugins,
+	})
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 36})
+
+	// 1) views.yaml column filtering & initial descending sort by RESTARTS
+	app.Update(appctx.ListLoadedMsg{Kind: k8s.KindPods, List: samplePodList()})
+	if len(app.TablePage().List().Columns) != 3 {
+		t.Fatalf("expected views.yaml to filter to 3 columns, got %d", len(app.TablePage().List().Columns))
+	}
+	if app.TablePage().Filtered()[0].Name != "payments-crash" {
+		t.Fatalf("expected views.yaml sortBy=RESTARTS desc to place payments-crash first, got %s", app.TablePage().Filtered()[0].Name)
+	}
+	assertNoCJK(t, app.View())
+
+	// Manual sort flip 'O' must be preserved across subsequent SetData refreshes
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}})
+	app.Update(appctx.ListLoadedMsg{Kind: k8s.KindPods, List: samplePodList()})
+	if app.TablePage().SortDesc() {
+		t.Fatalf("expected manual sort flip (ASC) to be preserved across refresh")
+	}
+
+	// 2) Runtime ':skin nord' hot-swap updates TUI + format palettes with zero CJK
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{':'}})
+	for _, r := range "skin nord" {
+		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if styles.ActivePalette.Name != "nord" || format.ActiveThemeName() != "nord" || app.Context().Theme.Name != "nord" {
+		t.Fatalf("expected nord theme active everywhere, got styles=%s format=%s ctx=%s",
+			styles.ActivePalette.Name, format.ActiveThemeName(), app.Context().Theme.Name)
+	}
+	assertNoCJK(t, app.View())
+
+	// Empty ':skin' opens KindSelectSkin modal and Enter switches skin cleanly
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{':'}})
+	for _, r := range "skin" {
+		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.ModalHost().Kind() != modals.KindSelectSkin {
+		t.Fatalf("expected empty ':skin' to open KindSelectSkin modal, got %v", app.ModalHost().Kind())
+	}
+	assertNoCJK(t, app.View())
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// 3) YAML Plugin in --readonly mode: write plugin strictly hidden & blocked, readOnly plugin allowed
+	app.Context().ReadOnly = true
+	hintsRO := app.TablePage().HelpBindings(true)
+	for _, hb := range hintsRO {
+		if hb.Help().Key == "Shift-P" {
+			t.Fatalf("write plugin must be hidden from HelpBindings in --readonly mode")
+		}
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'P'}})
+	if app.ModalHost().Kind() != modals.KindNone {
+		t.Fatalf("write plugin must not open confirm modal in --readonly mode")
+	}
+	if !app.toastIsErr || !strings.Contains(app.toastText, "read-only") {
+		t.Fatalf("expected ErrReadOnly toast when triggering write plugin in --readonly mode, got %q", app.toastText)
+	}
+
+	// ReadOnly background plugin executes cleanly even in --readonly mode
+	_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'V'}})
+	if cmd == nil {
+		t.Fatalf("expected background readOnly plugin to return tea.Cmd")
+	}
+	resMsg := cmd()
+	pf, ok := resMsg.(appctx.PluginFinishedMsg)
+	if !ok || pf.Err != nil || !strings.Contains(pf.Output, "hello ") {
+		t.Fatalf("expected successful PluginFinishedMsg from echo, got %#v", resMsg)
+	}
+	app.Update(pf)
+	if app.toastIsErr {
+		t.Fatalf("expected non-error toast after readOnly plugin completed, got %q", app.toastText)
+	}
+
+	// 4) In normal mode, write plugin opens KindConfirm modal showing full expanded command preview
+	app.Context().ReadOnly = false
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'P'}})
+	if app.ModalHost().Kind() != modals.KindConfirm {
+		t.Fatalf("expected write plugin with default confirm:true to open KindConfirm modal, got %v", app.ModalHost().Kind())
+	}
+	confirmView := app.View()
+	assertNoCJK(t, confirmView)
+	if !strings.Contains(confirmView, "/bin/echo mutate") {
+		t.Fatalf("expected confirm modal to show expanded command preview, got:\n%s", confirmView)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 }

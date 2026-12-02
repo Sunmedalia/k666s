@@ -66,6 +66,8 @@ func (h *Host) handleSelectKey(msg tea.KeyMsg) tea.Cmd {
 			return tea.Batch(h.closeModalCmd(), h.emit(appctx.SwitchContextMsg{ContextName: chosen}))
 		case KindSelectContainer:
 			return tea.Batch(h.closeModalCmd(), h.emit(appctx.LaunchExecContainerMsg{Namespace: ns, PodName: name, Container: chosen}))
+		case KindSelectSkin:
+			return tea.Batch(h.closeModalCmd(), h.emit(appctx.SwitchSkinMsg{SkinName: chosen}))
 		}
 		return h.closeModalCmd()
 	case tea.KeyRunes, tea.KeySpace:

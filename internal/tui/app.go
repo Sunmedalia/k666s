@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"k666s/internal/config"
 	"k666s/internal/diag"
 	"k666s/internal/k8s"
 	"k666s/internal/k8s/discovery"
@@ -27,7 +28,11 @@ import (
 
 // AppOptions configures optional runtime behaviors on App.
 type AppOptions struct {
-	NoWatch bool
+	NoWatch        bool
+	Config         *config.Config
+	Theme          *config.Theme
+	Plugins        *config.PluginRegistry
+	StartupWarning string
 }
 
 // App is the modular RootModel shell orchestrating layout, routing, focus, tasks, and sub-models.
@@ -74,6 +79,20 @@ func NewAppWithOptions(client *k8s.Client, namespace string, refresh time.Durati
 	if refresh <= 0 {
 		refresh = 4 * time.Second
 	}
+	cfg := opts.Config
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+	th := opts.Theme
+	if th == nil {
+		th = config.DefaultTheme()
+	} else {
+		styles.ApplyTheme(th)
+	}
+	plugins := opts.Plugins
+	if plugins == nil {
+		plugins = config.NewPluginRegistry(nil)
+	}
 	tasks := task.NewManager()
 	dataMode := "POLL"
 	if client != nil && !opts.NoWatch && client.DynamicClient() != nil {
@@ -82,6 +101,9 @@ func NewAppWithOptions(client *k8s.Client, namespace string, refresh time.Durati
 	ctx := &appctx.Context{
 		Client:    client,
 		Registry:  discovery.NewRegistry(client),
+		Config:    cfg,
+		Theme:     th,
+		Plugins:   plugins,
 		Namespace: namespace,
 		ReadOnly:  client != nil && client.ReadOnly(),
 		ScopeGen:  1,
@@ -91,6 +113,11 @@ func NewAppWithOptions(client *k8s.Client, namespace string, refresh time.Durati
 		DataMode:  dataMode,
 	}
 	tablePage := pages.NewTablePage(ctx, k8s.KindPods)
+	logPage := pages.NewLogPage(ctx)
+	logPage.SetMaxLines(cfg.Logs.MaxLines)
+	logPage.SetMaxStreams(cfg.Logs.MaxStreams)
+	logPage.SetDefaultJSONFields(cfg.Logs.DefaultJSONFields)
+
 	app := &App{
 		ctx:             ctx,
 		router:          router.New(tablePage),
@@ -110,8 +137,11 @@ func NewAppWithOptions(client *k8s.Client, namespace string, refresh time.Durati
 		health:          pages.NewHealthPage(ctx),
 		ir:              pages.NewIRPage(ctx),
 		detail:          pages.NewDetailPage(ctx),
-		logs:            pages.NewLogPage(ctx),
+		logs:            logPage,
 		yaml:            pages.NewYAMLPage(ctx, true),
+	}
+	if strings.TrimSpace(opts.StartupWarning) != "" {
+		app.setToast(opts.StartupWarning, true)
 	}
 	return app
 }

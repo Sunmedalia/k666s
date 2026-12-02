@@ -6,6 +6,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"k666s/internal/config"
 	"k666s/internal/k8s"
 	"k666s/internal/k8s/discovery"
 	"k666s/internal/tui/appctx"
@@ -64,6 +65,40 @@ func (p *CommandPalette) refreshSuggestions() {
 	}
 
 	var out []paletteSuggestion
+
+	// Contextual completion when typing ':skin <name>' or ':theme <name>'
+	if prefix == "skin" || prefix == "theme" {
+		arg := ""
+		if len(fields) > 1 {
+			arg = strings.ToLower(strings.TrimSpace(strings.Join(fields[1:], " ")))
+		}
+		cfgDir := ""
+		curSkin := ""
+		if p.ctx != nil && p.ctx.Config != nil {
+			cfgDir = p.ctx.Config.ConfigDir
+		}
+		if p.ctx != nil && p.ctx.Theme != nil {
+			curSkin = p.ctx.Theme.Name
+		}
+		for _, sk := range config.AvailableSkins(cfgDir) {
+			if arg == "" || strings.Contains(strings.ToLower(sk), arg) {
+				desc := "Color skin"
+				if sk == curSkin {
+					desc = "Color skin (active)"
+				}
+				out = append(out, paletteSuggestion{
+					label:   "skin " + sk,
+					command: "skin " + sk,
+					desc:    desc,
+				})
+			}
+		}
+		p.suggestions = out
+		if p.cursor >= len(p.suggestions) {
+			p.cursor = styles.MaxInt(0, len(p.suggestions)-1)
+		}
+		return
+	}
 
 	// Built-in slash/colon commands
 	builtins := []paletteSuggestion{

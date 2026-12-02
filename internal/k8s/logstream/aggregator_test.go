@@ -277,6 +277,10 @@ func TestAggregatorMaxStreamsCapBackpressure(t *testing.T) {
 	if len(agg.ActiveTargets()) > 2 {
 		t.Fatalf("expected at most 2 active streams, got %d", len(agg.ActiveTargets()))
 	}
+	waitCap := time.Now().Add(1 * time.Second)
+	for agg.CappedCount() < 3 && time.Now().Before(waitCap) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if agg.CappedCount() != 3 {
 		t.Fatalf("expected 3 capped streams out of 5 pods, got %d", agg.CappedCount())
 	}

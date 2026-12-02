@@ -74,6 +74,12 @@ func (dp *DetailPage) ID() string                { return "detail" }
 func (dp *DetailPage) SetSize(w, h int)          { dp.width = w; dp.height = h }
 func (dp *DetailPage) Detail() *k8s.ResourceDetail { return dp.detail }
 func (dp *DetailPage) YAMLSubPage() *YAMLPage    { return dp.yaml }
+func (dp *DetailPage) InvalidateRenderCache() {
+	dp.cachedDetail = nil
+	if dp.yaml != nil {
+		dp.yaml.RefreshContent()
+	}
+}
 func (dp *DetailPage) OnEnter(ctx *appctx.Context) tea.Cmd { dp.ctx = ctx; dp.yaml.ctx = ctx; return nil }
 func (dp *DetailPage) OnLeave() tea.Cmd          { return nil }
 

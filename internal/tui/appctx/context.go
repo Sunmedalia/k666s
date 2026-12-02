@@ -4,6 +4,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"k666s/internal/config"
 	"k666s/internal/diag"
 	"k666s/internal/k8s"
 	"k666s/internal/k8s/discovery"
@@ -17,6 +18,9 @@ type Context struct {
 	Client      *k8s.Client
 	Store       store.ClusterStore
 	Registry    discovery.Registry
+	Config      *config.Config
+	Theme       *config.Theme
+	Plugins     *config.PluginRegistry
 	Namespace   string
 	ReadOnly    bool
 	ScopeGen    uint64

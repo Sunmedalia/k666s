@@ -20,6 +20,7 @@ const (
 	KindSelectContext
 	KindSelectNamespace
 	KindSelectContainer
+	KindSelectSkin
 	KindConfirm
 	KindScale
 	KindCreateSA
@@ -223,7 +224,7 @@ func (h *Host) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return h, h.handleHelpKey(km)
 	case KindConfirm:
 		return h, h.handleConfirmKey(km)
-	case KindSelectContext, KindSelectNamespace, KindSelectContainer:
+	case KindSelectContext, KindSelectNamespace, KindSelectContainer, KindSelectSkin:
 		return h, h.handleSelectKey(km)
 	case KindScale:
 		return h, h.handleScaleKey(km)
@@ -255,7 +256,7 @@ func (h *Host) View() string {
 	switch h.kind {
 	case KindHelp:
 		boxW, content = h.renderHelp(termW, termH)
-	case KindSelectContext, KindSelectNamespace, KindSelectContainer:
+	case KindSelectContext, KindSelectNamespace, KindSelectContainer, KindSelectSkin:
 		boxW, content = h.renderSelect(termW, termH)
 	case KindConfirm:
 		boxW, content = h.renderConfirm(termW)

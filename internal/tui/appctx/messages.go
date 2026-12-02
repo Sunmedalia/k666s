@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k666s/internal/config"
 	"k666s/internal/diag"
 	"k666s/internal/ir"
 	"k666s/internal/k8s"
@@ -113,6 +114,12 @@ type EditorFinishedMsg struct {
 
 type ExecFinishedMsg struct {
 	Err error
+}
+
+type PluginFinishedMsg struct {
+	Name   string
+	Output string
+	Err    error
 }
 
 type TokenIssuedMsg struct {
@@ -228,6 +235,13 @@ type ConfirmAction struct {
 	Namespace  string
 	Name       string
 	Message    string
+	PluginSpec *config.PluginSpec
+	PluginArgs []string
+}
+
+type TriggerPluginMsg struct {
+	Spec         config.PluginSpec
+	ExpandedArgs []string
 }
 
 type OpenConfirmModalMsg struct {
