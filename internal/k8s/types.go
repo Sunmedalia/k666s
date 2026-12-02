@@ -121,7 +121,7 @@ func (k ResourceKind) DisplayName() string {
 // SupportsLogs returns true if logs can be streamed for this resource kind.
 func (k ResourceKind) SupportsLogs() bool {
 	switch k {
-	case KindPods, KindDeployments, KindStatefulSets, KindDaemonSets:
+	case KindPods, KindDeployments, KindStatefulSets, KindDaemonSets, KindJobs, KindCronJobs, KindServices:
 		return true
 	default:
 		return false

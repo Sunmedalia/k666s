@@ -494,7 +494,7 @@ func (tp *TablePage) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case "l", "L":
 		if sel := tp.Selected(); sel != nil {
 			if !sel.Kind.SupportsLogs() {
-				return tp, toastCmd(tp.ctx, "Logs are supported for Pods, Deployments, StatefulSets, and DaemonSets", true)
+				return tp, toastCmd(tp.ctx, "Logs are supported for Pods, Deployments, StatefulSets, DaemonSets, Jobs, CronJobs, and Services", true)
 			}
 			return tp, appctx.EmitCmd(tp.ctx, appctx.OpenLogsMsg{Kind: sel.Kind, Namespace: sel.Namespace, Name: sel.Name})
 		}

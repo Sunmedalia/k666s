@@ -10,9 +10,11 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k666s/internal/diag"
+	"k666s/internal/format"
 	"k666s/internal/ir"
 	"k666s/internal/k8s"
 	"k666s/internal/k8s/discovery"
+	"k666s/internal/k8s/logstream"
 	"k666s/internal/tui/appctx"
 	"k666s/internal/tui/components"
 	"k666s/internal/tui/focus"
@@ -1011,5 +1013,112 @@ func TestCommandPaletteCRDNavigationAndReadOnlyGuard(t *testing.T) {
 	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if app.Context().Namespace != "prod" {
 		t.Fatalf("expected ':ns prod' to switch namespace to prod, got %q", app.Context().Namespace)
+	}
+}
+
+func TestLogPageVirtualViewport20KPerformanceAndSternFeatures(t *testing.T) {
+	app := NewApp(nil, "prod", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 36})
+
+	// Open via ':logs app=payments' in Command Palette
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{':'}})
+	for _, r := range "logs app=payments" {
+		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.Router().Current().ID() != "logs" {
+		t.Fatalf("expected ':logs app=payments' to push LogPage, cur=%s", app.Router().Current().ID())
+	}
+
+	// Push 20,000 structured JSON + healthcheck log entries into RingBuffer
+	entries := make([]logstream.LogEntry, 20000)
+	for i := range entries {
+		if i%10 == 0 {
+			entries[i] = logstream.LogEntry{
+				Namespace: "prod", PodName: "payments-0", ContainerName: "api",
+				TimestampStr: "10:00:00.000",
+				RawText:      fmt.Sprintf(`{"level":"error","msg":"timeout calling bank %d","http":{"status":504},"trace_id":"tr-%d"}`, i, i),
+			}
+		} else {
+			entries[i] = logstream.LogEntry{
+				Namespace: "prod", PodName: "payments-1", ContainerName: "api",
+				TimestampStr: "10:00:00.001",
+				RawText:      fmt.Sprintf("GET /healthcheck 200 ok line-%d", i),
+			}
+		}
+	}
+	app.LogPage().AppendEntries(entries)
+	if app.LogPage().VisibleLineCount() != 20000 {
+		t.Fatalf("expected 20000 buffered entries, got %d", app.LogPage().VisibleLineCount())
+	}
+
+	// Measure single-frame virtual viewport render latency (target < 5ms; allow generous CI margin 50ms under -race)
+	app.View() // warm up
+	start := time.Now()
+	const frames = 10
+	for i := 0; i < frames; i++ {
+		_ = app.View()
+	}
+	avgFrame := time.Since(start) / frames
+	if avgFrame > 50*time.Millisecond {
+		t.Fatalf("virtual viewport average frame latency too high for 20K lines: %v", avgFrame)
+	}
+
+	// Test 'J' cycles JSON mode: RAW -> COMPACT -> PRETTY -> RAW
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'J'}})
+	if app.LogPage().JSONMode() != format.JSONModeCompact {
+		t.Fatalf("expected JSONModeCompact after 1st J, got %v", app.LogPage().JSONMode())
+	}
+	assertNoCJK(t, app.View())
+
+	// Test 'K' custom JSON fields projection
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'K'}})
+	for _, r := range "level,http.status,msg" {
+		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if len(app.LogPage().JSONFields()) != 3 {
+		t.Fatalf("expected 3 JSON projection fields, got %v", app.LogPage().JSONFields())
+	}
+
+	// Test 'F' Include/Exclude regex filter: "timeout !healthcheck" keeps only 2000 error lines
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}})
+	for _, r := range "timeout !healthcheck" {
+		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.LogPage().VisibleLineCount() != 2000 {
+		t.Fatalf("expected 2000 matching lines after filter, got %d", app.LogPage().VisibleLineCount())
+	}
+	fv := app.View()
+	assertNoCJK(t, fv)
+	if !strings.Contains(fv, "http.status=504") || !strings.Contains(fv, "FILTER: timeout !healthcheck") {
+		t.Fatalf("expected projected JSON field http.status=504 and FILTER badge in log view")
+	}
+
+	// Test 'T' cycles --since: ALL -> 5m -> 15m -> 1h
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'T'}})
+	if app.LogPage().SinceLabel() != "5m" {
+		t.Fatalf("expected SINCE 5m after T, got %s", app.LogPage().SinceLabel())
+	}
+}
+
+func BenchmarkLogPageView20KLines(b *testing.B) {
+	app := NewApp(nil, "prod", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 36})
+	app.LogPage().Open(k8s.KindDeployments, "prod", "api", nil)
+	app.Router().Push(app.LogPage(), app.Context())
+	entries := make([]logstream.LogEntry, 20000)
+	for i := range entries {
+		entries[i] = logstream.LogEntry{
+			PodName: "api-0", ContainerName: "api", TimestampStr: "10:00:00.000",
+			RawText: fmt.Sprintf(`{"level":"info","msg":"handled request %d","latency_ms":12}`, i),
+		}
+	}
+	app.LogPage().AppendEntries(entries)
+	app.LogPage().CycleJSONMode() // compact JSON projection
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = app.View()
 	}
 }

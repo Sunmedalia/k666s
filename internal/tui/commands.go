@@ -19,6 +19,7 @@ import (
 	"k666s/internal/ir"
 	"k666s/internal/k8s"
 	"k666s/internal/k8s/discovery"
+	"k666s/internal/k8s/logstream"
 	"k666s/internal/k8s/render"
 	"k666s/internal/k8s/store"
 	"k666s/internal/tui/appctx"
@@ -305,6 +306,21 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		}
 		return nil
 
+	case appctx.LogEntryBatchMsg:
+		if msg.StreamID != a.logs.StreamID() {
+			return nil
+		}
+		if len(msg.Entries) > 0 {
+			a.logs.AppendEntries(msg.Entries)
+		}
+		if msg.Closed {
+			return nil
+		}
+		if ch := a.logs.EntryChan(); ch != nil {
+			return waitLogEntryBatchCmd(msg.StreamID, ch)
+		}
+		return nil
+
 	case appctx.ActionResultMsg:
 		if msg.Err != nil {
 			a.setToast(msg.Err.Error(), true)
@@ -455,8 +471,16 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		return nil
 
 	case appctx.OpenSelectorLogsMsg:
-		a.setToast("Selector log query queued: "+msg.Query, false)
-		return nil
+		query := strings.TrimSpace(msg.Query)
+		if query == "" {
+			a.setToast("Usage: :logs app=payments  or  :logs payments-.*", true)
+			return nil
+		}
+		a.logs.OpenSelector(a.ctx.Namespace, query)
+		a.logs.SetStreamTarget("", a.ctx.Client)
+		a.logs.Resize(a.ctx.Width, a.ctx.Height-3)
+		a.router.Push(a.logs, a.ctx)
+		return a.startLogStreamCmd()
 
 	case appctx.QuitAppMsg:
 		a.cleanup()
@@ -987,13 +1011,45 @@ func (a *App) startLogStreamCmd() tea.Cmd {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	ch := make(chan k8s.LogLine, 512)
-	sid := a.logs.AttachStream(cancel, ch)
-	opts := a.logs.LogOptions()
-	go func() {
-		_ = cl.StreamLogs(ctx, opts, ch)
-	}()
-	return waitLogBatchCmd(sid, ch)
+	// Reuse active ClusterStore for dynamic Pod Watch when streaming against the primary client.
+	var st store.ClusterStore
+	if cl == a.ctx.Client {
+		st = a.ctx.Store
+	}
+	agg := logstream.NewAggregator(cl, st)
+	ch, err := agg.Start(ctx, a.logs.StreamQuery())
+	if err != nil {
+		cancel()
+		a.setToast("Log stream error: "+err.Error(), true)
+		return nil
+	}
+	sid := a.logs.AttachAggregatorStream(cancel, ch, agg)
+	return waitLogEntryBatchCmd(sid, ch)
+}
+
+func waitLogEntryBatchCmd(streamID int, ch <-chan logstream.LogEntry) tea.Cmd {
+	return func() tea.Msg {
+		first, ok := <-ch
+		if !ok {
+			return appctx.LogEntryBatchMsg{StreamID: streamID, Closed: true}
+		}
+		batch := make([]logstream.LogEntry, 1, 64)
+		batch[0] = first
+		timer := time.NewTimer(25 * time.Millisecond)
+		defer timer.Stop()
+		for len(batch) < 128 {
+			select {
+			case entry, ok := <-ch:
+				if !ok {
+					return appctx.LogEntryBatchMsg{StreamID: streamID, Entries: batch, Closed: true}
+				}
+				batch = append(batch, entry)
+			case <-timer.C:
+				return appctx.LogEntryBatchMsg{StreamID: streamID, Entries: batch}
+			}
+		}
+		return appctx.LogEntryBatchMsg{StreamID: streamID, Entries: batch}
+	}
 }
 
 func waitLogBatchCmd(streamID int, ch <-chan k8s.LogLine) tea.Cmd {

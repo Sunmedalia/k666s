@@ -8,6 +8,7 @@ import (
 	"k666s/internal/ir"
 	"k666s/internal/k8s"
 	"k666s/internal/k8s/discovery"
+	"k666s/internal/k8s/logstream"
 	"k666s/internal/k8s/store"
 )
 
@@ -78,6 +79,12 @@ type LogLineMsg struct {
 type LogBatchMsg struct {
 	StreamID int
 	Lines    []k8s.LogLine
+	Closed   bool
+}
+
+type LogEntryBatchMsg struct {
+	StreamID int
+	Entries  []logstream.LogEntry
 	Closed   bool
 }
 
