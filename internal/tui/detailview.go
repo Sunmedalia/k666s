@@ -207,12 +207,27 @@ func (dv *detailView) buildSummaryOrEventsContent(width int) string {
 	var b strings.Builder
 
 	if len(dv.findings) > 0 {
-		b.WriteString(styleErr.Render(" ▲ Diagnostic Alerts"))
+		b.WriteString(styleErr.Render(fmt.Sprintf(" ▲ Diagnostic Alerts (%d)", len(dv.findings))))
 		b.WriteString("\n")
 		for _, f := range dv.findings {
-			b.WriteString(fmt.Sprintf("   %s %s\n", styleErr.Render("["+f.Category+"]"), styleText.Bold(true).Render(f.Title)))
+			sevSt := styleForDiagSeverity(f.Severity).Bold(true)
+			badge := "[" + f.Severity.String() + "]"
+			if f.RuleID != "" {
+				badge += " " + f.RuleID
+			}
+			if f.Pillar != "" {
+				badge += " [" + string(f.Pillar) + "]"
+			}
+			b.WriteString(fmt.Sprintf("   %s %s %s\n", sevSt.Render(badge), styleMuted.Render(f.Category), styleText.Bold(true).Render(f.Title)))
 			b.WriteString(fmt.Sprintf("   %s %s\n", styleSubTitle.Render("Root Cause:"), f.RootCause))
-			b.WriteString(fmt.Sprintf("   %s %s\n\n", styleOK.Render("Suggestion:"), f.Suggestion))
+			if len(f.Evidence) > 0 {
+				b.WriteString(fmt.Sprintf("   %s %s\n", styleMuted.Render("Evidence:  "), strings.Join(f.Evidence, " | ")))
+			}
+			b.WriteString(fmt.Sprintf("   %s %s\n", styleOK.Render("Suggestion:"), f.Suggestion))
+			if f.Explanation != nil && f.Explanation.Summary != "" {
+				b.WriteString(fmt.Sprintf("   %s %s\n", styleTabActive.Render("AI Explain:"), f.Explanation.Summary))
+			}
+			b.WriteString("\n")
 		}
 	}
 

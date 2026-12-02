@@ -59,6 +59,10 @@ func newLogView() logView {
 }
 
 func (lv *logView) open(kind k8s.ResourceKind, namespace, name string, containers []string) {
+	lv.openWithContainer(kind, namespace, name, containers, "")
+}
+
+func (lv *logView) openWithContainer(kind k8s.ResourceKind, namespace, name string, containers []string, preferred string) {
 	lv.stop()
 	lv.cluster = ""
 	lv.client = nil
@@ -68,6 +72,15 @@ func (lv *logView) open(kind k8s.ResourceKind, namespace, name string, container
 	lv.containers = containers
 	lv.containerIdx = 0
 	lv.allContainers = len(containers) > 1 || kind != k8s.KindPods
+	if preferred != "" {
+		for i, c := range containers {
+			if c == preferred {
+				lv.containerIdx = i
+				lv.allContainers = false
+				break
+			}
+		}
+	}
 	lv.previous = false
 	lv.search = ""
 	lv.searching = false

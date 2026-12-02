@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"k666s/internal/diag"
 	"k666s/internal/k8s"
 )
 
@@ -24,6 +25,10 @@ const (
 	modalTokenResult
 	modalIRHunt
 	modalIRClusters
+	modalHealthExport
+	modalHealthJump
+	modalHealthIgnore
+	modalHealthExplain
 )
 
 type confirmAction struct {
@@ -58,6 +63,13 @@ type modalState struct {
 	irHuntFocus    int // 0=IOCs input, 1=Probe Image input (when irHuntMode==2)
 	irProbeImage   string
 	irSelectedCtxs map[string]bool
+
+	healthRefs       []k8s.ResourceRef
+	healthFinding    *diag.Finding
+	healthSnippet    string
+	healthExplainOut string
+	healthExplainErr string
+	healthExplaining bool
 }
 
 func (m *modalState) openSelect(kind modalKind, title string, opts []string, current string) {
@@ -162,6 +174,66 @@ func (m *modalState) openIRClusters(allCtxs []string, active []string) {
 	m.inputErr = ""
 }
 
+func (m *modalState) openHealthExport() {
+	m.kind = modalHealthExport
+	m.title = "Export Diagnostics Report"
+	m.options = []string{
+		"Markdown (.md)",
+		"JSON (.json)",
+		"Interactive HTML (.html)",
+		"SARIF v2.1.0 (.sarif)",
+		"JUnit XML (.xml)",
+	}
+	m.filter = ""
+	m.cursor = 0
+	m.inputErr = ""
+}
+
+func (m *modalState) openHealthJump(f *diag.Finding) {
+	m.kind = modalHealthJump
+	m.title = "Causal Chain Jump Target"
+	m.cursor = 0
+	m.inputErr = ""
+	m.healthRefs = nil
+	if f != nil {
+		m.healthRefs = append(m.healthRefs, k8s.ResourceRef{
+			Relation:  "Primary Target",
+			Kind:      f.Kind,
+			Namespace: f.Namespace,
+			Name:      f.Name,
+			Status:    f.Title,
+		})
+		m.healthRefs = append(m.healthRefs, f.Related...)
+	}
+}
+
+func (m *modalState) openHealthIgnore(f *diag.Finding) {
+	if f == nil {
+		return
+	}
+	cp := *f
+	m.kind = modalHealthIgnore
+	m.title = fmt.Sprintf("Mute / Ignore Finding (%s)", f.RuleID)
+	m.healthFinding = &cp
+	m.healthSnippet = diag.BuildExcludeSnippet(cp)
+	m.inputErr = ""
+}
+
+func (m *modalState) openHealthExplain(f *diag.Finding, loading bool, outText, errText string) {
+	m.kind = modalHealthExplain
+	if f != nil {
+		cp := *f
+		m.healthFinding = &cp
+		m.title = fmt.Sprintf("AI Root-Cause Explain (%s %s)", f.RuleID, f.TargetID())
+	} else {
+		m.title = "AI Root-Cause Explain"
+	}
+	m.healthExplaining = loading
+	m.healthExplainOut = outText
+	m.healthExplainErr = errText
+	m.inputErr = ""
+}
+
 func (m *modalState) close() {
 	m.kind = modalNone
 	m.filter = ""
@@ -169,6 +241,12 @@ func (m *modalState) close() {
 	m.inputErr = ""
 	m.canIResult = nil
 	m.tokenResult = nil
+	m.healthRefs = nil
+	m.healthFinding = nil
+	m.healthSnippet = ""
+	m.healthExplainOut = ""
+	m.healthExplainErr = ""
+	m.healthExplaining = false
 }
 
 func (m *modalState) filteredOptions() []string {
@@ -411,6 +489,89 @@ func (m *modalState) render(termW, termH int) string {
 			}
 		}
 		b.WriteString("\n" + styleMuted.Render("Space: Toggle  |  a: Toggle All  |  Enter: Scan Selected  |  Esc: Cancel"))
+		content = b.String()
+
+	case modalHealthExport:
+		boxW = minInt(maxInt(termW/2, 46), 64)
+		var b strings.Builder
+		b.WriteString(styleTitle.Render(m.title) + "\n")
+		b.WriteString(styleMuted.Render(strings.Repeat("─", boxW-6)) + "\n")
+		for i, opt := range m.options {
+			row := padTrunc("  "+opt, boxW-6)
+			if i == m.cursor {
+				b.WriteString(styleSelectedRow.Render(row) + "\n")
+			} else {
+				b.WriteString(styleText.Render(row) + "\n")
+			}
+		}
+		b.WriteString("\n" + styleMuted.Render("Up/Down: Pick Format  |  Enter: Export to File  |  Esc: Cancel"))
+		content = b.String()
+
+	case modalHealthJump:
+		boxW = minInt(maxInt(termW*65/100, 56), 88)
+		var b strings.Builder
+		b.WriteString(styleTitle.Render(m.title) + "\n")
+		b.WriteString(styleMuted.Render(strings.Repeat("─", boxW-6)) + "\n")
+		if len(m.healthRefs) == 0 {
+			b.WriteString(styleMuted.Render("  No related resources available\n"))
+		} else {
+			if m.cursor >= len(m.healthRefs) {
+				m.cursor = len(m.healthRefs) - 1
+			}
+			for i, r := range m.healthRefs {
+				tgt := r.Name
+				if r.Namespace != "" {
+					tgt = r.Namespace + "/" + r.Name
+				}
+				row := padTrunc(fmt.Sprintf("  %-18s %-16s %s", r.Relation, string(r.Kind), tgt), boxW-6)
+				if i == m.cursor {
+					b.WriteString(styleSelectedRow.Render(row) + "\n")
+				} else {
+					b.WriteString(healthStyle(r.Health).Render(row) + "\n")
+				}
+			}
+		}
+		b.WriteString("\n" + styleMuted.Render("Up/Down: Select  |  Enter: Open Details  |  Esc: Cancel"))
+		content = b.String()
+
+	case modalHealthIgnore:
+		boxW = minInt(maxInt(termW*70/100, 58), 86)
+		var b strings.Builder
+		b.WriteString(styleTitle.Render(m.title) + "\n")
+		b.WriteString(styleMuted.Render("Spinach YAML snippet for .k666s-diag.yaml:") + "\n")
+		b.WriteString(styleMuted.Render(strings.Repeat("─", boxW-6)) + "\n")
+		for _, ln := range strings.Split(strings.TrimRight(m.healthSnippet, "\n"), "\n") {
+			b.WriteString(styleText.Render(padTrunc(" "+ln, boxW-6)) + "\n")
+		}
+		b.WriteString("\n" + stylePillOn.Render("Enter: Mute for This Session") + "   " + stylePillOff.Render("Esc: Close"))
+		content = b.String()
+
+	case modalHealthExplain:
+		boxW = minInt(maxInt(termW*72/100, 58), 90)
+		var b strings.Builder
+		b.WriteString(styleTitle.Render(m.title) + "\n")
+		b.WriteString(styleMuted.Render(strings.Repeat("─", boxW-6)) + "\n")
+		switch {
+		case m.healthExplaining:
+			b.WriteString("\n  " + styleWarn.Render("Generating anonymized AI root-cause explanation...") + "\n")
+		case m.healthExplainErr != "":
+			for _, ln := range wrapSpacesOnly(m.healthExplainErr, boxW-8) {
+				b.WriteString("  " + styleWarn.Render(ln) + "\n")
+			}
+		case m.healthExplainOut != "":
+			for _, rawLn := range strings.Split(m.healthExplainOut, "\n") {
+				if strings.TrimSpace(rawLn) == "" {
+					b.WriteString("\n")
+					continue
+				}
+				for _, wl := range wrapSpacesOnly(rawLn, boxW-8) {
+					b.WriteString("  " + styleText.Render(wl) + "\n")
+				}
+			}
+		default:
+			b.WriteString("  " + styleMuted.Render("No explanation output.") + "\n")
+		}
+		b.WriteString("\n" + styleMuted.Render("Esc / Enter: Close"))
 		content = b.String()
 	}
 

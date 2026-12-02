@@ -8,6 +8,9 @@ import (
 	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k666s/internal/diag"
 	"k666s/internal/ir"
 	"k666s/internal/k8s"
@@ -847,5 +850,211 @@ func TestLargeTableBottomJumpAndConfigKeyScrolling(t *testing.T) {
 	assertNoCJK(t, cmView)
 	if !strings.Contains(cmView, "key-39.yaml") {
 		t.Fatalf("expected wrapped key-39.yaml to scroll into ConfigMap key pane")
+	}
+}
+
+func TestHealthWorkspaceFourTabsFiltersProfileAndModals(t *testing.T) {
+	app := NewApp(nil, "all", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 160, Height: 45})
+
+	rep1 := int32(1)
+	ds := &k8s.DiagSnapshot{
+		Tier2Loaded: true,
+		ClusterSnapshot: &k8s.ClusterSnapshot{
+			Namespace: "all",
+			Nodes: []corev1.Node{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "worker-bad"},
+					Status: corev1.NodeStatus{
+						Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse, Message: "kubelet down"}},
+					},
+				},
+			},
+			Pods: []corev1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "pay-crash"},
+					Spec:       corev1.PodSpec{NodeName: "worker-bad", Containers: []corev1.Container{{Name: "pay", Image: "pay:latest"}}},
+					Status: corev1.PodStatus{
+						Phase: corev1.PodRunning,
+						ContainerStatuses: []corev1.ContainerStatus{
+							{Name: "pay", RestartCount: 8, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+						},
+					},
+				},
+			},
+			Deployments: []appsv1.Deployment{
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "single-web"},
+					Spec: appsv1.DeploymentSpec{
+						Replicas: &rep1,
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "nginx:latest"}}},
+						},
+					},
+					Status: appsv1.DeploymentStatus{ReadyReplicas: 1},
+				},
+			},
+		},
+	}
+
+	// Load Tier 2 diag snapshot under default Triage profile
+	repTriage := app.diagEngine.RunDiag(nil, ds, app.buildDiagRunOptions()...)
+	app.Update(diagSnapshotLoadedMsg{seq: app.scopeSeq, diagSnap: ds, report: repTriage})
+
+	// Check Overview shows Health Grade card and is English-only
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	ov := app.View()
+	assertNoCJK(t, ov)
+	if !strings.Contains(ov, "Health Grade") || !strings.Contains(ov, "Grade ") {
+		t.Errorf("Overview / Header missing Health Grade badge")
+	}
+
+	// Switch to Health view ('2')
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	if app.activeKind != k8s.KindHealth || app.health.profile != diag.ProfileTriage {
+		t.Fatalf("expected Health view in Triage profile, got kind=%s profile=%s", app.activeKind, app.health.profile)
+	}
+	vFindings := app.View()
+	assertNoCJK(t, vFindings)
+	if !strings.Contains(vFindings, "K6D-AVAIL-001") || !strings.Contains(vFindings, "Profile:TRIAGE") {
+		t.Errorf("Health Findings tab missing K6D-AVAIL-001 or Profile:TRIAGE")
+	}
+
+	// Press 'h' on Tab 0 -> focuses sidebar; 'l' returns to main
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	if app.focus != focusSidebar {
+		t.Fatalf("expected 'h' on Health Tab 0 to focus sidebar, got %v", app.focus)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.focus != focusMain {
+		t.Fatalf("expected 'l' from sidebar to return to main, got %v", app.focus)
+	}
+
+	// Cycle 4 Health tabs via 'l' and verify English-only rendering on every tab
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.health.activeTab != healthTabScorecard {
+		t.Fatalf("expected healthTabScorecard, got %v", app.health.activeTab)
+	}
+	vScore := app.View()
+	assertNoCJK(t, vScore)
+	if !strings.Contains(vScore, "Five-Pillar Health Scorecard") {
+		t.Errorf("Scorecard tab missing Five-Pillar Health Scorecard")
+	}
+
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.health.activeTab != healthTabCorrelations {
+		t.Fatalf("expected healthTabCorrelations, got %v", app.health.activeTab)
+	}
+	vCorr := app.View()
+	assertNoCJK(t, vCorr)
+	if !strings.Contains(vCorr, "node-notready:worker-bad") {
+		t.Errorf("Correlations tab missing node-notready:worker-bad group")
+	}
+
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.health.activeTab != healthTabSuppressed {
+		t.Fatalf("expected healthTabSuppressed, got %v", app.health.activeTab)
+	}
+	assertNoCJK(t, app.View())
+
+	// Wrap back to Findings tab
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.health.activeTab != healthTabFindings {
+		t.Fatalf("expected wrap back to healthTabFindings, got %v", app.health.activeTab)
+	}
+
+	// Press 'P' -> instant switch to AUDIT profile on cached DiagSnapshot increases findings!
+	triageCnt := len(app.report.Findings)
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'P'}})
+	if app.health.profile != diag.ProfileAudit || len(app.report.Findings) <= triageCnt {
+		t.Fatalf("expected 'P' to switch to Audit profile with more baseline findings (triage=%d audit=%d)", triageCnt, len(app.report.Findings))
+	}
+
+	// Test keyword search '/' -> filter -> Esc clear
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	for _, r := range "worker-bad" {
+		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if len(app.health.filtered) != 1 || app.health.filtered[0].Name != "worker-bad" {
+		t.Fatalf("expected search 'worker-bad' to narrow to 1 finding, got %d", len(app.health.filtered))
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if len(app.health.filtered) != len(app.report.Findings) {
+		t.Fatalf("expected Esc to clear Health search filter")
+	}
+
+	// Test 'f' severity filter & 'p' pillar filter
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	if app.health.sevFilter != 1 {
+		t.Fatalf("expected sevFilter=1 (Critical), got %d", app.health.sevFilter)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	if app.health.pillarFilter != 1 {
+		t.Fatalf("expected pillarFilter=1 (Availability), got %d", app.health.pillarFilter)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Test 'Space' Quick Inspect with Finding Evidence + Causal Chain
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	if !app.quick.open || app.quick.finding == nil {
+		t.Fatalf("expected Space in Health view to open QuickPane with finding context")
+	}
+	qv := app.View()
+	assertNoCJK(t, qv)
+	if !strings.Contains(qv, "Diagnostic Evidence") || !strings.Contains(qv, "Causal Chain") {
+		t.Errorf("Health QuickPane missing Diagnostic Evidence / Causal Chain headers")
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+
+	// Test 'J' Causal Chain Jump modal
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'J'}})
+	if app.modal.kind != modalHealthJump {
+		t.Fatalf("expected modalHealthJump on 'J', got %v", app.modal.kind)
+	}
+	assertNoCJK(t, app.View())
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Test 'i' Ignore/Mute modal -> Enter mutes finding for session and moves it to Suppressed!
+	beforeMute := len(app.report.Findings)
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	if app.modal.kind != modalHealthIgnore {
+		t.Fatalf("expected modalHealthIgnore on 'i', got %v", app.modal.kind)
+	}
+	assertNoCJK(t, app.View())
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if len(app.report.Findings) >= beforeMute || app.report.SuppressedCount < 1 {
+		t.Fatalf("expected Enter in modalHealthIgnore to mute finding (before=%d after=%d supp=%d)", beforeMute, len(app.report.Findings), app.report.SuppressedCount)
+	}
+
+	// Test 'E' Export modal & 'X' Explain modal
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'E'}})
+	if app.modal.kind != modalHealthExport {
+		t.Fatalf("expected modalHealthExport on 'E', got %v", app.modal.kind)
+	}
+	assertNoCJK(t, app.View())
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'X'}})
+	if app.modal.kind != modalHealthExplain {
+		t.Fatalf("expected modalHealthExplain on 'X', got %v", app.modal.kind)
+	}
+	assertNoCJK(t, app.View())
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Compact window (80x24) renders cleanly without panic or CJK
+	app.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	assertNoCJK(t, app.View())
+
+	// Container pre-selection in LogView
+	app.Update(containersLoadedMsg{
+		kind:               k8s.KindPods,
+		namespace:          "prod",
+		name:               "pay-crash",
+		containers:         []string{"sidecar", "pay"},
+		preferredContainer: "pay",
+	})
+	if app.mode != modeLogs || app.logs.currentContainer() != "pay" {
+		t.Fatalf("expected preferred container 'pay' pre-selected in logView, got mode=%v container=%q", app.mode, app.logs.currentContainer())
 	}
 }

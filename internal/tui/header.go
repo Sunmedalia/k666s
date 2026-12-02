@@ -78,12 +78,13 @@ func renderHeader(
 	}
 
 	if report != nil {
+		g := report.Grade()
+		sc := report.Score()
 		if len(report.Findings) == 0 {
-			stats = append(stats, styleOK.Render("● Healthy"))
-		} else if report.CriticalCount > 0 {
-			stats = append(stats, styleErr.Render(fmt.Sprintf("▲ %d Issues (Crit:%d Warn:%d) [2:Health]", len(report.Findings), report.CriticalCount, report.WarningCount)))
+			stats = append(stats, styleOK.Render(fmt.Sprintf("● Grade %s (%d)", g, sc)))
 		} else {
-			stats = append(stats, styleWarn.Render(fmt.Sprintf("▲ %d Warnings [2:Health]", len(report.Findings))))
+			gStyle := gradeLipglossStyle(g)
+			stats = append(stats, gStyle.Render(fmt.Sprintf("▲ Grade %s (%d) · Crit:%d Warn:%d [2:Health]", g, sc, report.CriticalCount, report.WarningCount)))
 		}
 	}
 

@@ -43,16 +43,24 @@ func renderOverview(width, height int, focused bool, snap *k8s.ClusterSnapshot, 
 				errPods++
 			}
 		}
-		issues := 0
+		diagCardVal := "Scanning..."
+		diagOK := true
 		if report != nil {
-			issues = len(report.Findings)
+			g := report.Grade()
+			sc := report.Score()
+			diagOK = len(report.Findings) == 0 || (g == "A" || g == "B")
+			if len(report.Findings) == 0 {
+				diagCardVal = fmt.Sprintf("%s · %d/100 (Healthy)", g, sc)
+			} else {
+				diagCardVal = fmt.Sprintf("%s · %d/100 (%dC %dW)", g, sc, report.CriticalCount, report.WarningCount)
+			}
 		}
 
 		cardW := maxInt((innerW-6)/4, 16)
 		c1 := renderStatCard("Nodes", fmt.Sprintf("%d / %d Ready", readyNodes, len(snap.Nodes)), readyNodes == len(snap.Nodes), cardW)
 		c2 := renderStatCard("Pods", fmt.Sprintf("OK:%d Pend:%d Err:%d", runPods, pendPods, errPods), errPods == 0 && pendPods == 0, cardW)
 		c3 := renderStatCard("Workloads / Net", fmt.Sprintf("Dep:%d DS:%d Svc:%d", len(snap.Deployments), len(snap.DaemonSets), len(snap.Services)), true, cardW)
-		c4 := renderStatCard("Diagnostics", fmt.Sprintf("%d Issue(s)", issues), issues == 0, cardW)
+		c4 := renderStatCard("Health Grade", diagCardVal, diagOK, cardW)
 		cardsRow := lipgloss.JoinHorizontal(lipgloss.Top, c1, " ", c2, " ", c3, " ", c4)
 		lines = append(lines, strings.Split(cardsRow, "\n")...)
 		lines = append(lines, "")

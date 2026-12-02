@@ -105,12 +105,18 @@ func hintsForContext(mode viewMode, kind k8s.ResourceKind, detailTab detailTabKi
 		}
 		if kind == k8s.KindHealth {
 			return []keyPair{
-				{"Up/Dn", "Select"},
-				{"Space", "QuickInfo"},
+				{"h/l", "Tab"},
+				{"P", "Profile"},
+				{"/", "Search"},
+				{"f/p", "Filter"},
+				{"Space", "Quick"},
 				{"Enter", "Details"},
-				{"l", "Logs"},
-				{"n", "Namespace"},
-				{"c", "Context"},
+				{"J", "Chain"},
+				{"L", "Logs"},
+				{"y", "YAML"},
+				{"i", "Mute"},
+				{"E", "Export"},
+				{"X", "Explain"},
 				{"r", "Refresh"},
 				{"?", "Help"},
 			}
@@ -168,7 +174,7 @@ func hintsForContext(mode viewMode, kind k8s.ResourceKind, detailTab detailTabKi
 }
 
 const fullHelpText = `GLOBAL NAVIGATION (VIM hjkl = Left / Down / Up / Right)
-  h / l or <- ->  Switch Tabs (Detail & IR), switch Split Panes (Quick Inspect), or Sidebar<->Main
+  h / l or <- ->  Switch Tabs (Detail, Health & IR), switch Split Panes (Quick Inspect), or Sidebar<->Main
   j / k or Up/Dn  Move cursor / scroll (circular wrap-around)
   Tab / [         Switch focus (Main/Quick/Sidebar) / Collapse sidebar
   PgUp / PgDn     Fast scroll; g = top, G = bottom
@@ -176,6 +182,14 @@ const fullHelpText = `GLOBAL NAVIGATION (VIM hjkl = Left / Down / Up / Right)
                   1 Overview | 2 Health | 0 IR Hunt | 3 Pods | 4 Deploy | 5 Svc | 6 CM | 7 Nodes | 8 Events | 9 SA
   n / c / r       Switch Namespace / Switch Context / Refresh now
   ? / q / Ctrl+C  Help / Back or Quit
+
+HEALTH DIAGNOSTICS & RULE ENGINE (2 HEALTH)
+  h / l or <- ->  Switch Health tabs: Findings | Scorecard | Correlations | Suppressed
+  P               Cycle Diagnostic Profile (Triage / Audit / Strict) instantaneously on cached snapshot
+  / / f / p       Keyword search / Cycle Severity filter / Cycle Pillar filter (Esc clears)
+  Space / Enter   Quick Inspect (Evidence + Causal Chain) / Open structured Resource Details
+  J / L / y       Jump along Related causal chain / View container Logs (auto-selects container) / YAML
+  i / E / X       Generate Spinach YAML ignore & mute / Export report (MD/JSON/HTML/SARIF/JUnit) / AI Explain
 
 INCIDENT RESPONSE & INTRUSION HUNT (0 IR HUNT)
   h / l or <- ->  Switch IR tabs: Findings | Timeline | Live Hunt | Nodes & Contain
