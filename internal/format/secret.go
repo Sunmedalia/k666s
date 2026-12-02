@@ -6,21 +6,16 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
 	"k666s/internal/k8s"
-)
-
-var (
-	styleMasked = lipgloss.NewStyle().Foreground(lipgloss.Color("#f9e2af")).Italic(true)
-	styleBinary = lipgloss.NewStyle().Foreground(lipgloss.Color("#cba6f7")).Italic(true)
 )
 
 // FormatConfigEntry renders a ConfigMap or Secret key value cleanly.
 // Secrets are masked unless revealSecret is true.
 func FormatConfigEntry(entry k8s.ConfigEntry, revealSecret bool, search string) string {
+	p := currentPalette()
 	if entry.IsSecret && !revealSecret {
 		b64Len := base64.StdEncoding.EncodedLen(len(entry.RawBytes))
-		return styleMasked.Render(fmt.Sprintf("****************  (Masked | raw %d bytes / base64 %d bytes | press 'b' to reveal)", len(entry.RawBytes), b64Len))
+		return p.masked.Render(fmt.Sprintf("****************  (Masked | raw %d bytes / base64 %d bytes | press 'b' to reveal)", len(entry.RawBytes), b64Len))
 	}
 
 	if entry.IsBinary {
@@ -28,7 +23,7 @@ func FormatConfigEntry(entry k8s.ConfigEntry, revealSecret bool, search string) 
 		if previewLen > 256 {
 			previewLen = 256
 		}
-		header := styleBinary.Render(fmt.Sprintf("[Binary data %d bytes - Hex preview of first %d bytes]\n\n", len(entry.RawBytes), previewLen))
+		header := p.binary.Render(fmt.Sprintf("[Binary data %d bytes - Hex preview of first %d bytes]\n\n", len(entry.RawBytes), previewLen))
 		return header + hex.Dump(entry.RawBytes[:previewLen])
 	}
 
@@ -40,7 +35,7 @@ func FormatConfigEntry(entry k8s.ConfigEntry, revealSecret bool, search string) 
 	if search != "" {
 		lines := strings.Split(text, "\n")
 		for i, l := range lines {
-			lines[i] = applySearchHighlight(l, search, styleLogInfo)
+			lines[i] = applySearchHighlight(l, search, p.logInfo, p.searchHl)
 		}
 		return strings.Join(lines, "\n")
 	}

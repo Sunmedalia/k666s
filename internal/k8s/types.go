@@ -10,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 // ErrReadOnly is returned when a mutating operation is attempted in read-only mode.
@@ -120,7 +121,7 @@ func (k ResourceKind) DisplayName() string {
 // SupportsLogs returns true if logs can be streamed for this resource kind.
 func (k ResourceKind) SupportsLogs() bool {
 	switch k {
-	case KindPods, KindDeployments, KindStatefulSets, KindDaemonSets:
+	case KindPods, KindDeployments, KindStatefulSets, KindDaemonSets, KindJobs, KindCronJobs, KindServices:
 		return true
 	default:
 		return false
@@ -154,9 +155,12 @@ type TableColumn struct {
 	Min    int
 }
 
-// ResourceItem is a normalized row for any Kubernetes resource table.
+// ResourceItem is a normalized row for any Kubernetes resource table (built-in or CRD).
 type ResourceItem struct {
 	Kind       ResourceKind
+	GVR        schema.GroupVersionResource
+	Namespaced bool
+	IsCRD      bool
 	Namespace  string
 	Name       string
 	Status     string
@@ -170,6 +174,8 @@ type ResourceItem struct {
 // ResourceList holds columns and rows for a resource view.
 type ResourceList struct {
 	Kind    ResourceKind
+	GVR     schema.GroupVersionResource
+	IsCRD   bool
 	Columns []TableColumn
 	Items   []ResourceItem
 }
@@ -213,6 +219,7 @@ type ContainerInfo struct {
 type ResourceRef struct {
 	Relation  string
 	Kind      ResourceKind
+	GVR       schema.GroupVersionResource
 	Namespace string
 	Name      string
 	Status    string
@@ -258,9 +265,12 @@ type SATokenResult struct {
 	ExpiresAt time.Time
 }
 
-// ResourceDetail holds full structured inspection data for a single object.
+// ResourceDetail holds full structured inspection data for a single object (built-in or CRD).
 type ResourceDetail struct {
 	Kind          ResourceKind
+	GVR           schema.GroupVersionResource
+	Namespaced    bool
+	IsCRD         bool
 	Namespace     string
 	Name          string
 	Status        string
