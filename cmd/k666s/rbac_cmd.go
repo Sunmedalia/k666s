@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -294,9 +295,294 @@ func newRBACCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cob
 	chokeCmd.Flags().StringVar(&cpFormat, "format", "table", "Output format: table, json, md")
 	chokeCmd.Flags().StringVarP(&cpOut, "output", "o", "", "Write output to file path")
 
+	// 6. k666s rbac gen (Least-Privilege Policy Generator: Mode A exclusion / Mode B tighten)
+	var (
+		genKind           string
+		genName           string
+		genAllowVerbs     []string
+		genDenyResources  []string
+		genDenyGroups     []string
+		genDefaultDeny    bool
+		genTighten        string
+		genOffline        bool
+		genOut            string
+	)
+	genCmd := &cobra.Command{
+		Use:   "gen",
+		Short: "Generate least-privilege non-wildcard Role/ClusterRole YAML (exclusion mode or --tighten existing role)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var res *rbac.PolicyGenResult
+			var err error
+			if strings.TrimSpace(genTighten) != "" {
+				client, cerr := k8s.NewClient(*kubeconfig, *ctxName, true)
+				if cerr != nil {
+					return cerr
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				snap, serr := client.FetchSnapshot(ctx, *namespace)
+				if serr != nil {
+					return serr
+				}
+				idx := rbac.BuildIndex(rbac.InputFromClusterSnapshot(client.CurrentContext(), snap))
+				res, err = rbac.TightenRolePolicy(idx, genTighten, *namespace)
+			} else {
+				catalog := rbac.DefaultK8sAPIResources
+				usedDisc := false
+				if !genOffline {
+					if client, cerr := k8s.NewClient(*kubeconfig, *ctxName, true); cerr == nil {
+						ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer cancel()
+						catalog, usedDisc = rbac.DiscoverAPIResources(ctx, client)
+					}
+				}
+				res, err = rbac.GenerateLeastPrivilegePolicy(rbac.PolicyGenOptions{
+					Kind:                   genKind,
+					Namespace:              *namespace,
+					Name:                   genName,
+					AllowVerbs:             genAllowVerbs,
+					DenyResources:          genDenyResources,
+					DenyGroups:             genDenyGroups,
+					IncludeDefaultDenylist: genDefaultDeny,
+				}, catalog)
+				if res != nil {
+					res.UsedDiscovery = usedDisc
+				}
+			}
+			if err != nil {
+				return err
+			}
+			if genOut != "" {
+				if err := os.WriteFile(genOut, []byte(res.YAML), 0600); err != nil {
+					return err
+				}
+				fmt.Printf("OK: %s -> %s\n", res.Summary, genOut)
+				return nil
+			}
+			fmt.Printf("# %s\n", res.Summary)
+			fmt.Print(res.YAML)
+			return nil
+		},
+	}
+	genCmd.Flags().StringVar(&genKind, "kind", "Role", "Generated kind: Role or ClusterRole")
+	genCmd.Flags().StringVar(&genName, "name", "least-privilege-role", "Name of generated Role/ClusterRole")
+	genCmd.Flags().StringSliceVar(&genAllowVerbs, "allow-verbs", []string{"get", "list", "watch"}, "Allowed verbs (non-wildcard)")
+	genCmd.Flags().StringSliceVar(&genDenyResources, "deny-resources", nil, "Explicitly excluded resources (e.g. secrets,pods/exec,configmaps)")
+	genCmd.Flags().StringSliceVar(&genDenyGroups, "deny-groups", nil, "Explicitly excluded API groups")
+	genCmd.Flags().BoolVar(&genDefaultDeny, "deny-sensitive", true, "Exclude sensitive escalation resources by default")
+	genCmd.Flags().StringVar(&genTighten, "tighten", "", "Tighten an existing role (e.g. ClusterRole/legacy-dev or Role/prod/app-admin)")
+	genCmd.Flags().BoolVar(&genOffline, "offline", false, "Use built-in K8s v1.31 resource catalog without connecting to cluster Discovery API")
+	genCmd.Flags().StringVarP(&genOut, "output", "o", "", "Write generated YAML to file path")
+
+	// 7. k666s rbac snapshot
+	var snapOut string
+	snapshotCmd := &cobra.Command{
+		Use:   "snapshot",
+		Short: "Capture a sanitized RBAC + workload posture snapshot JSON (never stores Secret.Data or Env values)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := k8s.NewClient(*kubeconfig, *ctxName, true)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			defer cancel()
+			irSnap, err := client.FetchRBACSnapshot(ctx, *namespace, inspectSecretMeta)
+			if err != nil {
+				return err
+			}
+			sanitized := rbac.BuildSanitizedSnapshot(rbac.InputFromIRSnapshot(irSnap))
+			if snapOut == "" {
+				snapOut = fmt.Sprintf("rbac-snapshot-%s.json", time.Now().Format("20060102-150405"))
+			}
+			if err := rbac.SaveSnapshot(sanitized, snapOut); err != nil {
+				return err
+			}
+			fmt.Printf("OK: Saved sanitized RBAC snapshot (%d roles, %d clusterRoles, %d bindings, %d pods) -> %s\n",
+				len(sanitized.Roles), len(sanitized.ClusterRoles),
+				len(sanitized.RoleBindings)+len(sanitized.ClusterRoleBindings),
+				len(sanitized.Pods), snapOut)
+			return nil
+		},
+	}
+	snapshotCmd.Flags().StringVarP(&snapOut, "output", "o", "", "Output JSON path for sanitized RBAC snapshot")
+
+	// 8. k666s rbac diff <baseline.json|live> [target.json|live] [--apply-manifests ./deploy/]
+	var (
+		diffManifests    []string
+		diffFailOnNew    bool
+		diffFormat       string
+		diffOut          string
+		diffMaxDepth     int
+	)
+	diffCmd := &cobra.Command{
+		Use:   "diff <baseline.json|live> [target.json|live]",
+		Short: "Diff RBAC rules and multi-hop attack paths between snapshots, live cluster, or GitOps What-If manifests",
+		Args:  cobra.RangeArgs(1, 2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			wl, err := loadWL()
+			if err != nil {
+				return err
+			}
+			loadSource := func(src string) (*rbac.RBACInput, string, error) {
+				if strings.EqualFold(src, "live") {
+					client, cerr := k8s.NewClient(*kubeconfig, *ctxName, true)
+					if cerr != nil {
+						return nil, "", cerr
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+					defer cancel()
+					irSnap, serr := client.FetchRBACSnapshot(ctx, *namespace, inspectSecretMeta)
+					if serr != nil {
+						return nil, "", serr
+					}
+					return rbac.InputFromIRSnapshot(irSnap), "live:" + client.CurrentContext(), nil
+				}
+				snap, serr := rbac.LoadSnapshot(src)
+				if serr != nil {
+					return nil, "", serr
+				}
+				return rbac.SnapshotToInput(snap), src, nil
+			}
+
+			baseIn, baseLbl, err := loadSource(args[0])
+			if err != nil {
+				return err
+			}
+			var targetIn *rbac.RBACInput
+			var targetLbl string
+			var applied []string
+
+			if len(args) == 2 {
+				targetIn, targetLbl, err = loadSource(args[1])
+				if err != nil {
+					return err
+				}
+			} else if len(diffManifests) > 0 {
+				targetIn = rbac.CloneInput(baseIn)
+				targetLbl = baseLbl + " + manifests(" + strings.Join(diffManifests, ",") + ")"
+			} else {
+				return fmt.Errorf("provide a second target (<target.json|live>) or pass --apply-manifests <path>")
+			}
+
+			if len(diffManifests) > 0 {
+				targetIn, applied, err = rbac.LoadManifestsOverlay(targetIn, diffManifests...)
+				if err != nil {
+					return err
+				}
+			}
+
+			d := rbac.DiffInputs(baseIn, targetIn, baseLbl, targetLbl, rbac.AnalyzeOptions{
+				Whitelist: wl,
+				MaxDepth:  diffMaxDepth,
+			})
+			d.AppliedManifests = applied
+
+			if err := outputRBACDiff(d, diffFormat, diffOut); err != nil {
+				return err
+			}
+			if diffFailOnNew && d.HasNewAttackPaths() {
+				return fmt.Errorf("RBAC diff gate failed: %d NEW attack path(s) introduced", len(d.AddedPaths))
+			}
+			return nil
+		},
+	}
+	diffCmd.Flags().StringSliceVar(&diffManifests, "apply-manifests", nil, "Overlay local YAML/JSON manifest file(s) or directory in memory for pre-deploy What-If simulation")
+	diffCmd.Flags().BoolVar(&diffFailOnNew, "fail-on-new-path", false, "Exit non-zero if any new attack path is introduced")
+	diffCmd.Flags().StringVar(&diffFormat, "format", "table", "Output format: table, json, md")
+	diffCmd.Flags().StringVarP(&diffOut, "output", "o", "", "Write diff report to file path")
+	diffCmd.Flags().IntVar(&diffMaxDepth, "max-depth", 6, "Max attack hops per path")
+
 	_ = readOnly
-	rbacCmd.AddCommand(scanCmd, pathsCmd, whoCanCmd, matrixCmd, chokeCmd)
+	rbacCmd.AddCommand(scanCmd, pathsCmd, whoCanCmd, matrixCmd, chokeCmd, genCmd, snapshotCmd, diffCmd)
 	return rbacCmd
+}
+
+func outputRBACDiff(d *rbac.RBACDiff, format, outPath string) error {
+	fmtLower := strings.ToLower(strings.TrimSpace(format))
+	if outPath != "" {
+		var data []byte
+		var err error
+		if fmtLower == "json" {
+			data, err = json.MarshalIndent(d, "", "  ")
+		} else {
+			data = []byte(rbac.RenderDiffMarkdown(d))
+		}
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(outPath, data, 0600); err != nil {
+			return err
+		}
+		fmt.Printf("OK: Exported RBAC diff -> %s\n", outPath)
+		return nil
+	}
+	switch fmtLower {
+	case "json":
+		b, err := json.MarshalIndent(d, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(b))
+		return nil
+	case "md", "markdown":
+		fmt.Print(rbac.RenderDiffMarkdown(d))
+		return nil
+	default:
+		printRBACDiffTable(d)
+		return nil
+	}
+}
+
+func printRBACDiffTable(d *rbac.RBACDiff) {
+	titleStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#89b4fa")).Bold(true)
+	okStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#a6e3a1")).Bold(true)
+	warnStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#f9e2af")).Bold(true)
+	errStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#f38ba8")).Bold(true)
+	mutedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#6c7086"))
+
+	fmt.Println(titleStyle.Render("k666s RBAC Drift & Attack Path Diff"))
+	fmt.Printf("  Baseline: %s  ->  Target: %s\n", d.BaselineLabel, d.TargetLabel)
+	if len(d.AppliedManifests) > 0 {
+		fmt.Printf("  What-If Overlaid Manifests: %s\n", strings.Join(d.AppliedManifests, ", "))
+	}
+	fmt.Println(mutedStyle.Render(strings.Repeat("─", 96)))
+	if len(d.AddedPaths) > 0 {
+		fmt.Println(errStyle.Render("! " + d.Summary()))
+	} else {
+		fmt.Println(okStyle.Render("OK: " + d.Summary()))
+	}
+	fmt.Println()
+	if len(d.AddedPaths) > 0 {
+		fmt.Println(errStyle.Render(fmt.Sprintf("NEW Attack Paths Introduced (+%d):", len(d.AddedPaths))))
+		for _, p := range d.AddedPaths {
+			fmt.Printf("  + [%s | Score:%d] %s -> %s (%d hops, w=%d)\n", p.Severity.String(), p.Score, p.Entry.DisplayName(), p.Sink.ID, p.AttackHops, p.TotalWeight)
+			fmt.Print(rbac.RenderPathASCII(p))
+		}
+		fmt.Println()
+	}
+	if len(d.RemovedPaths) > 0 {
+		fmt.Println(okStyle.Render(fmt.Sprintf("Eliminated Attack Paths (-%d):", len(d.RemovedPaths))))
+		for _, p := range d.RemovedPaths {
+			fmt.Printf("  - [%s | Score:%d] %s -> %s (%d hops)\n", p.Severity.String(), p.Score, p.Entry.DisplayName(), p.Sink.ID, p.AttackHops)
+		}
+		fmt.Println()
+	}
+	if len(d.PolicyChanges) > 0 {
+		fmt.Println(titleStyle.Render("RBAC Policy Drift:"))
+		for _, ch := range d.PolicyChanges {
+			tgt := ch.Name
+			if ch.Namespace != "" {
+				tgt = ch.Namespace + "/" + ch.Name
+			}
+			st := warnStyle
+			if ch.ChangeType == "ADDED" {
+				st = errStyle
+			} else if ch.ChangeType == "REMOVED" {
+				st = okStyle
+			}
+			fmt.Printf("  %s  %-20s  %-30s  %s\n", st.Render(fmt.Sprintf("%-8s", ch.ChangeType)), ch.Kind, tgt, ch.Detail)
+		}
+	}
 }
 
 func parseMinSeverity(s string) rbac.Severity {

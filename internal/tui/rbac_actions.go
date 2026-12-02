@@ -189,6 +189,20 @@ func (a *App) openTightenedPolicyPreview(d *k8s.ResourceDetail) {
 			safeRules, stripped = rbac.StripHighRiskRules(raw, false)
 		}
 		if len(safeRules) == 0 {
+			if genRes, gerr := rbac.GenerateLeastPrivilegePolicy(rbac.PolicyGenOptions{
+				Kind:                   "Role",
+				Namespace:              ns,
+				Name:                   d.Name + "-least-priv",
+				AllowVerbs:             []string{"get", "list", "watch"},
+				IncludeDefaultDenylist: true,
+			}, rbac.DefaultK8sAPIResources); gerr == nil {
+				a.modal.openPolicyPreview(
+					fmt.Sprintf("Least-Privilege Policy Suggestion (%s/%s)", ns, d.Name),
+					fmt.Sprintf("Stripped %d high-risk rule(s); %s", stripped, genRes.Summary),
+					genRes.YAML,
+				)
+				return
+			}
 			safeRules = []rbacv1.PolicyRule{
 				{APIGroups: []string{""}, Resources: []string{"pods", "services", "endpoints", "events"}, Verbs: []string{"get", "list", "watch"}},
 			}
