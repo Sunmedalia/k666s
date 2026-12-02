@@ -671,7 +671,14 @@ func (v *irView) renderLiveHuntTab(w, h int, focused bool) []string {
 
 	lines = append(lines, styleMuted.Render(strings.Repeat("─", w)))
 	if sel := v.selectedRuntime(); sel != nil {
-		lines = append(lines, " "+styleTitle.Render(sel.TargetLabel())+"  "+styleMuted.Render(fmt.Sprintf("Node:%s | Procs:%d | Sockets:%d | Alerts:%d", sel.NodeName, len(sel.Processes), len(sel.Connections), len(sel.Alerts))))
+		modeStr := ""
+		if sel.CollectionMode != "" {
+			modeStr = " | Mode:" + sel.CollectionMode
+		}
+		lines = append(lines, " "+styleTitle.Render(sel.TargetLabel())+"  "+styleMuted.Render(fmt.Sprintf("Node:%s%s | Procs:%d | Sockets:%d | Alerts:%d", sel.NodeName, modeStr, len(sel.Processes), len(sel.Connections), len(sel.Alerts))))
+		if sel.DegradationReason != "" {
+			lines = append(lines, " "+styleWarn.Render("Fallback: "+padTrunc(sel.DegradationReason, maxInt(w-12, 20))))
+		}
 		if sel.Error != "" {
 			lines = append(lines, " "+styleWarn.Render("Note: "+padTrunc(sel.Error, maxInt(w-8, 20))))
 		}

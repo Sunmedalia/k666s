@@ -2,6 +2,7 @@ package ir
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -125,14 +126,21 @@ func AnalyzeNodeRisks(snap *k8s.IRSnapshot) []NodeRisk {
 	return out
 }
 
-// NodeHuntOptions configures Tier 2 opt-in ephemeral host-probe execution across Nodes.
+// NodeHuntOptions configures Tier 2 opt-in ephemeral host-probe execution across Nodes
+// (Tier 2A enhanced static /proc probe, or Tier 2B CO-RE eBPF short-window collector with automatic graceful fallback).
 type NodeHuntOptions struct {
 	NodeNames      []string
 	ProbeNamespace string
 	ProbeImage     string
+	Mode           string        // "static" (default) or "ebpf"
+	Duration       time.Duration // eBPF capture window (default 20s)
+	EBPFImage      string        // CO-RE eBPF collector image (default k666s-ebpf-probe:latest)
+	StrictEBPF     bool          // When true, return explicit error instead of degrading to static probe
+	EBPFBackend    string        // "probe" (default standalone CO-RE probe) or "ig" (Inspektor Gadget compatibility check)
 	IOC            *IOCQuery
 	Concurrency    int
 	PerNodeTimeout time.Duration
+	PollInterval   time.Duration // optional override for unit tests
 }
 
 type nodeTarget struct {
@@ -305,6 +313,19 @@ func HuntNodesDeep(ctx context.Context, mc *k8s.MultiClient, opts NodeHuntOption
 		return nil
 	}
 
+	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
+	if mode == "" {
+		mode = "static"
+	}
+	ebpfDur := opts.Duration
+	if ebpfDur <= 0 {
+		ebpfDur = 20 * time.Second
+	}
+	ebpfImg := strings.TrimSpace(opts.EBPFImage)
+	if ebpfImg == "" {
+		ebpfImg = DefaultEBPFImage
+	}
+
 	if opts.IOC != nil {
 		opts.IOC.Compile()
 	}
@@ -314,7 +335,7 @@ func HuntNodesDeep(ctx context.Context, mc *k8s.MultiClient, opts NodeHuntOption
 	}
 	// Probe pod runs with HostPID: true and HostNetwork: true, so container /proc directly
 	// exposes the host PID & network namespaces while /host exposes the host root filesystem.
-	script := []string{"/bin/sh", "-c", buildCollectorScript("/host", true, customPaths)}
+	staticScript := []string{"/bin/sh", "-c", buildCollectorScript("/host", true, customPaths)}
 
 	results := make([]RuntimeTargetResult, len(targets))
 	var wg sync.WaitGroup
@@ -333,7 +354,7 @@ func HuntNodesDeep(ctx context.Context, mc *k8s.MultiClient, opts NodeHuntOption
 					TargetType:     "Node",
 					Name:           t.nodeName,
 					NodeName:       t.nodeName,
-					CollectionMode: "node-static",
+					CollectionMode: "node-" + mode,
 					Status:         "Error",
 					Error:          ctx.Err().Error(),
 				}
@@ -341,42 +362,148 @@ func HuntNodesDeep(ctx context.Context, mc *k8s.MultiClient, opts NodeHuntOption
 			}
 
 			start := time.Now()
-			nctx, cancel := context.WithTimeout(ctx, opts.PerNodeTimeout)
+			timeout := opts.PerNodeTimeout
+			if mode == "ebpf" && timeout < ebpfDur+25*time.Second {
+				timeout = ebpfDur + 25*time.Second
+			}
+			nctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 
 			// Fetch Pods scheduled on this node for client-side metadata enrichment (probe pod has NO SA token!)
 			nodePods := fetchNodePodsForEnrichment(nctx, t.client, t.nodeName)
 
-			stdout, err := t.client.RunNodeProbePod(nctx, t.nodeName, opts.ProbeNamespace, opts.ProbeImage, script)
 			res := RuntimeTargetResult{
 				Cluster:        t.cluster,
 				TargetType:     "Node",
 				Name:           t.nodeName,
 				NodeName:       t.nodeName,
 				CollectionMode: "node-static",
-				DurationMs:     time.Since(start).Milliseconds(),
 			}
-			if err != nil {
-				res.Status = "Error"
-				res.Error = truncateEvidence(err.Error(), 160)
+
+			runStaticFallback := func(reason string) {
+				if reason != "" {
+					res.DegradationReason = reason
+					res.CollectionMode = "node-static (fallback)"
+				} else {
+					res.CollectionMode = "node-static"
+				}
+				stdout, err := t.client.RunNodeProbePodWithOptions(nctx, k8s.NodeProbePodOptions{
+					NodeName:       t.nodeName,
+					ProbeNamespace: opts.ProbeNamespace,
+					ProbeImage:     opts.ProbeImage,
+					Mode:           "static",
+					Command:        staticScript,
+					PollInterval:   opts.PollInterval,
+				})
+				res.DurationMs = time.Since(start).Milliseconds()
+				if err != nil {
+					res.Status = "Error"
+					res.Error = truncateEvidence(err.Error(), 160)
+					return
+				}
+				parsed := ParseCollectorOutputFull(stdout)
+				res.Processes = parsed.Processes
+				res.Connections = parsed.Connections
+				res.Files = parsed.Files
+				res.FileHashes = parsed.FileHashes
+				res.Persistence = parsed.Persistence
+				res.KernelModules = parsed.KernelModules
+				EnrichNodeResultWithPods(&res, nodePods)
+				res.Alerts = EvaluateRuntimeArtifacts(&res, opts.IOC)
+				if len(res.Alerts) > 0 {
+					res.Status = fmt.Sprintf("ALERTS (%d)", len(res.Alerts))
+				} else if res.DegradationReason != "" {
+					res.Status = "OK (static fallback)"
+				} else {
+					res.Status = "OK"
+				}
+			}
+
+			if mode == "ebpf" {
+				// Step 1: Kernel version preflight (>= 5.8 required for CO-RE BTF + CAP_BPF)
+				if ok, reason := CheckEBPFKernelSupport(t.kernelVersion); !ok {
+					if opts.StrictEBPF {
+						res.CollectionMode = "node-ebpf"
+						res.DegradationReason = reason
+						res.DurationMs = time.Since(start).Milliseconds()
+						res.Status = "Error"
+						res.Error = "strict eBPF mode failed: " + reason
+						results[idx] = res
+						return
+					}
+					runStaticFallback(reason)
+					results[idx] = res
+					return
+				}
+
+				// Step 2: Launch least-privilege CO-RE eBPF collector probe pod for short observation window
+				ebpfArgs := []string{
+					"--duration", ebpfDur.String(),
+					"--events", "exec,tcp,dns,open",
+				}
+				stdout, err := t.client.RunNodeProbePodWithOptions(nctx, k8s.NodeProbePodOptions{
+					NodeName:       t.nodeName,
+					ProbeNamespace: opts.ProbeNamespace,
+					ProbeImage:     ebpfImg,
+					Mode:           "ebpf",
+					Args:           ebpfArgs,
+					MaxLogBytes:    2 * 1024 * 1024,
+					PollInterval:   opts.PollInterval,
+				})
+				if err != nil {
+					if errors.Is(err, k8s.ErrReadOnly) {
+						res.CollectionMode = "node-ebpf"
+						res.DurationMs = time.Since(start).Milliseconds()
+						res.Status = "Error"
+						res.Error = truncateEvidence(err.Error(), 180)
+						results[idx] = res
+						return
+					}
+					reason := "eBPF probe execution failed: " + err.Error()
+					if opts.StrictEBPF {
+						res.CollectionMode = "node-ebpf"
+						res.DegradationReason = reason
+						res.DurationMs = time.Since(start).Milliseconds()
+						res.Status = "Error"
+						res.Error = truncateEvidence("strict eBPF mode failed: "+reason, 180)
+						results[idx] = res
+						return
+					}
+					runStaticFallback(reason)
+					results[idx] = res
+					return
+				}
+
+				events, btfErr := ParseEBPFStream(stdout)
+				if btfErr != "" {
+					if opts.StrictEBPF {
+						res.CollectionMode = "node-ebpf"
+						res.DegradationReason = btfErr
+						res.DurationMs = time.Since(start).Milliseconds()
+						res.Status = "Error"
+						res.Error = "strict eBPF mode failed: " + btfErr
+						results[idx] = res
+						return
+					}
+					runStaticFallback(btfErr)
+					results[idx] = res
+					return
+				}
+
+				res.CollectionMode = "node-ebpf"
+				res.DurationMs = time.Since(start).Milliseconds()
+				ApplyEBPFEventsToResult(&res, events, nodePods)
+				res.Alerts = EvaluateRuntimeArtifacts(&res, opts.IOC)
+				if len(res.Alerts) > 0 {
+					res.Status = fmt.Sprintf("ALERTS (%d) [eBPF]", len(res.Alerts))
+				} else {
+					res.Status = fmt.Sprintf("OK [eBPF %d ev]", len(events))
+				}
 				results[idx] = res
 				return
 			}
 
-			parsed := ParseCollectorOutputFull(stdout)
-			res.Processes = parsed.Processes
-			res.Connections = parsed.Connections
-			res.Files = parsed.Files
-			res.FileHashes = parsed.FileHashes
-			res.Persistence = parsed.Persistence
-			res.KernelModules = parsed.KernelModules
-			EnrichNodeResultWithPods(&res, nodePods)
-			res.Alerts = EvaluateRuntimeArtifacts(&res, opts.IOC)
-			if len(res.Alerts) > 0 {
-				res.Status = fmt.Sprintf("ALERTS (%d)", len(res.Alerts))
-			} else {
-				res.Status = "OK"
-			}
+			runStaticFallback("")
 			results[idx] = res
 		}(i, tgt)
 	}

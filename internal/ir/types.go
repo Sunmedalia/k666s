@@ -294,6 +294,7 @@ type RuntimeTargetResult struct {
 	Persistence       []string          `json:"persistence,omitempty"`
 	KernelModules     []string          `json:"kernelModules,omitempty"`
 	DNSQueries        []string          `json:"dnsQueries,omitempty"`
+	EBPFEvents        []EBPFEvent       `json:"ebpfEvents,omitempty"`
 	Alerts            []IRFinding       `json:"alerts,omitempty"`
 }
 

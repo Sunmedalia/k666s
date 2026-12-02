@@ -353,6 +353,19 @@ type QuarantineOptions struct {
 	CNINativeDeny      bool // Also create explicit high-priority Calico/Cilium deny policy via dynamicClient
 }
 
+// NodeProbePodOptions configures an ephemeral on-demand Node forensic probe Pod.
+// Supports both "static" (read-only /host mount) and "ebpf" (minimal-capability CO-RE eBPF window).
+type NodeProbePodOptions struct {
+	NodeName       string
+	ProbeNamespace string
+	ProbeImage     string
+	Mode           string // "static" (default) or "ebpf"
+	Command        []string
+	Args           []string
+	MaxLogBytes    int
+	PollInterval   time.Duration
+}
+
 // QuarantineResult describes the outcome of isolating a Pod with a deny-all NetworkPolicy
 // and CNI/Additive-NetworkPolicy verification details.
 type QuarantineResult struct {

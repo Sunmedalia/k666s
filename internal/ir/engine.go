@@ -333,10 +333,24 @@ func AttachRuntimeResults(rep *MultiIRReport, results []RuntimeTargetResult) {
 	}
 	rep.Findings = kept
 	rep.RuntimeResults = results
+
+	// Replace any previous eBPF timeline events cleanly without duplicating across hunts.
+	keptTL := make([]TimelineEvent, 0, len(rep.Timeline))
+	for _, ev := range rep.Timeline {
+		if ev.Source == "eBPF" {
+			continue
+		}
+		keptTL = append(keptTL, ev)
+	}
+	rep.Timeline = keptTL
+
 	for _, r := range results {
 		for _, al := range r.Alerts {
 			al.Source = "runtime"
 			rep.Findings = append(rep.Findings, al)
+		}
+		if len(r.EBPFEvents) > 0 {
+			rep.Timeline = append(rep.Timeline, EBPFEventsToTimeline(r.Cluster, r.NodeName, r.EBPFEvents)...)
 		}
 	}
 	finalizeReport(rep)

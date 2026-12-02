@@ -115,6 +115,10 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 		huntDebugProfile      string
 		huntNodes             []string
 		huntDeepNode          bool
+		huntNodeMode          string
+		huntDuration          time.Duration
+		huntEBPFImage         string
+		huntStrictEBPF        bool
 		huntProbeImage        string
 		huntProbeNS           string
 		huntIOCIPs            []string
@@ -192,10 +196,15 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 					probeNS = cfg.ProbeNamespace
 				}
 				probeImg := cfg.ResolveProbeImage(huntProbeImage, cmd.Flags().Changed("probe-image"))
+				ebpfImg := cfg.ResolveEBPFImage(huntEBPFImage, cmd.Flags().Changed("ebpf-image"))
 				nodeRes := ir.HuntNodesDeep(ctx, mc, ir.NodeHuntOptions{
 					NodeNames:      huntNodes,
 					ProbeNamespace: probeNS,
 					ProbeImage:     probeImg,
+					Mode:           huntNodeMode,
+					Duration:       huntDuration,
+					EBPFImage:      ebpfImg,
+					StrictEBPF:     huntStrictEBPF,
 					IOC:            ioc,
 					Concurrency:    nodeConc,
 					PerNodeTimeout: nodeTimeout,
@@ -241,8 +250,12 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 	huntCmd.Flags().StringVar(&huntDebugImage, "debug-image", ir.DefaultDebugImage, "Trusted debug image for --ephemeral-fallback / --exec-mode=ephemeral")
 	huntCmd.Flags().StringVar(&huntDebugProfile, "debug-profile", k8s.DebugProfileAuto, "Ephemeral debug SecurityContext profile: auto (PSA restricted-safe) or forensic (adds SYS_PTRACE if allowed)")
 	huntCmd.Flags().StringSliceVar(&huntNodes, "nodes", nil, "Target Node names for --deep-node probe (default: all nodes)")
-	huntCmd.Flags().BoolVar(&huntDeepNode, "deep-node", false, "Opt-in: launch ephemeral privileged read-only /host probe pods on Nodes (auto-deleted)")
-	huntCmd.Flags().StringVar(&huntProbeImage, "probe-image", ir.DefaultProbeImage, "Container image for --deep-node probe (use a node-cached image in air-gapped clusters)")
+	huntCmd.Flags().BoolVar(&huntDeepNode, "deep-node", false, "Opt-in: launch ephemeral read-only /host or CO-RE eBPF probe pods on Nodes (auto-deleted)")
+	huntCmd.Flags().StringVar(&huntNodeMode, "node-mode", "static", "Deep node probe mode: static (default RO /host /proc) or ebpf (short-window CO-RE eBPF with auto-fallback)")
+	huntCmd.Flags().DurationVar(&huntDuration, "duration", 20*time.Second, "Short-lived observation window for --node-mode=ebpf")
+	huntCmd.Flags().StringVar(&huntEBPFImage, "ebpf-image", ir.DefaultEBPFImage, "CO-RE eBPF collector image for --node-mode=ebpf (private registry supported via ir.yaml)")
+	huntCmd.Flags().BoolVar(&huntStrictEBPF, "strict-ebpf", false, "Fail explicitly instead of degrading to static /proc probe if kernel < 5.8 or BTF unavailable")
+	huntCmd.Flags().StringVar(&huntProbeImage, "probe-image", ir.DefaultProbeImage, "Container image for --deep-node static probe (use a node-cached image in air-gapped clusters)")
 	huntCmd.Flags().StringVar(&huntProbeNS, "probe-namespace", ir.DefaultProbeNamespace, "Namespace for ephemeral --deep-node probe pods")
 	huntCmd.Flags().StringSliceVar(&huntIOCIPs, "ioc-ip", nil, "IOC IP addresses or CIDRs to match in active sockets")
 	huntCmd.Flags().StringSliceVar(&huntIOCDomains, "ioc-domain", nil, "IOC domains to match in command lines, persistence, and DNS")
@@ -964,6 +977,9 @@ func printRuntimeHuntTable(results []ir.RuntimeTargetResult) {
 		}
 		fmt.Printf("  %-14s  %-5s  %-36s  %-22s  Procs:%-3d Conns:%-3d(Ext:%d)  %dms\n",
 			r.Cluster, r.TargetType, r.TargetLabel(), st, len(r.Processes), len(r.Connections), ext, r.DurationMs)
+		if r.DegradationReason != "" {
+			fmt.Printf("     Degraded: %s\n", warnStyle.Render(r.DegradationReason))
+		}
 		if r.Error != "" {
 			fmt.Printf("     Note: %s\n", mutedStyle.Render(r.Error))
 		}

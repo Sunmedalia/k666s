@@ -350,7 +350,7 @@ func defaultProbeImage() string {
 	return ir.DefaultProbeImage
 }
 
-func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string, ephemeralFallback bool) tea.Cmd {
+func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string, ephemeralFallback, nodeEBPF bool, ebpfDurStr string) tea.Cmd {
 	if a.client == nil {
 		return nil
 	}
@@ -363,19 +363,37 @@ func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string, ephemeralFallback 
 	if probeImg == "" {
 		probeImg = defaultProbeImage()
 	}
+	ebpfDur := 20 * time.Second
+	if parsed, err := time.ParseDuration(strings.TrimSpace(ebpfDurStr)); err == nil && parsed > 0 {
+		ebpfDur = parsed
+	}
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
 		mc := a.buildIRMultiClient(ctxs)
+		cfg, _ := ir.LoadIRConfig("")
 		switch mode {
 		case 2:
+			nodeMode := "static"
+			summary := "Deep Node Host Probe (" + probeImg + ")"
+			ebpfImg := ir.DefaultEBPFImage
+			if cfg != nil {
+				ebpfImg = cfg.ResolveEBPFImage("", false)
+			}
+			if nodeEBPF {
+				nodeMode = "ebpf"
+				summary = fmt.Sprintf("Deep Node eBPF Window (%s, %s)", ebpfDur, ebpfImg)
+			}
 			results := ir.HuntNodesDeep(ctx, mc, ir.NodeHuntOptions{
 				ProbeImage:     probeImg,
+				Mode:           nodeMode,
+				Duration:       ebpfDur,
+				EBPFImage:      ebpfImg,
 				IOC:            ioc,
 				Concurrency:    4,
-				PerNodeTimeout: 30 * time.Second,
+				PerNodeTimeout: ebpfDur + 30*time.Second,
 			})
-			return irHuntFinishedMsg{results: results, summary: "Deep Node Host Probe (" + probeImg + ")"}
+			return irHuntFinishedMsg{results: results, summary: summary}
 		case 1:
 			if len(suspSet) == 0 {
 				return irHuntFinishedMsg{err: fmt.Errorf("no flagged suspicious pods in current scan; run Mode 1 (All Pods) instead")}
@@ -2264,6 +2282,8 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			iocRaw := a.modal.input
 			probeImg := strings.TrimSpace(a.modal.irProbeImage)
 			ephFallback := a.modal.irEphemeralFallback
+			nodeEBPF := a.modal.irNodeEBPF
+			ebpfDur := a.modal.irEBPFDuration
 			if (mode == 2 || ephFallback) && a.client != nil && a.client.ReadOnly() {
 				a.modal.inputErr = k8s.ErrReadOnly.Error()
 				return a, nil
@@ -2275,7 +2295,7 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.modal.close()
 			a.ir.activeTab = irTabLiveHunt
 			a.setToast("Starting concurrent Live Runtime Hunt...", false)
-			return a, a.runIRHuntCmd(mode, iocRaw, probeImg, ephFallback)
+			return a, a.runIRHuntCmd(mode, iocRaw, probeImg, ephFallback, nodeEBPF, ebpfDur)
 		case tea.KeyRunes, tea.KeySpace:
 			if (a.modal.irHuntMode == 2 || a.modal.irEphemeralFallback) && a.modal.irHuntFocus == 1 {
 				if msg.Type == tea.KeyRunes {

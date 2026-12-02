@@ -605,34 +605,108 @@ func (c *Client) SuspendCronJob(ctx context.Context, namespace, name string, sus
 // RunNodeProbePod launches an ephemeral privileged read-only host-mount Pod pinned to nodeName,
 // captures its stdout output, and unconditionally cleans up the Pod before returning.
 func (c *Client) RunNodeProbePod(ctx context.Context, nodeName, probeNamespace, probeImage string, script []string) (string, error) {
-	if c.readOnly {
-		return "", ErrReadOnly
+	return c.RunNodeProbePodWithOptions(ctx, NodeProbePodOptions{
+		NodeName:       nodeName,
+		ProbeNamespace: probeNamespace,
+		ProbeImage:     probeImage,
+		Mode:           "static",
+		Command:        script,
+	})
+}
+
+// BuildNodeProbePodSpec constructs the Pod manifest for either a static read-only /host probe
+// or a minimal-capability CO-RE eBPF collector probe (AutomountServiceAccountToken=false in both modes).
+func BuildNodeProbePodSpec(podName string, opts NodeProbePodOptions) *corev1.Pod {
+	probeNS := opts.ProbeNamespace
+	if probeNS == "" {
+		probeNS = "kube-system"
 	}
-	if probeNamespace == "" {
-		probeNamespace = "kube-system"
-	}
+	probeImage := opts.ProbeImage
 	if probeImage == "" {
-		probeImage = "busybox:1.36"
+		if strings.EqualFold(opts.Mode, "ebpf") {
+			probeImage = "k666s-ebpf-probe:latest"
+		} else {
+			probeImage = "busybox:1.36"
+		}
 	}
-	cs := c.Clientset()
+	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
+	if mode == "" {
+		mode = "static"
+	}
 
-	podName := probePodName(nodeName, time.Now().UnixNano())
-
-	priv := true
 	autoMountSA := false
-	hostPathDir := corev1.HostPathDirectory
 	zero := int64(0)
-	pod := &corev1.Pod{
+
+	var (
+		sc      *corev1.SecurityContext
+		mounts  []corev1.VolumeMount
+		volumes []corev1.Volume
+	)
+
+	if mode == "ebpf" {
+		// Least-privilege CO-RE eBPF capability set — avoids blind privileged:true!
+		privFalse := false
+		roFS := true
+		dirOrCreate := corev1.HostPathDirectoryOrCreate
+		sc = &corev1.SecurityContext{
+			Privileged:             &privFalse,
+			ReadOnlyRootFilesystem: &roFS,
+			Capabilities: &corev1.Capabilities{
+				Drop: []corev1.Capability{"ALL"},
+				Add: []corev1.Capability{
+					"BPF",
+					"PERFMON",
+					"SYS_RESOURCE",
+					"DAC_READ_SEARCH",
+				},
+			},
+		}
+		mounts = []corev1.VolumeMount{
+			{Name: "btf", MountPath: "/sys/kernel/btf", ReadOnly: true},
+			{Name: "bpffs", MountPath: "/sys/fs/bpf", ReadOnly: false},
+			{Name: "debugfs", MountPath: "/sys/kernel/debug", ReadOnly: true},
+			{Name: "cgroup", MountPath: "/sys/fs/cgroup", ReadOnly: true},
+		}
+		volumes = []corev1.Volume{
+			{Name: "btf", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/sys/kernel/btf", Type: &dirOrCreate}}},
+			{Name: "bpffs", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/sys/fs/bpf", Type: &dirOrCreate}}},
+			{Name: "debugfs", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/sys/kernel/debug", Type: &dirOrCreate}}},
+			{Name: "cgroup", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/sys/fs/cgroup", Type: &dirOrCreate}}},
+		}
+	} else {
+		priv := true
+		hostPathDir := corev1.HostPathDirectory
+		sc = &corev1.SecurityContext{
+			Privileged: &priv,
+		}
+		mounts = []corev1.VolumeMount{
+			{Name: "host-root", MountPath: "/host", ReadOnly: true},
+		}
+		volumes = []corev1.Volume{
+			{
+				Name: "host-root",
+				VolumeSource: corev1.VolumeSource{
+					HostPath: &corev1.HostPathVolumeSource{
+						Path: "/",
+						Type: &hostPathDir,
+					},
+				},
+			},
+		}
+	}
+
+	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podName,
-			Namespace: probeNamespace,
+			Namespace: probeNS,
 			Labels: map[string]string{
 				"app.kubernetes.io/managed-by": "k666s-ir",
 				LabelIRProbe:                   "true",
+				"k666s.io/ir-probe-mode":       mode,
 			},
 		},
 		Spec: corev1.PodSpec{
-			NodeName:                      nodeName,
+			NodeName:                      opts.NodeName,
 			AutomountServiceAccountToken:  &autoMountSA,
 			HostPID:                       true,
 			HostNetwork:                   true,
@@ -646,76 +720,99 @@ func (c *Client) RunNodeProbePod(ctx context.Context, nodeName, probeNamespace, 
 					Name:            "probe",
 					Image:           probeImage,
 					ImagePullPolicy: corev1.PullIfNotPresent,
-					Command:         script,
-					SecurityContext: &corev1.SecurityContext{
-						Privileged: &priv,
-					},
-					VolumeMounts: []corev1.VolumeMount{
-						{
-							Name:      "host-root",
-							MountPath: "/host",
-							ReadOnly:  true,
-						},
-					},
+					Command:         opts.Command,
+					Args:            opts.Args,
+					SecurityContext: sc,
+					VolumeMounts:    mounts,
 				},
 			},
-			Volumes: []corev1.Volume{
-				{
-					Name: "host-root",
-					VolumeSource: corev1.VolumeSource{
-						HostPath: &corev1.HostPathVolumeSource{
-							Path: "/",
-							Type: &hostPathDir,
-						},
-					},
-				},
-			},
+			Volumes: volumes,
 		},
 	}
+}
 
-	created, err := cs.CoreV1().Pods(probeNamespace).Create(ctx, pod, metav1.CreateOptions{})
+// RunNodeProbePodWithOptions schedules a short-lived Node probe Pod (static or CO-RE eBPF),
+// waits for exit, streams bounded stdout logs, and unconditionally deletes the Pod on exit.
+// Strictly blocked in --readonly mode.
+func (c *Client) RunNodeProbePodWithOptions(ctx context.Context, opts NodeProbePodOptions) (string, error) {
+	if c.readOnly {
+		return "", ErrReadOnly
+	}
+	if opts.ProbeNamespace == "" {
+		opts.ProbeNamespace = "kube-system"
+	}
+	if opts.ProbeImage == "" {
+		if strings.EqualFold(opts.Mode, "ebpf") {
+			opts.ProbeImage = "k666s-ebpf-probe:latest"
+		} else {
+			opts.ProbeImage = "busybox:1.36"
+		}
+	}
+	maxLogBytes := opts.MaxLogBytes
+	if maxLogBytes <= 0 {
+		if strings.EqualFold(opts.Mode, "ebpf") {
+			maxLogBytes = 2 * 1024 * 1024
+		} else {
+			maxLogBytes = 512 * 1024
+		}
+	}
+	pollInterval := opts.PollInterval
+	if pollInterval <= 0 {
+		pollInterval = 600 * time.Millisecond
+	}
+
+	cs := c.Clientset()
+	podName := probePodName(opts.NodeName, time.Now().UnixNano())
+	pod := BuildNodeProbePodSpec(podName, opts)
+	zero := int64(0)
+
+	created, err := cs.CoreV1().Pods(opts.ProbeNamespace).Create(ctx, pod, metav1.CreateOptions{})
 	if err != nil {
-		return "", fmt.Errorf("failed to create probe pod on node %s: %w", nodeName, err)
+		return "", fmt.Errorf("failed to create probe pod on node %s: %w", opts.NodeName, err)
 	}
 
 	// Always remove the probe pod using an independent cleanup context.
 	defer func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = cs.CoreV1().Pods(probeNamespace).Delete(cleanCtx, created.Name, metav1.DeleteOptions{
+		_ = cs.CoreV1().Pods(opts.ProbeNamespace).Delete(cleanCtx, created.Name, metav1.DeleteOptions{
 			GracePeriodSeconds: &zero,
 		})
 	}()
 
 	// Poll until Succeeded/Failed or context deadline.
-	ticker := time.NewTicker(600 * time.Millisecond)
+	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return "", fmt.Errorf("probe pod %s on node %s timed out: %w", created.Name, nodeName, ctx.Err())
+			return "", fmt.Errorf("probe pod %s on node %s timed out: %w", created.Name, opts.NodeName, ctx.Err())
 		case <-ticker.C:
-			p, gerr := cs.CoreV1().Pods(probeNamespace).Get(ctx, created.Name, metav1.GetOptions{})
+			p, gerr := cs.CoreV1().Pods(opts.ProbeNamespace).Get(ctx, created.Name, metav1.GetOptions{})
 			if gerr != nil {
 				return "", fmt.Errorf("failed to poll probe pod %s: %w", created.Name, gerr)
 			}
 			for _, st := range p.Status.ContainerStatuses {
 				if st.State.Waiting != nil && (st.State.Waiting.Reason == "ErrImagePull" || st.State.Waiting.Reason == "ImagePullBackOff") {
-					return "", fmt.Errorf("probe image pull failed (%s): %s; pass --probe-image with a node-cached image", probeImage, st.State.Waiting.Message)
+					flagHint := "--probe-image"
+					if strings.EqualFold(opts.Mode, "ebpf") {
+						flagHint = "--ebpf-image"
+					}
+					return "", fmt.Errorf("probe image pull failed (%s): %s; pass %s with a node-cached image", opts.ProbeImage, st.State.Waiting.Message, flagHint)
 				}
 			}
 			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
-				stream, lerr := cs.CoreV1().Pods(probeNamespace).GetLogs(created.Name, &corev1.PodLogOptions{Container: "probe"}).Stream(ctx)
+				stream, lerr := cs.CoreV1().Pods(opts.ProbeNamespace).GetLogs(created.Name, &corev1.PodLogOptions{Container: "probe"}).Stream(ctx)
 				if lerr != nil {
 					return "", fmt.Errorf("failed to read probe logs: %w", lerr)
 				}
-				data, rerr := io.ReadAll(io.LimitReader(stream, 512*1024))
+				data, rerr := io.ReadAll(io.LimitReader(stream, int64(maxLogBytes)))
 				_ = stream.Close()
 				if rerr != nil {
 					return "", fmt.Errorf("failed to stream probe logs: %w", rerr)
 				}
 				if p.Status.Phase == corev1.PodFailed && len(data) == 0 {
-					return "", fmt.Errorf("probe pod failed without output on node %s", nodeName)
+					return "", fmt.Errorf("probe pod failed without output on node %s", opts.NodeName)
 				}
 				return string(data), nil
 			}

@@ -107,7 +107,7 @@ func TestIRComplianceScoreBarAndFilterCycleEnglishOnly(t *testing.T) {
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
-	// Open Live Hunt modal and toggle Ctrl+E distroless fallback
+	// Open Live Hunt modal and toggle Ctrl+E distroless fallback, then Mode 2 + Ctrl+B eBPF mode
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'H'}})
 	app.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	if !app.modal.irEphemeralFallback {
@@ -117,6 +117,17 @@ func TestIRComplianceScoreBarAndFilterCycleEnglishOnly(t *testing.T) {
 	assertNoCJK(t, hv)
 	if !strings.Contains(hv, "Ephemeral Fallback") || !strings.Contains(hv, "Trusted Debug Image") {
 		t.Errorf("Live Hunt modal missing ephemeral fallback UI elements")
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyDown}) // Mode 1
+	app.Update(tea.KeyMsg{Type: tea.KeyDown}) // Mode 2 (Deep Node Probe)
+	app.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
+	if !app.modal.irNodeEBPF {
+		t.Fatalf("expected Ctrl+B to toggle irNodeEBPF in Mode 2")
+	}
+	ebpfView := app.View()
+	assertNoCJK(t, ebpfView)
+	if !strings.Contains(ebpfView, "CO-RE eBPF") {
+		t.Errorf("Live Hunt Mode 2 modal missing CO-RE eBPF UI elements")
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 }
