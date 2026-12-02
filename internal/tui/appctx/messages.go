@@ -1,0 +1,295 @@
+package appctx
+
+import (
+	"time"
+
+	"k666s/internal/diag"
+	"k666s/internal/ir"
+	"k666s/internal/k8s"
+)
+
+// ---- Inbound Async Results ----
+
+type TickMsg time.Time
+
+type SnapshotLoadedMsg struct {
+	Seq    uint64
+	Snap   *k8s.ClusterSnapshot
+	Report *diag.Report
+	Err    error
+}
+
+type ListLoadedMsg struct {
+	Seq  uint64
+	Kind k8s.ResourceKind
+	List *k8s.ResourceList
+	Err  error
+}
+
+type DetailLoadedMsg struct {
+	ReqID        uint64
+	Detail       *k8s.ResourceDetail
+	ToYAML       bool
+	QuickInspect bool
+	Err          error
+}
+
+type NamespacesLoadedMsg struct {
+	Seq   uint64
+	Names []string
+	Err   error
+}
+
+type ContainersLoadedMsg struct {
+	Cluster    string
+	Client     *k8s.Client
+	Kind       k8s.ResourceKind
+	Namespace  string
+	Name       string
+	Containers []string
+	ForExec    bool
+	Err        error
+}
+
+type LogLineMsg struct {
+	StreamID int
+	Line     k8s.LogLine
+	Closed   bool
+}
+
+type LogBatchMsg struct {
+	StreamID int
+	Lines    []k8s.LogLine
+	Closed   bool
+}
+
+type ContextSwitchedMsg struct {
+	ContextName string
+	JumpRef     *k8s.ResourceRef
+	Err         error
+}
+
+type ActionResultMsg struct {
+	Msg string
+	Err error
+}
+
+type EditorFinishedMsg struct {
+	Kind      k8s.ResourceKind
+	Namespace string
+	Name      string
+	TempFile  string
+	OrigYAML  string
+	Err       error
+}
+
+type ExecFinishedMsg struct {
+	Err error
+}
+
+type TokenIssuedMsg struct {
+	Res *k8s.SATokenResult
+	Err error
+}
+
+type CanIResultMsg struct {
+	Res *k8s.PermissionCheckResult
+	Err error
+}
+
+type IRScanLoadedMsg struct {
+	Seq    uint64
+	Report *ir.MultiIRReport
+	Err    error
+}
+
+type IRHuntFinishedMsg struct {
+	Results []ir.RuntimeTargetResult
+	Summary string
+	Err     error
+}
+
+// ---- Outbound Child -> Root Intents ----
+
+type ToastMsg struct {
+	Text  string
+	IsErr bool
+}
+
+type NavigateKindMsg struct {
+	Kind k8s.ResourceKind
+}
+
+type OpenDetailMsg struct {
+	Kind      k8s.ResourceKind
+	Namespace string
+	Name      string
+	Detail    *k8s.ResourceDetail // optional already-loaded detail (e.g., from QuickPane)
+}
+
+type OpenYAMLMsg struct {
+	Kind      k8s.ResourceKind
+	Namespace string
+	Name      string
+	RawObj    any // optional already-loaded object
+}
+
+type OpenLogsMsg struct {
+	Cluster   string
+	Kind      k8s.ResourceKind
+	Namespace string
+	Name      string
+}
+
+type OpenExecMsg struct {
+	Kind      k8s.ResourceKind
+	Namespace string
+	Name      string
+}
+
+type JumpRelationMsg struct {
+	Cluster string // optional target cluster when jumping from multi-cluster IR
+	Ref     *k8s.ResourceRef
+}
+
+type PopPageMsg struct{}
+
+type ToggleQuickPaneMsg struct{}
+
+type CloseQuickPaneMsg struct{}
+
+type SyncQuickPaneMsg struct{}
+
+type FocusSidebarMsg struct{}
+
+type FocusMainMsg struct{}
+
+type ConfirmAction struct {
+	ActionType string // "delete", "restart", "cordon", "uncordon", "quarantine", "unquarantine"
+	Cluster    string
+	Kind       k8s.ResourceKind
+	Namespace  string
+	Name       string
+	Message    string
+}
+
+type OpenConfirmModalMsg struct {
+	Title  string
+	Action ConfirmAction
+}
+
+type ExecuteConfirmActionMsg struct {
+	Action ConfirmAction
+}
+
+type OpenScaleModalMsg struct {
+	Kind            k8s.ResourceKind
+	Namespace       string
+	Name            string
+	CurrentReplicas string
+}
+
+type ScaleWorkloadMsg struct {
+	Kind      k8s.ResourceKind
+	Namespace string
+	Name      string
+	Replicas  int32
+}
+
+type OpenCreateSAModalMsg struct {
+	DefaultNS string
+}
+
+type CreateSAMsg struct {
+	Namespace string
+	Name      string
+}
+
+type OpenBindSAModalMsg struct {
+	SANamespace string
+	SAName      string
+}
+
+type BindSAMsg struct {
+	SANamespace string
+	SAName      string
+	RoleKind    string
+	RoleName    string
+	ScopeNS     string
+}
+
+type OpenCanIModalMsg struct {
+	SANamespace string
+	SAName      string
+	DefaultNS   string
+}
+
+type RunCanIMsg struct {
+	SANamespace string
+	SAName      string
+	TargetNS    string
+	Verb        string
+	Resource    string
+}
+
+type IssueSATokenMsg struct {
+	Namespace string
+	Name      string
+}
+
+type ExportSATokenMsg struct {
+	Result *k8s.SATokenResult
+}
+
+type OpenIRHuntModalMsg struct {
+	DefaultProbeImage string
+}
+
+type RunIRHuntMsg struct {
+	Mode       int
+	IOCRaw     string
+	ProbeImage string
+}
+
+type OpenIRClustersModalMsg struct{}
+
+type IRClustersSelectedMsg struct {
+	Contexts []string
+}
+
+type IRWindowCycledMsg struct {
+	Label string
+}
+
+type CollectEvidenceMsg struct {
+	Cluster   string
+	Namespace string
+	PodName   string
+}
+
+type LaunchEditorMsg struct {
+	Kind        k8s.ResourceKind
+	Namespace   string
+	Name        string
+	YAMLContent string
+	FallbackObj any
+}
+
+type SwitchNamespaceMsg struct {
+	Namespace string
+}
+
+type SwitchContextMsg struct {
+	ContextName string
+	JumpRef     *k8s.ResourceRef
+}
+
+type LaunchExecContainerMsg struct {
+	Namespace string
+	PodName   string
+	Container string
+}
+
+type RestartLogStreamMsg struct{}
+
+type CloseModalMsg struct{}

@@ -11,6 +11,11 @@ import (
 	"k666s/internal/diag"
 	"k666s/internal/ir"
 	"k666s/internal/k8s"
+	"k666s/internal/tui/appctx"
+	"k666s/internal/tui/components"
+	"k666s/internal/tui/focus"
+	"k666s/internal/tui/modals"
+	"k666s/internal/tui/pages"
 )
 
 func samplePodList() *k8s.ResourceList {
@@ -61,17 +66,17 @@ func assertNoCJK(t *testing.T, s string) {
 
 func TestSidebarOrderHasRBACAtBottom(t *testing.T) {
 	var hotkeys []string
-	for _, e := range navEntries {
-		if !e.isHeader && e.hotkey != "" {
-			hotkeys = append(hotkeys, e.hotkey)
+	for _, e := range components.NavEntries {
+		if !e.IsHeader && e.Hotkey != "" {
+			hotkeys = append(hotkeys, e.Hotkey)
 		}
 	}
 	want := "1,2,0,3,4,5,6,7,8,9"
 	if got := strings.Join(hotkeys, ","); got != want {
 		t.Fatalf("sidebar hotkeys not in expected order: got %s, want %s", got, want)
 	}
-	last := navEntries[len(navEntries)-1]
-	if last.kind != k8s.KindClusterRoleBindings {
+	last := components.NavEntries[len(components.NavEntries)-1]
+	if last.Kind != k8s.KindClusterRoleBindings {
 		t.Fatalf("expected RBAC group at bottom of sidebar, last entry is %+v", last)
 	}
 }
@@ -79,79 +84,79 @@ func TestSidebarOrderHasRBACAtBottom(t *testing.T) {
 func TestAppNavigationSearchSortAndAbnormalFilter(t *testing.T) {
 	app := NewApp(nil, "all", 4*time.Second)
 	app.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
-	app.Update(listLoadedMsg{kind: k8s.KindPods, list: samplePodList()})
+	app.Update(appctx.ListLoadedMsg{Kind: k8s.KindPods, List: samplePodList()})
 
-	if len(app.table.filtered) != 2 {
-		t.Fatalf("expected 2 items, got %d", len(app.table.filtered))
+	if len(app.TablePage().Filtered()) != 2 {
+		t.Fatalf("expected 2 items, got %d", len(app.TablePage().Filtered()))
 	}
 
 	// Verify circular wrap-around: Up at top (0) jumps to bottom (1), Down at bottom (1) jumps to top (0)
-	if app.table.cursor != 0 {
-		t.Fatalf("expected initial cursor=0, got %d", app.table.cursor)
+	if app.TablePage().Cursor() != 0 {
+		t.Fatalf("expected initial cursor=0, got %d", app.TablePage().Cursor())
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyUp})
-	if app.table.cursor != 1 {
-		t.Fatalf("expected Up at top to wrap to bottom (1), got %d", app.table.cursor)
+	if app.TablePage().Cursor() != 1 {
+		t.Fatalf("expected Up at top to wrap to bottom (1), got %d", app.TablePage().Cursor())
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyDown})
-	if app.table.cursor != 0 {
-		t.Fatalf("expected Down at bottom to wrap to top (0), got %d", app.table.cursor)
+	if app.TablePage().Cursor() != 0 {
+		t.Fatalf("expected Down at bottom to wrap to top (0), got %d", app.TablePage().Cursor())
 	}
 
 	// Press S to enter Sort Mode, move Right 4 times to RESTARTS (index 4): must NOT re-sort until Space!
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'S'}})
-	if !app.table.sortSelecting {
+	if !app.TablePage().SortSelecting() {
 		t.Fatalf("expected sortSelecting=true after pressing 'S'")
 	}
 	for i := 0; i < 4; i++ {
 		app.Update(tea.KeyMsg{Type: tea.KeyRight})
 	}
-	if app.table.sortCursor != 4 || app.table.sortCol != 0 {
-		t.Fatalf("expected sortCursor=4 while sortCol stays 0 before Space, got cursor=%d col=%d", app.table.sortCursor, app.table.sortCol)
+	if app.TablePage().SortCursor() != 4 || app.TablePage().SortCol() != 0 {
+		t.Fatalf("expected sortCursor=4 while sortCol stays 0 before Space, got cursor=%d col=%d", app.TablePage().SortCursor(), app.TablePage().SortCol())
 	}
 	// Press Space -> applies RESTARTS ASC (2 before 15)
 	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
-	if app.table.sortCol != 4 || app.table.sortDesc {
-		t.Fatalf("expected Space to apply sortCol=4 ASC, got col=%d desc=%v", app.table.sortCol, app.table.sortDesc)
+	if app.TablePage().SortCol() != 4 || app.TablePage().SortDesc() {
+		t.Fatalf("expected Space to apply sortCol=4 ASC, got col=%d desc=%v", app.TablePage().SortCol(), app.TablePage().SortDesc())
 	}
-	if app.table.filtered[0].Name != "coredns-1" {
-		t.Fatalf("expected coredns-1 (2 restarts) first in ASC, got %s", app.table.filtered[0].Name)
+	if app.TablePage().Filtered()[0].Name != "coredns-1" {
+		t.Fatalf("expected coredns-1 (2 restarts) first in ASC, got %s", app.TablePage().Filtered()[0].Name)
 	}
 	// Press Space again -> flips DESC (15 before 2)
 	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
-	if !app.table.sortDesc || app.table.filtered[0].Name != "payments-crash" {
-		t.Fatalf("expected payments-crash (15 restarts) first in DESC, got %s", app.table.filtered[0].Name)
+	if !app.TablePage().SortDesc() || app.TablePage().Filtered()[0].Name != "payments-crash" {
+		t.Fatalf("expected payments-crash (15 restarts) first in DESC, got %s", app.TablePage().Filtered()[0].Name)
 	}
 	// Move Right to CREATED (index 5): sortCol must STILL be 4 until Space is pressed!
 	app.Update(tea.KeyMsg{Type: tea.KeyRight})
-	if app.table.sortCursor != 5 || app.table.sortCol != 4 {
-		t.Fatalf("expected sortCursor=5 without changing sortCol=4 before Space, got cursor=%d col=%d", app.table.sortCursor, app.table.sortCol)
+	if app.TablePage().SortCursor() != 5 || app.TablePage().SortCol() != 4 {
+		t.Fatalf("expected sortCursor=5 without changing sortCol=4 before Space, got cursor=%d col=%d", app.TablePage().SortCursor(), app.TablePage().SortCol())
 	}
 	// Press Space -> applies CREATED ASC (oldest coredns-1 first), Space again -> DESC (newest payments-crash first)
 	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
-	if app.table.sortCol != 5 || app.table.sortDesc || app.table.filtered[0].Name != "coredns-1" {
-		t.Fatalf("expected CREATED ASC oldest first (coredns-1), got col=%d desc=%v first=%s", app.table.sortCol, app.table.sortDesc, app.table.filtered[0].Name)
+	if app.TablePage().SortCol() != 5 || app.TablePage().SortDesc() || app.TablePage().Filtered()[0].Name != "coredns-1" {
+		t.Fatalf("expected CREATED ASC oldest first (coredns-1), got col=%d desc=%v first=%s", app.TablePage().SortCol(), app.TablePage().SortDesc(), app.TablePage().Filtered()[0].Name)
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
-	if !app.table.sortDesc || app.table.filtered[0].Name != "payments-crash" {
-		t.Fatalf("expected CREATED DESC newest first (payments-crash), got desc=%v first=%s", app.table.sortDesc, app.table.filtered[0].Name)
+	if !app.TablePage().SortDesc() || app.TablePage().Filtered()[0].Name != "payments-crash" {
+		t.Fatalf("expected CREATED DESC newest first (payments-crash), got desc=%v first=%s", app.TablePage().SortDesc(), app.TablePage().Filtered()[0].Name)
 	}
 	// Press Enter -> exits Sort Mode while preserving sort
 	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if app.table.sortSelecting {
+	if app.TablePage().SortSelecting() {
 		t.Fatalf("expected Enter to exit sortSelecting mode")
 	}
 
 	// Toggle abnormal-only (!)
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'!'}})
-	if len(app.table.filtered) != 1 || app.table.filtered[0].Name != "payments-crash" {
-		t.Fatalf("expected only unhealthy pod after '!', got %+v", app.table.filtered)
+	if len(app.TablePage().Filtered()) != 1 || app.TablePage().Filtered()[0].Name != "payments-crash" {
+		t.Fatalf("expected only unhealthy pod after '!', got %+v", app.TablePage().Filtered())
 	}
 
 	// Reset with Esc
 	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	if len(app.table.filtered) != 2 {
-		t.Fatalf("expected 2 items after Esc reset, got %d", len(app.table.filtered))
+	if len(app.TablePage().Filtered()) != 2 {
+		t.Fatalf("expected 2 items after Esc reset, got %d", len(app.TablePage().Filtered()))
 	}
 
 	// Search with /
@@ -160,8 +165,8 @@ func TestAppNavigationSearchSortAndAbnormalFilter(t *testing.T) {
 		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if len(app.table.filtered) != 1 || app.table.filtered[0].Name != "coredns-1" {
-		t.Fatalf("expected coredns-1 after search, got %+v", app.table.filtered)
+	if len(app.TablePage().Filtered()) != 1 || app.TablePage().Filtered()[0].Name != "coredns-1" {
+		t.Fatalf("expected coredns-1 after search, got %+v", app.TablePage().Filtered())
 	}
 
 	out := app.View()
@@ -174,9 +179,9 @@ func TestAppNavigationSearchSortAndAbnormalFilter(t *testing.T) {
 func TestAppViewSwitchingAndHelpModal(t *testing.T) {
 	app := NewApp(nil, "all", 4*time.Second)
 	app.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
-	app.Update(snapshotLoadedMsg{
-		snap: &k8s.ClusterSnapshot{},
-		report: &diag.Report{
+	app.Update(appctx.SnapshotLoadedMsg{
+		Snap: &k8s.ClusterSnapshot{},
+		Report: &diag.Report{
 			Findings: []diag.Finding{
 				{
 					Severity:   diag.SeverityCritical,
@@ -194,8 +199,8 @@ func TestAppViewSwitchingAndHelpModal(t *testing.T) {
 	})
 
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
-	if app.activeKind != k8s.KindHealth {
-		t.Fatalf("expected KindHealth after pressing '2', got %s", app.activeKind)
+	if app.ActiveKind() != k8s.KindHealth {
+		t.Fatalf("expected KindHealth after pressing '2', got %s", app.ActiveKind())
 	}
 	v := app.View()
 	assertNoCJK(t, v)
@@ -204,8 +209,13 @@ func TestAppViewSwitchingAndHelpModal(t *testing.T) {
 	}
 
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
-	if app.modal.kind != modalHelp {
-		t.Fatalf("expected modalHelp after pressing '?'")
+	if app.ModalHost().Kind() != modals.KindHelp {
+		t.Fatalf("expected modals.KindHelp after pressing '?'")
+	}
+	// Modal focus must prevent keys like '3' from leaking through to root navigation
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
+	if app.ActiveKind() != k8s.KindHealth {
+		t.Fatalf("expected modal focus to block '3' navigation bleed, got %s", app.ActiveKind())
 	}
 	hv := app.View()
 	assertNoCJK(t, hv)
@@ -213,7 +223,7 @@ func TestAppViewSwitchingAndHelpModal(t *testing.T) {
 		t.Errorf("help modal did not render English help content")
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	if app.modal.kind != modalNone {
+	if app.ModalHost().Kind() != modals.KindNone {
 		t.Fatalf("expected modal closed after Esc")
 	}
 }
@@ -231,15 +241,19 @@ func TestDetailSecretMaskToggleAndRBACViews(t *testing.T) {
 			{Key: "password", RawBytes: []byte("my-secret-pass-999"), IsSecret: true},
 		},
 	}
-	app.Update(detailLoadedMsg{detail: secDetail})
-	if app.mode != modeDetail || app.detail.activeTab() != tabConfig {
-		t.Fatalf("expected Secrets detail to land on tabConfig, mode=%v tab=%v", app.mode, app.detail.activeTab())
+	app.Update(appctx.DetailLoadedMsg{Detail: secDetail})
+	if app.Router().Current().ID() != "detail" || app.DetailPage().ActiveTab() != pages.TabConfig {
+		t.Fatalf("expected Secrets detail to land on TabConfig, page=%s tab=%v", app.Router().Current().ID(), app.DetailPage().ActiveTab())
 	}
 
 	maskedView := app.View()
 	assertNoCJK(t, maskedView)
 	if strings.Contains(maskedView, "my-secret-pass-999") {
 		t.Fatalf("secret value must be masked by default in TUI")
+	}
+	// Verify breadcrumb shows Pods > default/db-creds
+	if !strings.Contains(maskedView, "default/db-creds") {
+		t.Errorf("expected breadcrumb in header to show default/db-creds")
 	}
 
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
@@ -249,7 +263,7 @@ func TestDetailSecretMaskToggleAndRBACViews(t *testing.T) {
 		t.Fatalf("secret value should appear after pressing 'b'")
 	}
 
-	// Switch to Role detail -> auto-focus tabRules & Can-I modal
+	// Switch to Role detail -> auto-focus TabRules & Can-I modal
 	roleDetail := &k8s.ResourceDetail{
 		Kind:      k8s.KindRoles,
 		Namespace: "prod",
@@ -260,9 +274,9 @@ func TestDetailSecretMaskToggleAndRBACViews(t *testing.T) {
 			{Scope: "prod", Source: "Role/deployer", APIGroups: "core", Resources: "secrets", Verbs: "*", HighRisk: true},
 		},
 	}
-	app.Update(detailLoadedMsg{detail: roleDetail})
-	if app.detail.activeTab() != tabRules {
-		t.Fatalf("expected Role detail to auto-focus tabRules, got %v", app.detail.activeTab())
+	app.Update(appctx.DetailLoadedMsg{Detail: roleDetail})
+	if app.DetailPage().ActiveTab() != pages.TabRules {
+		t.Fatalf("expected Role detail to auto-focus TabRules, got %v", app.DetailPage().ActiveTab())
 	}
 	rv := app.View()
 	assertNoCJK(t, rv)
@@ -271,10 +285,10 @@ func TestDetailSecretMaskToggleAndRBACViews(t *testing.T) {
 	}
 
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'I'}})
-	if app.modal.kind != modalCanI {
-		t.Fatalf("expected modalCanI after pressing 'I', got %v", app.modal.kind)
+	if app.ModalHost().Kind() != modals.KindCanI {
+		t.Fatalf("expected KindCanI after pressing 'I', got %v", app.ModalHost().Kind())
 	}
-	app.Update(canIResultMsg{res: &k8s.PermissionCheckResult{
+	app.Update(appctx.CanIResultMsg{Res: &k8s.PermissionCheckResult{
 		Subject:   "system:serviceaccount:prod:ci-bot",
 		Namespace: "prod",
 		Verb:      "get",
@@ -291,33 +305,33 @@ func TestDetailSecretMaskToggleAndRBACViews(t *testing.T) {
 func TestLogPaginationAndHighlightOnlySearch(t *testing.T) {
 	app := NewApp(nil, "default", 4*time.Second)
 	app.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
-	app.mode = modeLogs
-	app.logs.open(k8s.KindPods, "default", "api-0", []string{"api"})
-	app.logs.resize(100, 17)
+	app.LogPage().Open(k8s.KindPods, "default", "api-0", []string{"api"})
+	app.LogPage().Resize(100, 17)
+	app.Router().Push(app.LogPage(), app.Context())
 
 	for i := 1; i <= 60; i++ {
 		text := fmt.Sprintf("info line %02d", i)
 		if i == 10 || i == 45 {
 			text = fmt.Sprintf("ERROR timeout line %02d", i)
 		}
-		app.logs.appendLine(k8s.LogLine{Timestamp: "10:00:00.000", Text: text})
+		app.LogPage().AppendLine(k8s.LogLine{Timestamp: "10:00:00.000", Text: text})
 	}
 
 	// Verify pagination: first page -> next page -> prev page
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
-	p1, totalP, _, _, totalL := app.logs.pageInfo()
+	p1, totalP, _, _, totalL := app.LogPage().PageInfo()
 	if p1 != 1 || totalP < 3 || totalL != 60 {
 		t.Fatalf("unexpected pagination state: page=%d/%d totalLines=%d", p1, totalP, totalL)
 	}
 
 	app.Update(tea.KeyMsg{Type: tea.KeyRight})
-	p2, _, _, _, _ := app.logs.pageInfo()
+	p2, _, _, _, _ := app.LogPage().PageInfo()
 	if p2 != 2 {
 		t.Fatalf("expected page 2 after Right arrow, got %d", p2)
 	}
 
 	app.Update(tea.KeyMsg{Type: tea.KeyLeft})
-	pBack, _, _, _, _ := app.logs.pageInfo()
+	pBack, _, _, _, _ := app.LogPage().PageInfo()
 	if pBack != 1 {
 		t.Fatalf("expected page 1 after Left arrow, got %d", pBack)
 	}
@@ -328,19 +342,19 @@ func TestLogPaginationAndHighlightOnlySearch(t *testing.T) {
 		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if len(app.logs.renderedLines) != 60 {
-		t.Fatalf("highlight-only search must preserve all 60 log lines, got %d", len(app.logs.renderedLines))
+	if len(app.LogPage().RenderedLines()) != 60 {
+		t.Fatalf("highlight-only search must preserve all 60 log lines, got %d", len(app.LogPage().RenderedLines()))
 	}
-	if len(app.logs.matchLines) != 2 {
-		t.Fatalf("expected 2 match hits for 'timeout', got %d", len(app.logs.matchLines))
+	if len(app.LogPage().MatchLines()) != 2 {
+		t.Fatalf("expected 2 match hits for 'timeout', got %d", len(app.LogPage().MatchLines()))
 	}
-	if app.logs.matchIdx != 0 {
-		t.Fatalf("expected Enter to jump to first match (0), got %d", app.logs.matchIdx)
+	if app.LogPage().MatchIdx() != 0 {
+		t.Fatalf("expected Enter to jump to first match (0), got %d", app.LogPage().MatchIdx())
 	}
 	// Press 'n' -> jump to second match
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
-	if app.logs.matchIdx != 1 {
-		t.Fatalf("expected 'n' to jump to match 1, got %d", app.logs.matchIdx)
+	if app.LogPage().MatchIdx() != 1 {
+		t.Fatalf("expected 'n' to jump to match 1, got %d", app.LogPage().MatchIdx())
 	}
 
 	lv := app.View()
@@ -353,12 +367,12 @@ func TestLogPaginationAndHighlightOnlySearch(t *testing.T) {
 func TestSpaceBottomSplitQuickPane(t *testing.T) {
 	app := NewApp(nil, "all", 4*time.Second)
 	app.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
-	app.Update(listLoadedMsg{kind: k8s.KindPods, list: samplePodList()})
+	app.Update(appctx.ListLoadedMsg{Kind: k8s.KindPods, List: samplePodList()})
 
 	// Press Space on selected pod -> opens bottom split pane (NOT a modal)
 	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
-	if !app.quick.open || app.modal.kind != modalNone {
-		t.Fatalf("expected bottom quick pane open and no modal, quick.open=%v modal=%v", app.quick.open, app.modal.kind)
+	if !app.QuickPane().IsOpen() || app.ModalHost().Kind() != modals.KindNone {
+		t.Fatalf("expected bottom quick pane open and no modal, quick.open=%v modal=%v", app.QuickPane().IsOpen(), app.ModalHost().Kind())
 	}
 
 	// Simulate async detail load with a long Command (>120 chars), Image, Args, and Relations
@@ -370,9 +384,9 @@ func TestSpaceBottomSplitQuickPane(t *testing.T) {
 		"--etcd-servers=https://127.0.0.1:2379",
 		"--tail-marker-visible-end",
 	}
-	app.Update(detailLoadedMsg{
-		quickInspect: true,
-		detail: &k8s.ResourceDetail{
+	app.Update(appctx.DetailLoadedMsg{
+		QuickInspect: true,
+		Detail: &k8s.ResourceDetail{
 			Kind:      k8s.KindPods,
 			Namespace: "kube-system",
 			Name:      "coredns-1",
@@ -406,27 +420,27 @@ func TestSpaceBottomSplitQuickPane(t *testing.T) {
 
 	// Tab focuses bottom split pane; Right switches to Relations side; Up wraps to Owner Deployment; Enter jumps!
 	app.Update(tea.KeyMsg{Type: tea.KeyTab})
-	if app.focus != focusQuick {
-		t.Fatalf("expected Tab to move focus to focusQuick, got %v", app.focus)
+	if app.Focus().Top() != focus.AreaQuick {
+		t.Fatalf("expected Tab to move focus to AreaQuick, got %v", app.Focus().Top())
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyRight})
-	if app.quick.activeSide != 1 {
-		t.Fatalf("expected Right arrow inside focusQuick to focus Right (Relations) pane, got %d", app.quick.activeSide)
+	if app.QuickPane().ActiveSide() != 1 {
+		t.Fatalf("expected Right arrow inside AreaQuick to focus Right (Relations) pane, got %d", app.QuickPane().ActiveSide())
 	}
 	// Up from relation 0 wraps to last relation (index 1: Owner Deployment)
 	app.Update(tea.KeyMsg{Type: tea.KeyUp})
-	if app.quick.relCursor != 1 {
-		t.Fatalf("expected Up at relation 0 to wrap to index 1, got %d", app.quick.relCursor)
+	if app.QuickPane().RelCursor() != 1 {
+		t.Fatalf("expected Up at relation 0 to wrap to index 1, got %d", app.QuickPane().RelCursor())
 	}
 	// Enter jumps directly to Deployments LIST page (NOT detail), closes quick pane, and selects target item!
 	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if app.mode != modeMain || app.activeKind != k8s.KindDeployments || app.quick.open || app.focus != focusMain {
-		t.Fatalf("expected Enter on Owner Deployment relation to jump to KindDeployments list, got mode=%v kind=%s open=%v focus=%v", app.mode, app.activeKind, app.quick.open, app.focus)
+	if app.Router().Depth() != 1 || app.ActiveKind() != k8s.KindDeployments || app.QuickPane().IsOpen() || app.Focus().Top() != focus.AreaMain {
+		t.Fatalf("expected Enter on Owner Deployment relation to jump to KindDeployments list, got depth=%d kind=%s open=%v focus=%v", app.Router().Depth(), app.ActiveKind(), app.QuickPane().IsOpen(), app.Focus().Top())
 	}
 	// Simulate Deployments list arriving with coredns at index 1 -> cursor must land on index 1!
-	app.Update(listLoadedMsg{
-		kind: k8s.KindDeployments,
-		list: &k8s.ResourceList{
+	app.Update(appctx.ListLoadedMsg{
+		Kind: k8s.KindDeployments,
+		List: &k8s.ResourceList{
 			Kind: k8s.KindDeployments,
 			Columns: []k8s.TableColumn{
 				{Title: "NAMESPACE", Weight: 14, Min: 10},
@@ -438,7 +452,7 @@ func TestSpaceBottomSplitQuickPane(t *testing.T) {
 			},
 		},
 	})
-	if sel := app.table.selected(); sel == nil || sel.Name != "coredns" || sel.Namespace != "kube-system" {
+	if sel := app.TablePage().Selected(); sel == nil || sel.Name != "coredns" || sel.Namespace != "kube-system" {
 		t.Fatalf("expected cursor to auto-select kube-system/coredns in list, got %+v", sel)
 	}
 }
@@ -447,9 +461,9 @@ func TestTableWrapsLongNamesWithoutEllipsis(t *testing.T) {
 	app := NewApp(nil, "all", 4*time.Second)
 	app.Update(tea.WindowSizeMsg{Width: 96, Height: 24})
 	longName := "kube-controller-manager-super-long-pod-name-endmarker"
-	app.Update(listLoadedMsg{
-		kind: k8s.KindPods,
-		list: &k8s.ResourceList{
+	app.Update(appctx.ListLoadedMsg{
+		Kind: k8s.KindPods,
+		List: &k8s.ResourceList{
 			Kind: k8s.KindPods,
 			Columns: []k8s.TableColumn{
 				{Title: "NAMESPACE", Weight: 14, Min: 10},
@@ -483,10 +497,10 @@ func TestTableWrapsLongNamesWithoutEllipsis(t *testing.T) {
 func TestSpaceQuickInspectIngressConfig(t *testing.T) {
 	app := NewApp(nil, "all", 4*time.Second)
 	app.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
-	app.activeKind = k8s.KindIngresses
-	app.Update(listLoadedMsg{
-		kind: k8s.KindIngresses,
-		list: &k8s.ResourceList{
+	app.switchKind(k8s.KindIngresses)
+	app.Update(appctx.ListLoadedMsg{
+		Kind: k8s.KindIngresses,
+		List: &k8s.ResourceList{
 			Kind: k8s.KindIngresses,
 			Columns: []k8s.TableColumn{
 				{Title: "NAMESPACE", Weight: 14, Min: 10},
@@ -500,9 +514,9 @@ func TestSpaceQuickInspectIngressConfig(t *testing.T) {
 	})
 
 	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
-	app.Update(detailLoadedMsg{
-		quickInspect: true,
-		detail: &k8s.ResourceDetail{
+	app.Update(appctx.DetailLoadedMsg{
+		QuickInspect: true,
+		Detail: &k8s.ResourceDetail{
 			Kind:      k8s.KindIngresses,
 			Namespace: "prod",
 			Name:      "web-ing",
@@ -558,14 +572,14 @@ func TestSpaceQuickInspectIngressConfig(t *testing.T) {
 		t.Errorf("Ingress Quick Inspect scrolled view missing Annotations / rewrite-target")
 	}
 
-	// Verify hjkl inside focusQuick: l switches to Right (Relations), h switches back to Left
+	// Verify hjkl inside AreaQuick: l switches to Right (Relations), h switches back to Left
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
-	if app.quick.activeSide != 1 {
-		t.Fatalf("expected 'l' in focusQuick to focus Right pane (1), got %d", app.quick.activeSide)
+	if app.QuickPane().ActiveSide() != 1 {
+		t.Fatalf("expected 'l' in AreaQuick to focus Right pane (1), got %d", app.QuickPane().ActiveSide())
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
-	if app.quick.activeSide != 0 {
-		t.Fatalf("expected 'h' in focusQuick to focus Left pane (0), got %d", app.quick.activeSide)
+	if app.QuickPane().ActiveSide() != 0 {
+		t.Fatalf("expected 'h' in AreaQuick to focus Left pane (0), got %d", app.QuickPane().ActiveSide())
 	}
 }
 
@@ -575,23 +589,23 @@ func TestIRWorkspaceAndHJKLTabNavigation(t *testing.T) {
 
 	// Test sidebar hjkl: h focuses sidebar, l returns right to main
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
-	if app.focus != focusSidebar {
-		t.Fatalf("expected 'h' in main table to focus sidebar, got %v", app.focus)
+	if app.Focus().Top() != focus.AreaSidebar {
+		t.Fatalf("expected 'h' in main table to focus sidebar, got %v", app.Focus().Top())
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
-	if app.focus != focusMain {
-		t.Fatalf("expected 'l' in sidebar to focus main, got %v", app.focus)
+	if app.Focus().Top() != focus.AreaMain {
+		t.Fatalf("expected 'l' in sidebar to focus main, got %v", app.Focus().Top())
 	}
 
 	// Press '0' to enter IR Hunt workspace
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'0'}})
-	if app.activeKind != k8s.KindIR {
-		t.Fatalf("expected KindIR after pressing '0', got %s", app.activeKind)
+	if app.ActiveKind() != k8s.KindIR {
+		t.Fatalf("expected KindIR after pressing '0', got %s", app.ActiveKind())
 	}
 
 	now := time.Now()
-	app.Update(irScanLoadedMsg{
-		report: &ir.MultiIRReport{
+	app.Update(appctx.IRScanLoadedMsg{
+		Report: &ir.MultiIRReport{
 			GeneratedAt: now,
 			Namespace:   "all",
 			Clusters:    []ir.ClusterStatus{{Cluster: "k8s-local-vm", Nodes: 3, Pods: 21, Critical: 1}},
@@ -620,8 +634,8 @@ func TestIRWorkspaceAndHJKLTabNavigation(t *testing.T) {
 	})
 
 	// Test h / l switching across the 4 IR sub-tabs
-	if app.ir.activeTab != irTabFindings {
-		t.Fatalf("expected initial IR tab Findings, got %v", app.ir.activeTab)
+	if app.IRPage().ActiveTab() != pages.IRTabFindings {
+		t.Fatalf("expected initial IR tab Findings, got %v", app.IRPage().ActiveTab())
 	}
 	v0 := app.View()
 	assertNoCJK(t, v0)
@@ -630,20 +644,20 @@ func TestIRWorkspaceAndHJKLTabNavigation(t *testing.T) {
 	}
 
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
-	if app.ir.activeTab != irTabTimeline {
-		t.Fatalf("expected 'l' to advance IR tab to Timeline, got %v", app.ir.activeTab)
+	if app.IRPage().ActiveTab() != pages.IRTabTimeline {
+		t.Fatalf("expected 'l' to advance IR tab to Timeline, got %v", app.IRPage().ActiveTab())
 	}
 	assertNoCJK(t, app.View())
 
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
-	if app.ir.activeTab != irTabLiveHunt {
-		t.Fatalf("expected 'l' to advance IR tab to LiveHunt, got %v", app.ir.activeTab)
+	if app.IRPage().ActiveTab() != pages.IRTabLiveHunt {
+		t.Fatalf("expected 'l' to advance IR tab to LiveHunt, got %v", app.IRPage().ActiveTab())
 	}
 	assertNoCJK(t, app.View())
 
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
-	if app.ir.activeTab != irTabNodes {
-		t.Fatalf("expected 'l' to advance IR tab to Nodes, got %v", app.ir.activeTab)
+	if app.IRPage().ActiveTab() != pages.IRTabNodes {
+		t.Fatalf("expected 'l' to advance IR tab to Nodes, got %v", app.IRPage().ActiveTab())
 	}
 	vNodes := app.View()
 	assertNoCJK(t, vNodes)
@@ -652,59 +666,59 @@ func TestIRWorkspaceAndHJKLTabNavigation(t *testing.T) {
 	}
 
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
-	if app.ir.activeTab != irTabLiveHunt {
-		t.Fatalf("expected 'h' to move IR tab left back to LiveHunt, got %v", app.ir.activeTab)
+	if app.IRPage().ActiveTab() != pages.IRTabLiveHunt {
+		t.Fatalf("expected 'h' to move IR tab left back to LiveHunt, got %v", app.IRPage().ActiveTab())
 	}
 
 	// Open Live Hunt modal with 'H' and verify rendering + Esc close
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'H'}})
-	if app.modal.kind != modalIRHunt {
-		t.Fatalf("expected modalIRHunt after 'H', got %v", app.modal.kind)
+	if app.ModalHost().Kind() != modals.KindIRHunt {
+		t.Fatalf("expected KindIRHunt after 'H', got %v", app.ModalHost().Kind())
 	}
 	assertNoCJK(t, app.View())
 	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	if app.modal.kind != modalNone {
-		t.Fatalf("expected Esc to close modalIRHunt")
+	if app.ModalHost().Kind() != modals.KindNone {
+		t.Fatalf("expected Esc to close KindIRHunt")
 	}
 
 	// Test DetailView h / l tab switching
-	app.Update(detailLoadedMsg{
-		detail: &k8s.ResourceDetail{
+	app.Update(appctx.DetailLoadedMsg{
+		Detail: &k8s.ResourceDetail{
 			Kind:      k8s.KindPods,
 			Namespace: "default",
 			Name:      "pwn-pod",
 			Status:    "Running",
 		},
 	})
-	if app.mode != modeDetail || app.detail.activeTab() != tabSummary {
-		t.Fatalf("expected DetailView on tabSummary, mode=%v tab=%v", app.mode, app.detail.activeTab())
+	if app.Router().Current().ID() != "detail" || app.DetailPage().ActiveTab() != pages.TabSummary {
+		t.Fatalf("expected DetailView on TabSummary, page=%s tab=%v", app.Router().Current().ID(), app.DetailPage().ActiveTab())
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
-	if app.detail.activeTab() != tabYAML {
-		t.Fatalf("expected 'l' in DetailView to switch right to tabYAML, got %v", app.detail.activeTab())
+	if app.DetailPage().ActiveTab() != pages.TabYAML {
+		t.Fatalf("expected 'l' in DetailView to switch right to TabYAML, got %v", app.DetailPage().ActiveTab())
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
-	if app.detail.activeTab() != tabSummary {
-		t.Fatalf("expected 'h' in DetailView to switch left back to tabSummary, got %v", app.detail.activeTab())
+	if app.DetailPage().ActiveTab() != pages.TabSummary {
+		t.Fatalf("expected 'h' in DetailView to switch left back to TabSummary, got %v", app.DetailPage().ActiveTab())
 	}
 }
 
 func TestLogBatchIncrementalAppendAndEviction(t *testing.T) {
 	app := NewApp(nil, "default", 4*time.Second)
 	app.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
-	app.mode = modeLogs
-	app.logs.open(k8s.KindPods, "default", "api-0", []string{"api"})
-	app.logs.maxLines = 50
-	app.logs.streamID = 7
-	app.logs.resize(100, 17)
+	app.LogPage().Open(k8s.KindPods, "default", "api-0", []string{"api"})
+	app.LogPage().SetMaxLines(50)
+	app.LogPage().SetStreamID(7)
+	app.LogPage().Resize(100, 17)
+	app.Router().Push(app.LogPage(), app.Context())
 
 	batch1 := make([]k8s.LogLine, 40)
 	for i := range batch1 {
 		batch1[i] = k8s.LogLine{Timestamp: "10:00:00.000", Text: fmt.Sprintf("line-%03d", i)}
 	}
-	app.Update(logBatchMsg{streamID: 7, lines: batch1})
-	if len(app.logs.rawLines) != 40 || len(app.logs.renderedLines) != 40 {
-		t.Fatalf("expected 40 raw/rendered lines after batch1, got raw=%d rendered=%d", len(app.logs.rawLines), len(app.logs.renderedLines))
+	app.Update(appctx.LogBatchMsg{StreamID: 7, Lines: batch1})
+	if len(app.LogPage().RawLines()) != 40 || len(app.LogPage().RenderedLines()) != 40 {
+		t.Fatalf("expected 40 raw/rendered lines after batch1, got raw=%d rendered=%d", len(app.LogPage().RawLines()), len(app.LogPage().RenderedLines()))
 	}
 
 	// Second batch triggers eviction to maxLines=50
@@ -712,14 +726,15 @@ func TestLogBatchIncrementalAppendAndEviction(t *testing.T) {
 	for i := range batch2 {
 		batch2[i] = k8s.LogLine{Timestamp: "10:00:01.000", Text: fmt.Sprintf("line-%03d", 40+i)}
 	}
-	app.Update(logBatchMsg{streamID: 7, lines: batch2})
-	if len(app.logs.rawLines) != 50 || app.logs.rawLines[0].Text != "line-015" || app.logs.rawLines[49].Text != "line-064" {
-		t.Fatalf("unexpected eviction window: len=%d first=%s last=%s", len(app.logs.rawLines), app.logs.rawLines[0].Text, app.logs.rawLines[len(app.logs.rawLines)-1].Text)
+	app.Update(appctx.LogBatchMsg{StreamID: 7, Lines: batch2})
+	raw := app.LogPage().RawLines()
+	if len(raw) != 50 || raw[0].Text != "line-015" || raw[49].Text != "line-064" {
+		t.Fatalf("unexpected eviction window: len=%d first=%s last=%s", len(raw), raw[0].Text, raw[len(raw)-1].Text)
 	}
 
 	// Stale streamID must be ignored
-	app.Update(logBatchMsg{streamID: 6, lines: []k8s.LogLine{{Text: "stale-line"}}})
-	if app.logs.rawLines[49].Text != "line-064" {
+	app.Update(appctx.LogBatchMsg{StreamID: 6, Lines: []k8s.LogLine{{Text: "stale-line"}}})
+	if app.LogPage().RawLines()[49].Text != "line-064" {
 		t.Fatalf("stale stream batch should have been ignored")
 	}
 }
@@ -727,20 +742,20 @@ func TestLogBatchIncrementalAppendAndEviction(t *testing.T) {
 func TestStaleScopeSeqDroppedAndMultiClusterIRModalAndEditorParsing(t *testing.T) {
 	app := NewApp(nil, "all", 4*time.Second)
 	app.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
-	oldSeq := app.scopeSeq
+	oldSeq := app.Context().ScopeGen
 
-	// Simulate namespace switch bumping scopeSeq
-	app.bumpScope()
-	app.namespace = "prod"
-	app.Update(listLoadedMsg{seq: oldSeq, kind: k8s.KindPods, list: samplePodList()})
-	if app.table.list != nil {
-		t.Fatalf("stale listLoadedMsg with old seq must be dropped")
+	// Simulate namespace switch bumping ScopeGen
+	app.Context().BumpScope()
+	app.Context().Namespace = "prod"
+	app.Update(appctx.ListLoadedMsg{Seq: oldSeq, Kind: k8s.KindPods, List: samplePodList()})
+	if app.TablePage().List() != nil {
+		t.Fatalf("stale ListLoadedMsg with old seq must be dropped")
 	}
 
 	// Multi-cluster IR quarantine modal must retain target cluster name
-	app.activeKind = k8s.KindIR
-	app.Update(irScanLoadedMsg{
-		report: &ir.MultiIRReport{
+	app.switchKind(k8s.KindIR)
+	app.Update(appctx.IRScanLoadedMsg{
+		Report: &ir.MultiIRReport{
 			Clusters: []ir.ClusterStatus{{Cluster: "cluster-b"}},
 			Findings: []ir.IRFinding{
 				{
@@ -752,8 +767,8 @@ func TestStaleScopeSeqDroppedAndMultiClusterIRModalAndEditorParsing(t *testing.T
 		},
 	})
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}})
-	if app.modal.kind != modalConfirm || app.modal.confirm.cluster != "cluster-b" || app.modal.confirm.name != "evil-pod" {
-		t.Fatalf("expected quarantine confirm modal to carry cluster='cluster-b', got %+v", app.modal.confirm)
+	if app.ModalHost().Kind() != modals.KindConfirm || app.ModalHost().Confirm().Cluster != "cluster-b" || app.ModalHost().Confirm().Name != "evil-pod" {
+		t.Fatalf("expected quarantine confirm modal to carry cluster='cluster-b', got %+v", app.ModalHost().Confirm())
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
@@ -761,18 +776,18 @@ func TestStaleScopeSeqDroppedAndMultiClusterIRModalAndEditorParsing(t *testing.T
 	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'H'}})
 	app.Update(tea.KeyMsg{Type: tea.KeyDown}) // Mode 1
 	app.Update(tea.KeyMsg{Type: tea.KeyDown}) // Mode 2 (Deep Node Probe)
-	if app.modal.irHuntMode != 2 || app.modal.irProbeImage != "busybox:1.36" {
-		t.Fatalf("expected Mode 2 with default busybox:1.36, got mode=%d img=%q", app.modal.irHuntMode, app.modal.irProbeImage)
+	if app.ModalHost().IRHuntMode() != 2 || app.ModalHost().IRProbeImage() != "busybox:1.36" {
+		t.Fatalf("expected Mode 2 with default busybox:1.36, got mode=%d img=%q", app.ModalHost().IRHuntMode(), app.ModalHost().IRProbeImage())
 	}
 	app.Update(tea.KeyMsg{Type: tea.KeyTab})
-	if app.modal.irHuntFocus != 1 {
+	if app.ModalHost().IRHuntFocus() != 1 {
 		t.Fatalf("expected Tab in Mode 2 to focus Probe Image field")
 	}
-	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'-'}, })
-	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'o'}, })
-	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}, })
-	if app.modal.irProbeImage != "busybox:1.36-ok" {
-		t.Fatalf("expected Probe Image editable in modal, got %q", app.modal.irProbeImage)
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'-'}})
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'o'}})
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	if app.ModalHost().IRProbeImage() != "busybox:1.36-ok" {
+		t.Fatalf("expected Probe Image editable in modal, got %q", app.ModalHost().IRProbeImage())
 	}
 	v := app.View()
 	assertNoCJK(t, v)
@@ -805,9 +820,9 @@ func TestLargeTableBottomJumpAndConfigKeyScrolling(t *testing.T) {
 			SearchText: name,
 		}
 	}
-	app.Update(listLoadedMsg{
-		kind: k8s.KindPods,
-		list: &k8s.ResourceList{
+	app.Update(appctx.ListLoadedMsg{
+		Kind: k8s.KindPods,
+		List: &k8s.ResourceList{
 			Kind: k8s.KindPods,
 			Columns: []k8s.TableColumn{
 				{Title: "NAMESPACE", Weight: 12, Min: 10},
@@ -834,7 +849,7 @@ func TestLargeTableBottomJumpAndConfigKeyScrolling(t *testing.T) {
 	for i := range entries {
 		entries[i] = k8s.ConfigEntry{Key: fmt.Sprintf("key-%02d.yaml", i), RawBytes: []byte("val: true")}
 	}
-	app.Update(detailLoadedMsg{detail: &k8s.ResourceDetail{
+	app.Update(appctx.DetailLoadedMsg{Detail: &k8s.ResourceDetail{
 		Kind:          k8s.KindConfigMaps,
 		Namespace:     "default",
 		Name:          "big-cm",
@@ -847,5 +862,72 @@ func TestLargeTableBottomJumpAndConfigKeyScrolling(t *testing.T) {
 	assertNoCJK(t, cmView)
 	if !strings.Contains(cmView, "key-39.yaml") {
 		t.Fatalf("expected wrapped key-39.yaml to scroll into ConfigMap key pane")
+	}
+}
+
+func TestRouterMultiLevelDrillDownAndStaleQuickInspectDrop(t *testing.T) {
+	app := NewApp(nil, "all", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	app.Update(appctx.ListLoadedMsg{Kind: k8s.KindPods, List: samplePodList()})
+
+	// Push Detail -> Push YAML -> Esc pops YAML back to Detail -> Esc pops Detail back to Table
+	app.Update(appctx.DetailLoadedMsg{Detail: &k8s.ResourceDetail{
+		Kind:      k8s.KindPods,
+		Namespace: "kube-system",
+		Name:      "coredns-1",
+		Status:    "Running",
+	}})
+	if app.Router().Depth() != 2 {
+		t.Fatalf("expected router depth 2, got %d", app.Router().Depth())
+	}
+	app.Update(appctx.DetailLoadedMsg{ToYAML: true, Detail: &k8s.ResourceDetail{
+		Kind:      k8s.KindPods,
+		Namespace: "kube-system",
+		Name:      "coredns-1",
+		RawObject: map[string]any{"kind": "Pod"},
+	}})
+	if app.Router().Depth() != 3 || app.Router().BreadcrumbString() != "Pods > kube-system/coredns-1 > YAML" {
+		t.Fatalf("unexpected multi-level router state: depth=%d crumb=%q", app.Router().Depth(), app.Router().BreadcrumbString())
+	}
+	assertNoCJK(t, app.View())
+
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.Router().Depth() != 2 || app.Router().Current().ID() != "detail" {
+		t.Fatalf("expected Esc to pop YAML back to Detail, depth=%d cur=%s", app.Router().Depth(), app.Router().Current().ID())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.Router().Depth() != 1 || app.Router().Current().ID() != "table:pods" {
+		t.Fatalf("expected Esc to pop Detail back to table:pods, depth=%d cur=%s", app.Router().Depth(), app.Router().Current().ID())
+	}
+
+	// Verify TaskManager reqID rejects stale quick-inspect detail message
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	app.Tasks().Cancel("quick-inspect") // bumps latestID for "quick-inspect"
+	staleReqID := app.Tasks().LatestID("quick-inspect") - 1
+	if staleReqID == 0 {
+		staleReqID = 999999
+	}
+	app.Update(appctx.DetailLoadedMsg{
+		ReqID:        staleReqID,
+		QuickInspect: true,
+		Detail: &k8s.ResourceDetail{
+			Kind:      k8s.KindPods,
+			Namespace: "kube-system",
+			Name:      "coredns-1",
+			Status:    "StaleStatusShouldBeDropped",
+		},
+	})
+	if app.QuickPane().Detail() != nil {
+		t.Fatalf("expected stale quick-inspect DetailLoadedMsg to be dropped by TaskManager reqID check")
+	}
+
+	// Verify narrow terminal dimensions render cleanly without panic or CJK
+	for _, sz := range [][2]int{{40, 12}, {80, 24}, {30, 10}} {
+		app.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		out := app.View()
+		assertNoCJK(t, out)
+		if len(out) == 0 {
+			t.Fatalf("expected non-empty output for size %dx%d", sz[0], sz[1])
+		}
 	}
 }

@@ -1,0 +1,955 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"k666s/internal/diag"
+	"k666s/internal/format"
+	"k666s/internal/ir"
+	"k666s/internal/k8s"
+	"k666s/internal/tui/appctx"
+	"k666s/internal/tui/focus"
+	"k666s/internal/tui/pages"
+)
+
+func isSnapshotBackedKind(kind k8s.ResourceKind) bool {
+	switch kind {
+	case k8s.KindPods, k8s.KindDeployments, k8s.KindStatefulSets, k8s.KindDaemonSets,
+		k8s.KindServices, k8s.KindEndpoints, k8s.KindNodes, k8s.KindEvents,
+		k8s.KindServiceAccounts, k8s.KindRoles, k8s.KindClusterRoles,
+		k8s.KindRoleBindings, k8s.KindClusterRoleBindings:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
+	switch msg := msg.(type) {
+	case appctx.TickMsg:
+		cmds := []tea.Cmd{a.tickCmd()}
+		if a.isRootView() && !a.modal.IsOpen() && !a.table.CapturingInput() {
+			if a.activeKind != k8s.KindIR {
+				cmds = append(cmds, a.fetchSnapshotCmd())
+				if a.activeKind != k8s.KindOverview && a.activeKind != k8s.KindHealth && !isSnapshotBackedKind(a.activeKind) {
+					cmds = append(cmds, a.fetchListCmd(a.activeKind))
+				}
+			}
+		}
+		return tea.Batch(cmds...)
+
+	case appctx.SnapshotLoadedMsg:
+		if a.ctx.StaleScope(msg.Seq) {
+			return nil
+		}
+		a.ctx.Loading = false
+		if msg.Err != nil {
+			a.setToast("Cluster sync failed: "+msg.Err.Error(), true)
+			return nil
+		}
+		a.ctx.Snapshot = msg.Snap
+		a.ctx.Report = msg.Report
+		if msg.Snap != nil {
+			a.ctx.Warnings = msg.Snap.Warnings
+		}
+		a.health.SetReport(msg.Report)
+		if a.isRootView() && isSnapshotBackedKind(a.activeKind) {
+			if list, ok := k8s.BuildListFromSnapshot(msg.Snap, a.activeKind, a.ctx.Namespace); ok {
+				a.table.SetData(list)
+			}
+		}
+		a.ctx.LastRefresh = time.Now()
+		return nil
+
+	case appctx.ListLoadedMsg:
+		if a.ctx.StaleScope(msg.Seq) {
+			return nil
+		}
+		a.ctx.Loading = false
+		if msg.Err != nil {
+			a.setToast("List load failed: "+msg.Err.Error(), true)
+			return nil
+		}
+		if msg.Kind == a.activeKind {
+			a.table.SetData(msg.List)
+			a.ctx.LastRefresh = time.Now()
+		}
+		return nil
+
+	case appctx.NamespacesLoadedMsg:
+		if a.ctx.StaleScope(msg.Seq) {
+			return nil
+		}
+		if msg.Err == nil {
+			a.ctx.Namespaces = msg.Names
+		}
+		return nil
+
+	case appctx.ContextSwitchedMsg:
+		a.ctx.Loading = false
+		if msg.Err != nil {
+			a.setToast("Switch context failed: "+msg.Err.Error(), true)
+			return nil
+		}
+		a.tasks.CancelAll()
+		a.ctx.BumpScope()
+		a.ctx.Snapshot = nil
+		a.ctx.Report = nil
+		a.ctx.Warnings = nil
+		a.table.ClearList()
+		a.ir.ClearReport()
+		if msg.JumpRef != nil {
+			if msg.JumpRef.Namespace != "" {
+				a.ctx.Namespace = msg.JumpRef.Namespace
+			} else {
+				a.ctx.Namespace = "all"
+			}
+			a.setToast("Switched context -> "+msg.ContextName, false)
+			return tea.Batch(a.jumpToRelation(msg.JumpRef), a.fetchSnapshotCmd(), a.fetchNamespacesCmd())
+		}
+		a.ctx.Namespace = "all"
+		a.setToast("Switched context -> "+msg.ContextName, false)
+		a.ctx.Loading = true
+		if a.activeKind == k8s.KindIR {
+			return tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd(), a.fetchNamespacesCmd())
+		}
+		cmds := []tea.Cmd{a.fetchSnapshotCmd(), a.fetchNamespacesCmd()}
+		if !isSnapshotBackedKind(a.activeKind) {
+			cmds = append(cmds, a.fetchListCmd(a.activeKind))
+		}
+		return tea.Batch(cmds...)
+
+	case appctx.DetailLoadedMsg:
+		if msg.QuickInspect {
+			if !a.tasks.IsCurrent("quick-inspect", msg.ReqID) {
+				return nil
+			}
+			if msg.Err != nil {
+				if a.quick.IsOpen() {
+					a.quick.SetLoadError()
+				}
+				a.setToast("Detail load failed: "+msg.Err.Error(), true)
+				return nil
+			}
+			if msg.Detail != nil && a.quick.MatchesTarget(msg.Detail.Kind, msg.Detail.Namespace, msg.Detail.Name) {
+				a.quick.SetDetail(msg.Detail)
+			}
+			return nil
+		}
+		if !a.tasks.IsCurrent("detail", msg.ReqID) {
+			return nil
+		}
+		a.ctx.Loading = false
+		if msg.Err != nil {
+			a.setToast("Detail load failed: "+msg.Err.Error(), true)
+			return nil
+		}
+		if msg.ToYAML {
+			a.yaml.SetObject(msg.Detail.Kind, msg.Detail.Namespace, msg.Detail.Name, msg.Detail.RawObject)
+			a.yaml.Resize(a.ctx.Width, a.ctx.Height-3)
+			return a.router.Push(a.yaml, a.ctx)
+		}
+		a.detail.SetDetail(msg.Detail, a.findingsList())
+		return a.router.Push(a.detail, a.ctx)
+
+	case appctx.ContainersLoadedMsg:
+		if msg.Err != nil {
+			a.setToast("Failed to list containers: "+msg.Err.Error(), true)
+			return nil
+		}
+		if msg.ForExec {
+			if len(msg.Containers) == 0 {
+				a.setToast("No containers found in pod", true)
+				return nil
+			}
+			if len(msg.Containers) == 1 {
+				return a.launchExecCmd(msg.Namespace, msg.Name, msg.Containers[0])
+			}
+			a.modal.OpenSelectContainer(msg.Kind, msg.Namespace, msg.Name, msg.Containers, true)
+			a.focus.Push(focus.AreaModal)
+			return nil
+		}
+		a.logs.Open(msg.Kind, msg.Namespace, msg.Name, msg.Containers)
+		a.logs.SetStreamTarget(msg.Cluster, msg.Client)
+		a.logs.Resize(a.ctx.Width, a.ctx.Height-3)
+		a.router.Push(a.logs, a.ctx)
+		return a.startLogStreamCmd()
+
+	case appctx.LogLineMsg:
+		if msg.StreamID != a.logs.StreamID() || msg.Closed {
+			return nil
+		}
+		a.logs.AppendLine(msg.Line)
+		if ch := a.logs.StreamChan(); ch != nil {
+			return waitLogBatchCmd(msg.StreamID, ch)
+		}
+		return nil
+
+	case appctx.LogBatchMsg:
+		if msg.StreamID != a.logs.StreamID() {
+			return nil
+		}
+		if len(msg.Lines) > 0 {
+			a.logs.AppendLines(msg.Lines)
+		}
+		if msg.Closed {
+			return nil
+		}
+		if ch := a.logs.StreamChan(); ch != nil {
+			return waitLogBatchCmd(msg.StreamID, ch)
+		}
+		return nil
+
+	case appctx.ActionResultMsg:
+		if msg.Err != nil {
+			a.setToast(msg.Err.Error(), true)
+			return nil
+		}
+		a.setToast(msg.Msg, false)
+		if a.activeKind == k8s.KindIR {
+			return tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd())
+		}
+		return tea.Batch(a.fetchSnapshotCmd(), a.fetchListCmd(a.activeKind))
+
+	case appctx.ExecFinishedMsg:
+		if msg.Err != nil {
+			a.setToast("Exec exited: "+msg.Err.Error(), true)
+		} else {
+			a.setToast("Returned from container shell", false)
+		}
+		return nil
+
+	case appctx.TokenIssuedMsg:
+		if msg.Err != nil {
+			a.setToast(msg.Err.Error(), true)
+			return nil
+		}
+		a.modal.OpenTokenResult(msg.Res)
+		a.focus.Push(focus.AreaModal)
+		return nil
+
+	case appctx.CanIResultMsg:
+		if msg.Err != nil {
+			a.modal.SetInputError(msg.Err.Error())
+			return nil
+		}
+		a.modal.SetCanIResult(msg.Res)
+		return nil
+
+	case appctx.IRScanLoadedMsg:
+		if a.ctx.StaleScope(msg.Seq) {
+			return nil
+		}
+		a.ctx.Loading = false
+		a.ir.SetScanning(false)
+		if msg.Err != nil {
+			a.setToast("IR scan failed: "+msg.Err.Error(), true)
+			return nil
+		}
+		a.ir.SetReport(msg.Report)
+		a.ctx.LastRefresh = time.Now()
+		return nil
+
+	case appctx.IRHuntFinishedMsg:
+		a.ir.SetHunting(false)
+		if msg.Err != nil {
+			a.setToast("Live Hunt failed: "+msg.Err.Error(), true)
+			return nil
+		}
+		a.ir.AttachRuntime(msg.Results, msg.Summary)
+		alerts := 0
+		for _, r := range msg.Results {
+			alerts += len(r.Alerts)
+		}
+		a.setToast(fmt.Sprintf("Live Hunt done: %d target(s), %d alert(s)", len(msg.Results), alerts), alerts > 0)
+		return nil
+
+	case appctx.EditorFinishedMsg:
+		defer os.Remove(msg.TempFile)
+		if msg.Err != nil {
+			a.setToast("Editor error: "+msg.Err.Error(), true)
+			return nil
+		}
+		editedBytes, err := os.ReadFile(msg.TempFile)
+		if err != nil {
+			a.setToast("Failed to read edited file: "+err.Error(), true)
+			return nil
+		}
+		edited := strings.TrimSpace(string(editedBytes))
+		if edited == "" || edited == strings.TrimSpace(msg.OrigYAML) {
+			a.setToast("No changes detected; skipped update", false)
+			return nil
+		}
+		return a.tasks.Run("apply-yaml", 12*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+			if err := a.ctx.Client.ApplyYAML(ctx, msg.Kind, msg.Namespace, msg.Name, edited); err != nil {
+				return appctx.ActionResultMsg{Err: err}
+			}
+			return appctx.ActionResultMsg{Msg: fmt.Sprintf("Updated %s/%s", msg.Kind, msg.Name)}
+		})
+
+	// ---- Child UI Intents ----
+
+	case appctx.ToastMsg:
+		a.setToast(msg.Text, msg.IsErr)
+		return nil
+
+	case appctx.CloseModalMsg:
+		a.focus.Remove(focus.AreaModal)
+		return nil
+
+	case appctx.FocusSidebarMsg:
+		if !a.sidebar.Collapsed() {
+			a.focus.SetBase(focus.AreaSidebar)
+		}
+		return nil
+
+	case appctx.FocusMainMsg:
+		a.focus.SetBase(focus.AreaMain)
+		return nil
+
+	case appctx.NavigateKindMsg:
+		return a.switchKind(msg.Kind)
+
+	case appctx.PopPageMsg:
+		return a.popSubPage()
+
+	case appctx.ToggleQuickPaneMsg:
+		return a.toggleQuickPane()
+
+	case appctx.CloseQuickPaneMsg:
+		if a.quick.IsOpen() {
+			a.quick.Close()
+			a.tasks.Cancel("quick-inspect")
+			if a.focus.Base() == focus.AreaQuick {
+				a.focus.SetBase(focus.AreaMain)
+			}
+		}
+		return nil
+
+	case appctx.SyncQuickPaneMsg:
+		return a.syncQuickPaneCmd()
+
+	case appctx.OpenDetailMsg:
+		if msg.Detail != nil {
+			a.detail.SetDetail(msg.Detail, a.findingsList())
+			return a.router.Push(a.detail, a.ctx)
+		}
+		a.ctx.Loading = true
+		return a.fetchDetailOptsCmd(msg.Kind, msg.Namespace, msg.Name, false, false)
+
+	case appctx.OpenYAMLMsg:
+		if msg.RawObj != nil {
+			a.yaml.SetObject(msg.Kind, msg.Namespace, msg.Name, msg.RawObj)
+			a.yaml.Resize(a.ctx.Width, a.ctx.Height-3)
+			return a.router.Push(a.yaml, a.ctx)
+		}
+		a.ctx.Loading = true
+		return a.fetchDetailOptsCmd(msg.Kind, msg.Namespace, msg.Name, true, false)
+
+	case appctx.OpenLogsMsg:
+		return a.fetchContainersForClusterCmd(msg.Cluster, msg.Kind, msg.Namespace, msg.Name, false)
+
+	case appctx.OpenExecMsg:
+		return a.fetchContainersForClusterCmd("", msg.Kind, msg.Namespace, msg.Name, true)
+
+	case appctx.JumpRelationMsg:
+		if msg.Ref == nil {
+			return nil
+		}
+		if a.ctx.Client != nil && msg.Cluster != "" && msg.Cluster != a.ctx.Client.CurrentContext() {
+			a.ctx.Loading = true
+			a.setToast("Switching context to "+msg.Cluster+"...", false)
+			return a.switchContextCmd(msg.Cluster, msg.Ref)
+		}
+		return a.jumpToRelation(msg.Ref)
+
+	case appctx.OpenConfirmModalMsg:
+		a.modal.OpenConfirm(msg.Title, msg.Action)
+		a.focus.Push(focus.AreaModal)
+		return nil
+
+	case appctx.ExecuteConfirmActionMsg:
+		return a.executeConfirmedAction(msg.Action)
+
+	case appctx.OpenScaleModalMsg:
+		a.modal.OpenScale(msg.Kind, msg.Namespace, msg.Name, msg.CurrentReplicas)
+		a.focus.Push(focus.AreaModal)
+		return nil
+
+	case appctx.ScaleWorkloadMsg:
+		if a.ctx.Client == nil {
+			return nil
+		}
+		return a.tasks.Run("scale", 10*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+			if err := a.ctx.Client.Scale(ctx, msg.Kind, msg.Namespace, msg.Name, msg.Replicas); err != nil {
+				return appctx.ActionResultMsg{Err: err}
+			}
+			return appctx.ActionResultMsg{Msg: fmt.Sprintf("Scaled %s/%s to %d replicas", msg.Namespace, msg.Name, msg.Replicas)}
+		})
+
+	case appctx.OpenCreateSAModalMsg:
+		a.modal.OpenCreateSA(msg.DefaultNS)
+		a.focus.Push(focus.AreaModal)
+		return nil
+
+	case appctx.CreateSAMsg:
+		if a.ctx.Client == nil {
+			return nil
+		}
+		return a.tasks.Run("create-sa", 10*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+			if err := a.ctx.Client.CreateServiceAccount(ctx, msg.Namespace, msg.Name); err != nil {
+				return appctx.ActionResultMsg{Err: err}
+			}
+			return appctx.ActionResultMsg{Msg: fmt.Sprintf("Created ServiceAccount %s/%s", msg.Namespace, msg.Name)}
+		})
+
+	case appctx.OpenBindSAModalMsg:
+		a.modal.OpenBindSA(msg.SANamespace, msg.SAName)
+		a.focus.Push(focus.AreaModal)
+		return nil
+
+	case appctx.BindSAMsg:
+		if a.ctx.Client == nil {
+			return nil
+		}
+		return a.tasks.Run("bind-sa", 10*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+			created, err := a.ctx.Client.BindServiceAccount(ctx, msg.SANamespace, msg.SAName, msg.RoleKind, msg.RoleName, msg.ScopeNS)
+			if err != nil {
+				return appctx.ActionResultMsg{Err: err}
+			}
+			return appctx.ActionResultMsg{Msg: fmt.Sprintf("Bound %s -> %s/%s", created, msg.SANamespace, msg.SAName)}
+		})
+
+	case appctx.OpenCanIModalMsg:
+		a.modal.OpenCanI(msg.SANamespace, msg.SAName, msg.DefaultNS)
+		a.focus.Push(focus.AreaModal)
+		return nil
+
+	case appctx.RunCanIMsg:
+		if a.ctx.Client == nil {
+			return nil
+		}
+		return a.tasks.Run("cani", 8*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+			res, err := a.ctx.Client.CheckPermission(ctx, msg.SANamespace, msg.SAName, msg.TargetNS, msg.Verb, msg.Resource, "")
+			return appctx.CanIResultMsg{Res: res, Err: err}
+		})
+
+	case appctx.IssueSATokenMsg:
+		return a.issueSATokenCmd(msg.Namespace, msg.Name)
+
+	case appctx.ExportSATokenMsg:
+		if a.ctx.Client != nil && msg.Result != nil {
+			fname, err := a.ctx.Client.ExportSAKubeconfig(msg.Result)
+			if err != nil {
+				a.modal.SetInputError("Export failed: " + err.Error())
+				return nil
+			}
+			a.modal.Close()
+			a.focus.Remove(focus.AreaModal)
+			a.setToast("Exported kubeconfig -> ./"+fname, false)
+		}
+		return nil
+
+	case appctx.OpenIRHuntModalMsg:
+		a.modal.OpenIRHunt(msg.DefaultProbeImage)
+		a.focus.Push(focus.AreaModal)
+		return nil
+
+	case appctx.RunIRHuntMsg:
+		a.ir.SetActiveTab(pages.IRTabLiveHunt)
+		a.setToast("Starting concurrent Live Runtime Hunt...", false)
+		return a.runIRHuntCmd(msg.Mode, msg.IOCRaw, msg.ProbeImage)
+
+	case appctx.OpenIRClustersModalMsg:
+		if a.ctx.Client != nil {
+			active := a.ir.SelectedContexts()
+			if len(active) == 0 {
+				active = []string{a.ctx.Client.CurrentContext()}
+			}
+			a.modal.OpenIRClusters(a.ctx.Client.Contexts(), active)
+		} else {
+			a.modal.OpenIRClusters([]string{"offline"}, []string{"offline"})
+		}
+		a.focus.Push(focus.AreaModal)
+		return nil
+
+	case appctx.IRClustersSelectedMsg:
+		a.ir.SetSelectedContexts(msg.Contexts)
+		if len(msg.Contexts) > 0 {
+			a.setToast(fmt.Sprintf("IR cluster scope -> %d cluster(s)", len(msg.Contexts)), false)
+		} else {
+			a.setToast("IR cluster scope -> current context", false)
+		}
+		return a.fetchIRScanCmd()
+
+	case appctx.IRWindowCycledMsg:
+		a.setToast("IR timeline window -> "+msg.Label, false)
+		return a.fetchIRScanCmd()
+
+	case appctx.CollectEvidenceMsg:
+		if a.ctx.Client == nil {
+			a.setToast("Offline mode: cannot collect evidence", true)
+			return nil
+		}
+		a.setToast(fmt.Sprintf("Collecting evidence bundle for %s/%s...", msg.Namespace, msg.PodName), false)
+		return a.tasks.Run("ir-evidence", 20*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+			targetClient, cerr := a.resolveClusterClient(msg.Cluster)
+			if cerr != nil {
+				return appctx.ActionResultMsg{Err: cerr}
+			}
+			man, err := ir.CollectPodEvidence(ctx, targetClient, msg.Namespace, msg.PodName, "ir-evidence")
+			if err != nil {
+				return appctx.ActionResultMsg{Err: err}
+			}
+			return appctx.ActionResultMsg{Msg: fmt.Sprintf("Evidence saved (%d files + SHA256SUMS) -> %s", len(man.Files), man.BundleDir)}
+		})
+
+	case appctx.LaunchEditorMsg:
+		return a.launchEditorCmd(msg.Kind, msg.Namespace, msg.Name, msg.YAMLContent, msg.FallbackObj)
+
+	case appctx.SwitchNamespaceMsg:
+		a.tasks.CancelAll()
+		a.ctx.BumpScope()
+		a.ctx.Namespace = msg.Namespace
+		a.ctx.Snapshot = nil
+		a.setToast("Switched namespace -> "+msg.Namespace, false)
+		a.ctx.Loading = true
+		if a.activeKind == k8s.KindIR {
+			return tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd())
+		}
+		cmds := []tea.Cmd{a.fetchSnapshotCmd()}
+		if !isSnapshotBackedKind(a.activeKind) {
+			cmds = append(cmds, a.fetchListCmd(a.activeKind))
+		}
+		return tea.Batch(cmds...)
+
+	case appctx.SwitchContextMsg:
+		if a.ctx.Client == nil {
+			return nil
+		}
+		a.ctx.Loading = true
+		a.setToast("Switching context -> "+msg.ContextName+"...", false)
+		return a.switchContextCmd(msg.ContextName, msg.JumpRef)
+
+	case appctx.LaunchExecContainerMsg:
+		return a.launchExecCmd(msg.Namespace, msg.PodName, msg.Container)
+
+	case appctx.RestartLogStreamMsg:
+		return a.startLogStreamCmd()
+	}
+	return nil
+}
+
+// ---- Async Task Commands ----
+
+func (a *App) tickCmd() tea.Cmd {
+	return tea.Tick(a.refreshInterval, func(t time.Time) tea.Msg {
+		return appctx.TickMsg(t)
+	})
+}
+
+func (a *App) fetchSnapshotCmd() tea.Cmd {
+	if a.ctx.Client == nil {
+		return nil
+	}
+	ns := a.ctx.Namespace
+	seq := a.ctx.ScopeGen
+	return a.tasks.Run("snapshot", 10*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		snap, err := a.ctx.Client.FetchSnapshot(ctx, ns)
+		if err != nil {
+			return appctx.SnapshotLoadedMsg{Seq: seq, Err: err}
+		}
+		rep := diag.Analyze(snap)
+		return appctx.SnapshotLoadedMsg{Seq: seq, Snap: snap, Report: rep}
+	})
+}
+
+func (a *App) fetchListCmd(kind k8s.ResourceKind) tea.Cmd {
+	if a.ctx.Client == nil || kind == k8s.KindOverview || kind == k8s.KindHealth || kind == k8s.KindIR {
+		return nil
+	}
+	ns := a.ctx.Namespace
+	seq := a.ctx.ScopeGen
+	return a.tasks.Run("list", 10*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		list, err := a.ctx.Client.ListResource(ctx, kind, ns)
+		return appctx.ListLoadedMsg{Seq: seq, Kind: kind, List: list, Err: err}
+	})
+}
+
+func (a *App) fetchNamespacesCmd() tea.Cmd {
+	if a.ctx.Client == nil {
+		return nil
+	}
+	seq := a.ctx.ScopeGen
+	return a.tasks.Run("namespaces", 8*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		names, err := a.ctx.Client.ListNamespaceNames(ctx)
+		return appctx.NamespacesLoadedMsg{Seq: seq, Names: names, Err: err}
+	})
+}
+
+func (a *App) switchContextCmd(ctxName string, jumpRef *k8s.ResourceRef) tea.Cmd {
+	if a.ctx.Client == nil {
+		return nil
+	}
+	return a.tasks.Run("switch-ctx", 15*time.Second, func(_ context.Context, _ uint64) tea.Msg {
+		err := a.ctx.Client.SwitchContext(ctxName)
+		return appctx.ContextSwitchedMsg{ContextName: ctxName, JumpRef: jumpRef, Err: err}
+	})
+}
+
+func (a *App) fetchDetailOptsCmd(kind k8s.ResourceKind, ns, name string, toYAML, quickInspect bool) tea.Cmd {
+	if a.ctx.Client == nil {
+		return nil
+	}
+	taskKey := "detail"
+	if quickInspect {
+		taskKey = "quick-inspect"
+	}
+	return a.tasks.Run(taskKey, 10*time.Second, func(ctx context.Context, reqID uint64) tea.Msg {
+		d, err := a.ctx.Client.GetDetail(ctx, kind, ns, name)
+		return appctx.DetailLoadedMsg{ReqID: reqID, Detail: d, ToYAML: toYAML, QuickInspect: quickInspect, Err: err}
+	})
+}
+
+func (a *App) toggleQuickPane() tea.Cmd {
+	if a.quick.IsOpen() {
+		a.quick.Close()
+		a.tasks.Cancel("quick-inspect")
+		if a.focus.Base() == focus.AreaQuick {
+			a.focus.SetBase(focus.AreaMain)
+		}
+		return nil
+	}
+	if a.activeKind == k8s.KindHealth {
+		f := a.health.Selected()
+		if f == nil {
+			return nil
+		}
+		a.quick.OpenFor(f.Kind, f.Namespace, f.Name)
+		return a.fetchDetailOptsCmd(f.Kind, f.Namespace, f.Name, false, true)
+	}
+	sel := a.table.Selected()
+	if sel == nil {
+		return nil
+	}
+	a.quick.OpenFor(sel.Kind, sel.Namespace, sel.Name)
+	return a.fetchDetailOptsCmd(sel.Kind, sel.Namespace, sel.Name, false, true)
+}
+
+func (a *App) syncQuickPaneCmd() tea.Cmd {
+	if !a.quick.IsOpen() {
+		return nil
+	}
+	if a.activeKind == k8s.KindHealth {
+		f := a.health.Selected()
+		if f == nil || a.quick.MatchesTarget(f.Kind, f.Namespace, f.Name) {
+			return nil
+		}
+		a.quick.OpenFor(f.Kind, f.Namespace, f.Name)
+		return a.fetchDetailOptsCmd(f.Kind, f.Namespace, f.Name, false, true)
+	}
+	sel := a.table.Selected()
+	if sel == nil || a.quick.MatchesTarget(sel.Kind, sel.Namespace, sel.Name) {
+		return nil
+	}
+	a.quick.OpenFor(sel.Kind, sel.Namespace, sel.Name)
+	return a.fetchDetailOptsCmd(sel.Kind, sel.Namespace, sel.Name, false, true)
+}
+
+func (a *App) fetchContainersForClusterCmd(cluster string, kind k8s.ResourceKind, ns, name string, forExec bool) tea.Cmd {
+	if a.ctx.Client == nil {
+		return nil
+	}
+	return a.tasks.Run("containers", 8*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		targetClient, err := a.resolveClusterClient(cluster)
+		if err != nil {
+			return appctx.ContainersLoadedMsg{Err: err}
+		}
+		if kind != k8s.KindPods {
+			return appctx.ContainersLoadedMsg{Cluster: cluster, Client: targetClient, Kind: kind, Namespace: ns, Name: name, ForExec: forExec}
+		}
+		conts, inits, err := targetClient.GetPodContainers(ctx, ns, name)
+		if err != nil {
+			return appctx.ContainersLoadedMsg{Err: err}
+		}
+		all := append(conts, inits...)
+		return appctx.ContainersLoadedMsg{Cluster: cluster, Client: targetClient, Kind: kind, Namespace: ns, Name: name, Containers: all, ForExec: forExec}
+	})
+}
+
+func (a *App) startLogStreamCmd() tea.Cmd {
+	cl := a.logs.StreamClient()
+	if cl == nil {
+		cl = a.ctx.Client
+	}
+	if cl == nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan k8s.LogLine, 512)
+	sid := a.logs.AttachStream(cancel, ch)
+	opts := a.logs.LogOptions()
+	go func() {
+		_ = cl.StreamLogs(ctx, opts, ch)
+	}()
+	return waitLogBatchCmd(sid, ch)
+}
+
+func waitLogBatchCmd(streamID int, ch <-chan k8s.LogLine) tea.Cmd {
+	return func() tea.Msg {
+		first, ok := <-ch
+		if !ok {
+			return appctx.LogBatchMsg{StreamID: streamID, Closed: true}
+		}
+		batch := make([]k8s.LogLine, 1, 64)
+		batch[0] = first
+		timer := time.NewTimer(25 * time.Millisecond)
+		defer timer.Stop()
+		for len(batch) < 128 {
+			select {
+			case line, ok := <-ch:
+				if !ok {
+					return appctx.LogBatchMsg{StreamID: streamID, Lines: batch, Closed: true}
+				}
+				batch = append(batch, line)
+			case <-timer.C:
+				return appctx.LogBatchMsg{StreamID: streamID, Lines: batch}
+			}
+		}
+		return appctx.LogBatchMsg{StreamID: streamID, Lines: batch}
+	}
+}
+
+func (a *App) buildIRMultiClient(selectedCtxs []string) *k8s.MultiClient {
+	if a.ctx.Client == nil {
+		return nil
+	}
+	if len(selectedCtxs) == 0 || (len(selectedCtxs) == 1 && selectedCtxs[0] == a.ctx.Client.CurrentContext()) {
+		return k8s.NewMultiClientFromSingle(a.ctx.Client, nil)
+	}
+	mc, err := k8s.NewMultiClient(a.ctx.Client.KubeconfigPath(), selectedCtxs, false, a.ctx.Client.ReadOnly())
+	if err != nil && mc == nil {
+		return k8s.NewMultiClientFromSingle(a.ctx.Client, nil)
+	}
+	return mc
+}
+
+func (a *App) resolveClusterClient(cluster string) (*k8s.Client, error) {
+	if a.ctx.Client == nil {
+		return nil, fmt.Errorf("offline mode: no kubernetes client")
+	}
+	if cluster == "" || cluster == a.ctx.Client.CurrentContext() {
+		return a.ctx.Client, nil
+	}
+	return k8s.NewClient(a.ctx.Client.KubeconfigPath(), cluster, a.ctx.Client.ReadOnly())
+}
+
+func (a *App) fetchIRScanCmd() tea.Cmd {
+	if a.ctx.Client == nil {
+		return nil
+	}
+	a.ir.SetScanning(true)
+	ns := a.ctx.Namespace
+	win := a.ir.WindowDuration()
+	seq := a.ctx.ScopeGen
+	ctxs := append([]string(nil), a.ir.SelectedContexts()...)
+	return a.tasks.Run("ir-scan", 20*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		mc := a.buildIRMultiClient(ctxs)
+		rep := ir.ScanMultiCluster(ctx, mc, ns, win)
+		return appctx.IRScanLoadedMsg{Seq: seq, Report: rep}
+	})
+}
+
+func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string) tea.Cmd {
+	if a.ctx.Client == nil {
+		return nil
+	}
+	a.ir.SetHunting(true)
+	ns := a.ctx.Namespace
+	suspSet := ir.SuspiciousPodSet(a.ir.Report())
+	ioc := parseIOCInput(iocRaw)
+	ctxs := append([]string(nil), a.ir.SelectedContexts()...)
+	probeImg = strings.TrimSpace(probeImg)
+	if probeImg == "" {
+		probeImg = "busybox:1.36"
+	}
+	return a.tasks.Run("ir-hunt", 60*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		mc := a.buildIRMultiClient(ctxs)
+		switch mode {
+		case 2:
+			results := ir.HuntNodesDeep(ctx, mc, ir.NodeHuntOptions{
+				ProbeImage:     probeImg,
+				IOC:            ioc,
+				Concurrency:    4,
+				PerNodeTimeout: 30 * time.Second,
+			})
+			return appctx.IRHuntFinishedMsg{Results: results, Summary: "Deep Node Host Probe (" + probeImg + ")"}
+		case 1:
+			if len(suspSet) == 0 {
+				return appctx.IRHuntFinishedMsg{Err: fmt.Errorf("no flagged suspicious pods in current scan; run Mode 1 (All Pods) instead")}
+			}
+			results := ir.HuntPods(ctx, mc, ir.PodHuntOptions{
+				Namespace:      ns,
+				SuspiciousOnly: true,
+				SuspiciousSet:  suspSet,
+				IOC:            ioc,
+				Concurrency:    12,
+				PerPodTimeout:  6 * time.Second,
+			})
+			return appctx.IRHuntFinishedMsg{Results: results, Summary: "Suspicious Pods Sweep"}
+		default:
+			results := ir.HuntPods(ctx, mc, ir.PodHuntOptions{
+				Namespace:     ns,
+				IOC:           ioc,
+				Concurrency:   12,
+				PerPodTimeout: 6 * time.Second,
+			})
+			return appctx.IRHuntFinishedMsg{Results: results, Summary: "All Pods Sweep"}
+		}
+	})
+}
+
+func (a *App) executeConfirmedAction(act appctx.ConfirmAction) tea.Cmd {
+	if a.ctx.Client == nil {
+		return nil
+	}
+	return a.tasks.Run("action", 12*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		switch act.ActionType {
+		case "delete":
+			if err := a.ctx.Client.Delete(ctx, act.Kind, act.Namespace, act.Name, false); err != nil {
+				return appctx.ActionResultMsg{Err: err}
+			}
+			return appctx.ActionResultMsg{Msg: fmt.Sprintf("Deleted %s %s", act.Kind, act.Name)}
+		case "restart":
+			if err := a.ctx.Client.RolloutRestart(ctx, act.Kind, act.Namespace, act.Name); err != nil {
+				return appctx.ActionResultMsg{Err: err}
+			}
+			return appctx.ActionResultMsg{Msg: fmt.Sprintf("Triggered rollout restart for %s/%s", act.Namespace, act.Name)}
+		case "cordon":
+			if err := a.ctx.Client.SetNodeUnschedulable(ctx, act.Name, true); err != nil {
+				return appctx.ActionResultMsg{Err: err}
+			}
+			return appctx.ActionResultMsg{Msg: fmt.Sprintf("Cordoned node %s", act.Name)}
+		case "uncordon":
+			if err := a.ctx.Client.SetNodeUnschedulable(ctx, act.Name, false); err != nil {
+				return appctx.ActionResultMsg{Err: err}
+			}
+			return appctx.ActionResultMsg{Msg: fmt.Sprintf("Uncordoned node %s", act.Name)}
+		case "quarantine":
+			targetClient, cerr := a.resolveClusterClient(act.Cluster)
+			if cerr != nil {
+				return appctx.ActionResultMsg{Err: cerr}
+			}
+			res, err := targetClient.QuarantinePod(ctx, act.Namespace, act.Name)
+			if err != nil {
+				return appctx.ActionResultMsg{Err: err}
+			}
+			msg := fmt.Sprintf("Quarantined %s/%s (NetworkPolicy/%s)", res.Namespace, res.PodName, res.PolicyName)
+			if act.Cluster != "" {
+				msg = "[" + act.Cluster + "] " + msg
+			}
+			if res.CNIWarning != "" {
+				msg += " | WARN: " + res.CNIWarning
+			}
+			return appctx.ActionResultMsg{Msg: msg}
+		case "unquarantine":
+			targetClient, cerr := a.resolveClusterClient(act.Cluster)
+			if cerr != nil {
+				return appctx.ActionResultMsg{Err: cerr}
+			}
+			if err := targetClient.UnquarantinePod(ctx, act.Namespace, act.Name); err != nil {
+				return appctx.ActionResultMsg{Err: err}
+			}
+			msg := fmt.Sprintf("Unquarantined %s/%s", act.Namespace, act.Name)
+			if act.Cluster != "" {
+				msg = "[" + act.Cluster + "] " + msg
+			}
+			return appctx.ActionResultMsg{Msg: msg}
+		default:
+			return appctx.ActionResultMsg{Err: fmt.Errorf("unknown action: %s", act.ActionType)}
+		}
+	})
+}
+
+func (a *App) issueSATokenCmd(ns, name string) tea.Cmd {
+	if a.ctx.Client == nil {
+		return nil
+	}
+	a.setToast(fmt.Sprintf("Issuing short-lived token for %s/%s...", ns, name), false)
+	return a.tasks.Run("sa-token", 10*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		res, err := a.ctx.Client.CreateServiceAccountToken(ctx, ns, name, 86400)
+		return appctx.TokenIssuedMsg{Res: res, Err: err}
+	})
+}
+
+func (a *App) launchExecCmd(ns, podName, container string) tea.Cmd {
+	if a.ctx.Client == nil {
+		return nil
+	}
+	cmd := a.ctx.Client.NewPodExecCommand(ns, podName, container)
+	return tea.Exec(cmd, func(err error) tea.Msg {
+		return appctx.ExecFinishedMsg{Err: err}
+	})
+}
+
+func (a *App) launchEditorCmd(kind k8s.ResourceKind, ns, name, yamlContent string, fallbackObj any) tea.Cmd {
+	editorParts := parseEditorCommand(os.Getenv("EDITOR"))
+	if yamlContent == "" && fallbackObj != nil {
+		yamlContent, _ = format.RenderObjectYAML(fallbackObj, true)
+	}
+	tmpPath, orig, err := a.openEditorTemp(kind, ns, name, yamlContent, fallbackObj)
+	if err != nil {
+		a.setToast("Failed to create temp file: "+err.Error(), true)
+		return nil
+	}
+	args := append(editorParts[1:], tmpPath)
+	c := exec.Command(editorParts[0], args...)
+	return tea.ExecProcess(c, func(err error) tea.Msg {
+		return appctx.EditorFinishedMsg{
+			Kind:      kind,
+			Namespace: ns,
+			Name:      name,
+			TempFile:  tmpPath,
+			OrigYAML:  orig,
+			Err:       err,
+		}
+	})
+}
+
+func parseIOCInput(raw string) *ir.IOCQuery {
+	q := &ir.IOCQuery{}
+	for _, tok := range strings.Split(raw, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		if strings.HasPrefix(tok, "/") {
+			q.Paths = append(q.Paths, tok)
+			continue
+		}
+		if port, err := strconv.Atoi(tok); err == nil && port > 0 && port <= 65535 {
+			q.Ports = append(q.Ports, port)
+			continue
+		}
+		if strings.Contains(tok, "/") {
+			if _, _, err := net.ParseCIDR(tok); err == nil {
+				q.IPs = append(q.IPs, tok)
+				continue
+			}
+		}
+		if net.ParseIP(tok) != nil {
+			q.IPs = append(q.IPs, tok)
+			continue
+		}
+		q.Keywords = append(q.Keywords, tok)
+	}
+	return q
+}
