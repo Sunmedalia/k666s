@@ -48,6 +48,7 @@ var navEntries = []navEntry{
 	{title: "Events", kind: k8s.KindEvents, hotkey: "8"},
 
 	{isHeader: true, title: "RBAC & AUTH"},
+	{title: "RBAC Audit", kind: k8s.KindRBACAudit},
 	{title: "ServiceAccounts", kind: k8s.KindServiceAccounts, hotkey: "9"},
 	{title: "Roles", kind: k8s.KindRoles},
 	{title: "ClusterRoles", kind: k8s.KindClusterRoles},
@@ -107,7 +108,7 @@ func (s *sidebarModel) move(delta int) k8s.ResourceKind {
 	return s.currentKind()
 }
 
-func (s *sidebarModel) render(width, height int, focused bool, activeKind k8s.ResourceKind, issueCount, irAlerts int) string {
+func (s *sidebarModel) render(width, height int, focused bool, activeKind k8s.ResourceKind, issueCount, irAlerts, rbacCrit int) string {
 	innerW := width - 2
 	innerH := height - 2
 	if innerW < 10 || innerH < 3 {
@@ -134,6 +135,8 @@ func (s *sidebarModel) render(width, height int, focused bool, activeKind k8s.Re
 			label = fmt.Sprintf("Health (%d)", issueCount)
 		} else if e.kind == k8s.KindIR && irAlerts > 0 {
 			label = fmt.Sprintf("IR Hunt (%d)", irAlerts)
+		} else if e.kind == k8s.KindRBACAudit && rbacCrit > 0 {
+			label = fmt.Sprintf("RBAC Audit (%d)", rbacCrit)
 		}
 		prefix := "  "
 		if e.kind == activeKind {
@@ -154,7 +157,7 @@ func (s *sidebarModel) render(width, height int, focused bool, activeKind k8s.Re
 			lines = append(lines, styleSelectedRow.Render(line))
 		case e.kind == activeKind:
 			lines = append(lines, lipgloss.NewStyle().Foreground(colorPrimary).Bold(true).Render(line))
-		case (e.kind == k8s.KindHealth && issueCount > 0) || (e.kind == k8s.KindIR && irAlerts > 0):
+		case (e.kind == k8s.KindHealth && issueCount > 0) || (e.kind == k8s.KindIR && irAlerts > 0) || (e.kind == k8s.KindRBACAudit && rbacCrit > 0):
 			lines = append(lines, styleErr.Render(line))
 		default:
 			lines = append(lines, styleText.Render(line))

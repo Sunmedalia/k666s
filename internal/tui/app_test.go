@@ -8,9 +8,13 @@ import (
 	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k666s/internal/diag"
 	"k666s/internal/ir"
 	"k666s/internal/k8s"
+	"k666s/internal/rbac"
 )
 
 func samplePodList() *k8s.ResourceList {
@@ -848,4 +852,172 @@ func TestLargeTableBottomJumpAndConfigKeyScrolling(t *testing.T) {
 	if !strings.Contains(cmView, "key-39.yaml") {
 		t.Fatalf("expected wrapped key-39.yaml to scroll into ConfigMap key pane")
 	}
+}
+
+func sampleRBACReportForTUI() *rbac.RBACReport {
+	in := &rbac.RBACInput{
+		ClusterName: "prod-k8s",
+		Namespace:   "all",
+		ServiceAccounts: []corev1.ServiceAccount{
+			{ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "ci-runner"}},
+			{ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "backup-sa"}},
+		},
+		Pods: []corev1.Pod{
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "ci-pod"},
+				Spec:       corev1.PodSpec{ServiceAccountName: "ci-runner"},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "backup-pod"},
+				Spec:       corev1.PodSpec{ServiceAccountName: "backup-sa"},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			},
+		},
+		Roles: []rbacv1.Role{
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "pod-debugger"},
+				Rules: []rbacv1.PolicyRule{
+					{APIGroups: []string{""}, Resources: []string{"pods/exec"}, Verbs: []string{"create"}},
+				},
+			},
+		},
+		ClusterRoles: []rbacv1.ClusterRole{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "secrets-super"},
+				Rules: []rbacv1.PolicyRule{
+					{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: []string{"*"}},
+				},
+			},
+		},
+		RoleBindings: []rbacv1.RoleBinding{
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "ci-ops"},
+				RoleRef:    rbacv1.RoleRef{Kind: "Role", Name: "pod-debugger"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: "prod", Name: "ci-runner"}},
+			},
+		},
+		ClusterRoleBindings: []rbacv1.ClusterRoleBinding{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "backup-super-crb"},
+				RoleRef:    rbacv1.RoleRef{Kind: "ClusterRole", Name: "secrets-super"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: "prod", Name: "backup-sa"}},
+			},
+		},
+	}
+	return rbac.Analyze(in, rbac.AnalyzeOptions{MaxDepth: 6, TopChokePoints: 5})
+}
+
+func TestRBACAuditWorkspaceModalsAndReadOnlyGuard(t *testing.T) {
+	// Read-only mock client so --readonly remediation guard is verified
+	roClient := k8s.NewClientFromInterfaces("prod-k8s", nil, nil, nil, nil, true)
+	app := NewApp(roClient, "all", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+
+	rep := sampleRBACReportForTUI()
+	app.Update(rbacReportLoadedMsg{report: rep})
+
+	// 1. Verify '9' -> ServiceAccounts and 'A' jumps straight to KindRBACAudit
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'9'}})
+	if app.activeKind != k8s.KindServiceAccounts {
+		t.Fatalf("expected KindServiceAccounts after '9', got %s", app.activeKind)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'A'}})
+	if app.activeKind != k8s.KindRBACAudit {
+		t.Fatalf("expected KindRBACAudit after pressing 'A' in RBAC view, got %s", app.activeKind)
+	}
+
+	// 2. Render all 4 RBAC Audit tabs and assert pure-English (assertNoCJK)
+	vPaths := app.View()
+	assertNoCJK(t, vPaths)
+	if !strings.Contains(vPaths, "RBAC Governance & Attack Paths") || !strings.Contains(vPaths, "sink:cluster-admin") || !strings.Contains(vPaths, "RBAC Audit (") {
+		t.Fatalf("RBAC Audit Attack Paths view missing expected elements")
+	}
+
+	// Step hops with f/b
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	if app.rbac.hopCursor != 1 {
+		t.Fatalf("expected 'f' to advance hopCursor to 1, got %d", app.rbac.hopCursor)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	if app.rbac.hopCursor != 0 {
+		t.Fatalf("expected 'b' to move hopCursor back to 0, got %d", app.rbac.hopCursor)
+	}
+
+	// Switch across Choke Points -> Who-Can & Matrix -> Risky Pods & SAs
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.rbac.activeTab != rbacTabChokes {
+		t.Fatalf("expected rbacTabChokes after 'l', got %v", app.rbac.activeTab)
+	}
+	vChokes := app.View()
+	assertNoCJK(t, vChokes)
+	if !strings.Contains(vChokes, "CHOKE POINT TARGET") {
+		t.Errorf("Choke Points tab missing table header")
+	}
+
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.rbac.activeTab != rbacTabMatrix {
+		t.Fatalf("expected rbacTabMatrix after 'l', got %v", app.rbac.activeTab)
+	}
+	assertNoCJK(t, app.View())
+
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.rbac.activeTab != rbacTabRisky {
+		t.Fatalf("expected rbacTabRisky after 'l', got %v", app.rbac.activeTab)
+	}
+	vRisky := app.View()
+	assertNoCJK(t, vRisky)
+	if !strings.Contains(vRisky, "Joint Risk Score Breakdown") {
+		t.Errorf("Risky Pods & SAs tab missing score breakdown")
+	}
+
+	// 3. Open Who-Can modal ('W'), execute in-memory query, verify result + English-only
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'W'}})
+	if app.modal.kind != modalWhoCan {
+		t.Fatalf("expected modalWhoCan after 'W', got %v", app.modal.kind)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	wcView := app.View()
+	assertNoCJK(t, wcView)
+	if len(app.modal.whoCanMatches) == 0 || !strings.Contains(wcView, "SA:prod/backup-sa") {
+		t.Fatalf("Who-Can modal did not return expected SA:prod/backup-sa match")
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// 4. Open Remediation modal ('R') on Choke Points tab and verify --readonly blocks 'a' and 'd'
+	app.rbac.activeTab = rbacTabChokes
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+	if app.modal.kind != modalRemediation || !app.modal.remReadOnly {
+		t.Fatalf("expected modalRemediation in readonly mode, got kind=%v ro=%v", app.modal.kind, app.modal.remReadOnly)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	remView := app.View()
+	assertNoCJK(t, remView)
+	if !strings.Contains(app.modal.inputErr, "read-only") || !strings.Contains(remView, "Apply blocked (--readonly)") {
+		t.Fatalf("expected --readonly to block live apply in remediation modal, err=%q", app.modal.inputErr)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// 5. Verify ServiceAccount detail shows Attack Paths tab & 'G' policy preview modal
+	app.Update(detailLoadedMsg{
+		detail: &k8s.ResourceDetail{
+			Kind:      k8s.KindServiceAccounts,
+			Namespace: "prod",
+			Name:      "ci-runner",
+			Status:    "Active",
+		},
+	})
+	if len(app.detail.attackPaths) == 0 {
+		t.Fatalf("expected SA detail for prod/ci-runner to attach matching attack paths")
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	if app.modal.kind != modalPolicyPreview {
+		t.Fatalf("expected modalPolicyPreview after 'G' in SA detail, got %v", app.modal.kind)
+	}
+	polView := app.View()
+	assertNoCJK(t, polView)
+	if !strings.Contains(polView, "Least-Privilege") || !strings.Contains(polView, "kind: Role") {
+		t.Fatalf("Policy preview modal did not render least-privilege Role YAML")
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 }

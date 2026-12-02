@@ -10,6 +10,7 @@ import (
 	"k666s/internal/diag"
 	"k666s/internal/format"
 	"k666s/internal/k8s"
+	"k666s/internal/rbac"
 )
 
 type detailTabKind int
@@ -18,6 +19,7 @@ const (
 	tabSummary detailTabKind = iota
 	tabConfig
 	tabRules
+	tabAttackPaths
 	tabYAML
 	tabEvents
 	tabRelations
@@ -31,6 +33,9 @@ type detailTabDef struct {
 type detailView struct {
 	detail          *k8s.ResourceDetail
 	findings        []diag.Finding
+	attackPaths     []*rbac.AttackPath
+	subjectScore    *rbac.SubjectRiskScore
+	workloadScore   *rbac.WorkloadRiskScore
 	tabs            []detailTabDef
 	activeTabIdx    int
 	vp              viewport.Model
@@ -57,6 +62,10 @@ func newDetailView() detailView {
 }
 
 func (dv *detailView) setDetail(d *k8s.ResourceDetail, allFindings []diag.Finding) {
+	dv.setDetailWithRBAC(d, allFindings, nil)
+}
+
+func (dv *detailView) setDetailWithRBAC(d *k8s.ResourceDetail, allFindings []diag.Finding, rbacRep *rbac.RBACReport) {
 	dv.detail = d
 	dv.configKeyIdx = 0
 	dv.configKeyOffset = 0
@@ -65,6 +74,9 @@ func (dv *detailView) setDetail(d *k8s.ResourceDetail, allFindings []diag.Findin
 	dv.relationOffset = 0
 	dv.cachedDetail = nil
 	dv.findings = nil
+	dv.attackPaths = nil
+	dv.subjectScore = nil
+	dv.workloadScore = nil
 	if d != nil {
 		for _, f := range allFindings {
 			if f.Kind == d.Kind && f.Namespace == d.Namespace && f.Name == d.Name {
@@ -72,6 +84,9 @@ func (dv *detailView) setDetail(d *k8s.ResourceDetail, allFindings []diag.Findin
 			}
 		}
 		dv.yaml.setObject(d.Kind, d.Namespace, d.Name, d.RawObject)
+		if rbacRep != nil {
+			dv.matchRBACContext(d, rbacRep)
+		}
 	}
 
 	dv.tabs = []detailTabDef{{kind: tabSummary, label: "Summary"}}
@@ -82,6 +97,7 @@ func (dv *detailView) setDetail(d *k8s.ResourceDetail, allFindings []diag.Findin
 		}
 		dv.tabs = append(dv.tabs, detailTabDef{kind: tabConfig, label: lbl})
 	}
+	isRBACObj := d != nil && (d.Kind == k8s.KindServiceAccounts || d.Kind == k8s.KindRoles || d.Kind == k8s.KindClusterRoles || d.Kind == k8s.KindRoleBindings || d.Kind == k8s.KindClusterRoleBindings)
 	if d != nil && (len(d.Rules) > 0 || d.Kind == k8s.KindServiceAccounts || d.Kind == k8s.KindRoles || d.Kind == k8s.KindClusterRoles) {
 		lbl := fmt.Sprintf("Rules (%d)", len(d.Rules))
 		if d.Kind == k8s.KindServiceAccounts {
@@ -89,11 +105,17 @@ func (dv *detailView) setDetail(d *k8s.ResourceDetail, allFindings []diag.Findin
 		}
 		dv.tabs = append(dv.tabs, detailTabDef{kind: tabRules, label: lbl})
 	}
+	if isRBACObj {
+		dv.tabs = append(dv.tabs, detailTabDef{kind: tabAttackPaths, label: fmt.Sprintf("Attack Paths (%d)", len(dv.attackPaths))})
+	}
 	dv.tabs = append(dv.tabs,
 		detailTabDef{kind: tabYAML, label: "YAML"},
 		detailTabDef{kind: tabEvents, label: fmt.Sprintf("Events (%d)", lenSafeEvents(d))},
 		detailTabDef{kind: tabRelations, label: fmt.Sprintf("Relations (%d)", lenSafeRels(d))},
 	)
+	if !isRBACObj && len(dv.attackPaths) > 0 {
+		dv.tabs = append(dv.tabs, detailTabDef{kind: tabAttackPaths, label: fmt.Sprintf("Attack Paths (%d)", len(dv.attackPaths))})
+	}
 
 	dv.activeTabIdx = 0
 	if d != nil && (d.Kind == k8s.KindConfigMaps || d.Kind == k8s.KindSecrets) && len(d.ConfigEntries) > 0 {
@@ -109,6 +131,60 @@ func (dv *detailView) setDetail(d *k8s.ResourceDetail, allFindings []diag.Findin
 	if dv.vpReady {
 		dv.vp.GotoTop()
 	}
+}
+
+func (dv *detailView) matchRBACContext(d *k8s.ResourceDetail, rep *rbac.RBACReport) {
+	if d == nil || rep == nil {
+		return
+	}
+	for _, p := range rep.Paths {
+		for _, n := range p.Nodes {
+			if n == nil {
+				continue
+			}
+			if n.ResourceKind == d.Kind && n.Name == d.Name && (!d.Kind.IsNamespaced() || n.Namespace == d.Namespace) {
+				dv.attackPaths = append(dv.attackPaths, p)
+				break
+			}
+			// Match Pod to deduplicated Workload samplePods
+			if d.Kind == k8s.KindPods && n.Kind == rbac.NodeWorkload && n.Namespace == d.Namespace {
+				for _, sp := range n.SamplePods {
+					if sp == d.Name {
+						dv.attackPaths = append(dv.attackPaths, p)
+						break
+					}
+				}
+			}
+		}
+	}
+	if d.Kind == k8s.KindServiceAccounts {
+		for i := range rep.SubjectScores {
+			sc := rep.SubjectScores[i]
+			if sc.Subject.Namespace == d.Namespace && sc.Subject.Name == d.Name {
+				cp := sc
+				dv.subjectScore = &cp
+				break
+			}
+		}
+	} else {
+		for i := range rep.WorkloadScores {
+			ws := rep.WorkloadScores[i]
+			if ws.Namespace == d.Namespace && (ws.Name == d.Name || containsStrSlice(ws.SamplePods, d.Name)) {
+				cp := ws
+				dv.workloadScore = &cp
+				break
+			}
+		}
+	}
+}
+
+func containsStrSlice(xs []string, target string) bool {
+	for _, x := range xs {
+		if x == target {
+			return true
+		}
+	}
+	return false
 }
 
 func (dv *detailView) activeTab() detailTabKind {
@@ -203,6 +279,9 @@ func (dv *detailView) buildSummaryOrEventsContent(width int) string {
 	}
 	if dv.activeTab() == tabRules {
 		return dv.buildRulesContent(width)
+	}
+	if dv.activeTab() == tabAttackPaths {
+		return dv.buildAttackPathsContent(width)
 	}
 	var b strings.Builder
 
@@ -308,19 +387,21 @@ func (dv *detailView) buildRulesContent(width int) string {
 	}
 
 	var b strings.Builder
-	b.WriteString(" " + styleMuted.Render("High-risk rules (* wildcard, escalate/impersonate) are highlighted in yellow | Press 'I' for Can-I check") + "\n")
-	scopeW := 12
+	b.WriteString(" " + styleMuted.Render("Graded Risk: RED=Critical, YELLOW=High, ORANGE=Medium | I: Can-I | W: Who-Can | G: GenPolicy") + "\n")
+	sevW := 5
+	scopeW := 10
 	grpW := 14
-	resW := 24
-	verbW := 28
-	srcW := maxInt(width-scopeW-grpW-resW-verbW-6, 16)
+	resW := 22
+	verbW := 22
+	srcW := maxInt(width-sevW-scopeW-grpW-resW-verbW-7, 16)
 
 	b.WriteString(" " + styleTableHeader.Render(
-		padTrunc("SCOPE", scopeW)+" "+
+		padTrunc("SEV", sevW)+" "+
+			padTrunc("SCOPE", scopeW)+" "+
 			padTrunc("API-GROUP", grpW)+" "+
 			padTrunc("RESOURCES", resW)+" "+
 			padTrunc("VERBS", verbW)+" "+
-			padTrunc("SOURCE", srcW),
+			padTrunc("SOURCE / ORIGIN", srcW),
 	) + "\n")
 	b.WriteString(styleMuted.Render(strings.Repeat("─", maxInt(width, 20))) + "\n")
 
@@ -329,18 +410,82 @@ func (dv *detailView) buildRulesContent(width int) string {
 		if r.ResourceNames != "" && r.ResourceNames != "-" {
 			resText += " [" + r.ResourceNames + "]"
 		}
-		line := fmt.Sprintf(" %s %s %s %s %s",
+		sevTag := "-"
+		switch r.RiskSeverity {
+		case "CRITICAL":
+			sevTag = "CRIT"
+		case "HIGH":
+			sevTag = "HIGH"
+		case "MEDIUM":
+			sevTag = "MED"
+		case "LOW":
+			sevTag = "LOW"
+		default:
+			if r.HighRisk {
+				sevTag = "HIGH"
+			}
+		}
+		line := fmt.Sprintf(" %s %s %s %s %s %s",
+			padTrunc(sevTag, sevW),
 			padTrunc(r.Scope, scopeW),
 			padTrunc(r.APIGroups, grpW),
 			padTrunc(resText, resW),
 			padTrunc(r.Verbs, verbW),
 			padTrunc(r.Source, srcW),
 		)
-		if r.HighRisk {
+		switch sevTag {
+		case "CRIT":
+			b.WriteString(lipgloss.NewStyle().Foreground(colorRed).Bold(true).Render(line) + "\n")
+		case "HIGH":
 			b.WriteString(lipgloss.NewStyle().Foreground(colorYellow).Bold(true).Render(line) + "\n")
-		} else {
+		case "MED":
+			b.WriteString(lipgloss.NewStyle().Foreground(colorPeach).Render(line) + "\n")
+		default:
 			b.WriteString(styleText.Render(line) + "\n")
 		}
+	}
+	return b.String()
+}
+
+func (dv *detailView) buildAttackPathsContent(width int) string {
+	var b strings.Builder
+
+	if dv.subjectScore != nil {
+		sc := dv.subjectScore
+		b.WriteString(" " + styleSubTitle.Render(fmt.Sprintf("Joint Risk Score: %d/100 [%s]", sc.Score, sc.Severity.String())) + "\n")
+		for _, f := range sc.Breakdown {
+			b.WriteString(fmt.Sprintf("   %s %s %s\n",
+				styleMuted.Render(padTrunc(f.Name+":", 18)),
+				styleWarn.Render(padTrunc(f.Impact, 7)),
+				styleText.Render(f.Detail),
+			))
+		}
+		b.WriteString("\n")
+	} else if dv.workloadScore != nil {
+		ws := dv.workloadScore
+		b.WriteString(" " + styleSubTitle.Render(fmt.Sprintf("Workload Joint Risk Score: %d/100 [%s]", ws.Score, ws.Severity.String())) + "\n")
+		for _, f := range ws.Breakdown {
+			b.WriteString(fmt.Sprintf("   %s %s %s\n",
+				styleMuted.Render(padTrunc(f.Name+":", 18)),
+				styleWarn.Render(padTrunc(f.Impact, 7)),
+				styleText.Render(f.Detail),
+			))
+		}
+		b.WriteString("\n")
+	}
+
+	if len(dv.attackPaths) == 0 {
+		b.WriteString(" " + styleOK.Render("No multi-hop privilege escalation paths traverse this resource.") + "\n")
+		return b.String()
+	}
+
+	b.WriteString(" " + styleErr.Render(fmt.Sprintf("Multi-Hop Attack Paths (%d)", len(dv.attackPaths))) + "\n")
+	b.WriteString(styleMuted.Render(strings.Repeat("─", maxInt(width, 20))) + "\n")
+	for _, p := range dv.attackPaths {
+		b.WriteString(fmt.Sprintf(" %s  Score:%d Hops:%d Weight:%d  %s -> %s\n",
+			styleForRBACSeverity(p.Severity).Bold(true).Render("["+p.Severity.String()+"] "+p.ID),
+			p.Score, p.AttackHops, p.TotalWeight, p.Entry.DisplayName(), p.Sink.ID))
+		b.WriteString(styleText.Render(rbac.RenderPathASCII(p)) + "\n")
 	}
 	return b.String()
 }

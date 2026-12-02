@@ -22,6 +22,7 @@ const (
 	KindOverview        ResourceKind = "overview"
 	KindHealth          ResourceKind = "health"
 	KindIR              ResourceKind = "ir"
+	KindRBACAudit       ResourceKind = "rbac-audit"
 	KindPods            ResourceKind = "pods"
 	KindDeployments     ResourceKind = "deployments"
 	KindStatefulSets    ResourceKind = "statefulsets"
@@ -66,6 +67,8 @@ func (k ResourceKind) DisplayName() string {
 		return "Health Diagnostics"
 	case KindIR:
 		return "IR Hunt"
+	case KindRBACAudit:
+		return "RBAC Audit"
 	case KindPods:
 		return "Pods"
 	case KindDeployments:

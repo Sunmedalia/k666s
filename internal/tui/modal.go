@@ -6,6 +6,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"k666s/internal/k8s"
+	"k666s/internal/rbac"
 )
 
 type modalKind int
@@ -21,6 +22,9 @@ const (
 	modalCreateSA
 	modalBindSA
 	modalCanI
+	modalWhoCan
+	modalRemediation
+	modalPolicyPreview
 	modalTokenResult
 	modalIRHunt
 	modalIRClusters
@@ -51,8 +55,24 @@ type modalState struct {
 	targetName string
 	forExec    bool
 
-	canIResult  *k8s.PermissionCheckResult
-	tokenResult *k8s.SATokenResult
+	canIResult       *k8s.PermissionCheckResult
+	canILocalMatches []rbac.WhoCanMatch
+	tokenResult      *k8s.SATokenResult
+
+	whoCanExpandGroups bool
+	whoCanQueried      bool
+	whoCanMatches      []rbac.WhoCanMatch
+
+	remChoke        *rbac.ChokePoint
+	remPlan         *rbac.RemediationPlan
+	remDryRunOK     bool
+	remDryRunMsg    string
+	remConfirmApply bool
+	remReadOnly     bool
+
+	policyTitle   string
+	policyYAML    string
+	policySummary string
 
 	irHuntMode     int // 0=All Pods in NS, 1=Suspicious Pods, 2=Deep Node Probe
 	irHuntFocus    int // 0=IOCs input, 1=Probe Image input (when irHuntMode==2)
@@ -125,6 +145,49 @@ func (m *modalState) openCanI(saNS, saName, defaultNS string) {
 	m.input = "get pods " + nsHint
 	m.inputErr = ""
 	m.canIResult = nil
+	m.canILocalMatches = nil
+}
+
+func (m *modalState) openWhoCan(defaultNS string) {
+	m.kind = modalWhoCan
+	m.title = "Who-Can Reverse RBAC Lookup (In-Memory)"
+	nsHint := defaultNS
+	if nsHint == "" || nsHint == "all" {
+		nsHint = "all"
+	}
+	m.input = "get secrets " + nsHint
+	m.inputErr = ""
+	m.cursor = 0
+	m.whoCanExpandGroups = true
+	m.whoCanQueried = false
+	m.whoCanMatches = nil
+}
+
+func (m *modalState) openRemediation(cp *rbac.ChokePoint, plan *rbac.RemediationPlan, readOnly bool) {
+	m.kind = modalRemediation
+	m.title = "Minimal-Change RBAC Remediation Preview"
+	if plan != nil {
+		tgt := plan.Name
+		if plan.Namespace != "" {
+			tgt = plan.Namespace + "/" + plan.Name
+		}
+		m.title = fmt.Sprintf("Remediation Preview (%s %s)", plan.TargetKind.DisplayName(), tgt)
+	}
+	m.remChoke = cp
+	m.remPlan = plan
+	m.remDryRunOK = false
+	m.remDryRunMsg = ""
+	m.remConfirmApply = false
+	m.remReadOnly = readOnly
+	m.inputErr = ""
+}
+
+func (m *modalState) openPolicyPreview(title, summary, yamlText string) {
+	m.kind = modalPolicyPreview
+	m.policyTitle = title
+	m.policySummary = summary
+	m.policyYAML = yamlText
+	m.inputErr = ""
 }
 
 func (m *modalState) openTokenResult(res *k8s.SATokenResult) {
@@ -168,6 +231,15 @@ func (m *modalState) close() {
 	m.input = ""
 	m.inputErr = ""
 	m.canIResult = nil
+	m.canILocalMatches = nil
+	m.whoCanMatches = nil
+	m.whoCanQueried = false
+	m.remChoke = nil
+	m.remPlan = nil
+	m.remDryRunOK = false
+	m.remDryRunMsg = ""
+	m.remConfirmApply = false
+	m.policyYAML = ""
 	m.tokenResult = nil
 }
 
@@ -288,11 +360,11 @@ func (m *modalState) render(termW, termH int) string {
 		content = b.String()
 
 	case modalCanI:
-		boxW = 74
+		boxW = minInt(maxInt(termW-10, 72), 92)
 		var b strings.Builder
 		b.WriteString(styleTitle.Render(m.title) + "\n\n")
-		b.WriteString(styleText.Render("Query (<verb> <resource> [ns]): ") + styleTabActive.Render(m.input+"_") + "\n")
-		b.WriteString(styleMuted.Render("Examples: get pods default | list secrets prod | delete nodes * | create deployments default") + "\n")
+		b.WriteString(styleText.Render("Query (<verb> <resource>[/sub] [ns] [name]): ") + styleTabActive.Render(m.input+"_") + "\n")
+		b.WriteString(styleMuted.Render("Examples: create pods/exec prod | get secrets kube-system | create serviceaccounts/token default") + "\n")
 		if m.inputErr != "" {
 			b.WriteString("\n" + styleErr.Render(m.inputErr) + "\n")
 		}
@@ -304,17 +376,162 @@ func (m *modalState) render(termW, termH int) string {
 				nsDisp = "* (cluster-wide)"
 			}
 			if r.Allowed {
-				b.WriteString(styleOK.Render("OK: ALLOWED") + "  ")
+				b.WriteString(styleOK.Render("APIServer SAR: ALLOWED") + "  ")
 			} else {
-				b.WriteString(styleErr.Render("NO: DENIED (403 Forbidden)") + "  ")
+				b.WriteString(styleErr.Render("APIServer SAR: DENIED (403)") + "  ")
 			}
-			b.WriteString(styleText.Render(fmt.Sprintf("%s %s [ns=%s]", r.Verb, r.Resource, nsDisp)) + "\n")
+			target := r.Resource
+			if r.ResourceName != "" {
+				target += "/" + r.ResourceName
+			}
+			b.WriteString(styleText.Render(fmt.Sprintf("%s %s [ns=%s]", r.Verb, target, nsDisp)) + "\n")
 			b.WriteString(styleMuted.Render("Subject: "+r.Subject) + "\n")
 			if r.Reason != "" {
 				b.WriteString(styleMuted.Render("Reason:  "+r.Reason) + "\n")
 			}
 		}
+		if len(m.canILocalMatches) > 0 {
+			b.WriteString("\n" + styleSubTitle.Render(fmt.Sprintf("Local RBAC Rule Trace (%d match(es)):", len(m.canILocalMatches))) + "\n")
+			limit := minInt(len(m.canILocalMatches), 4)
+			for i := 0; i < limit; i++ {
+				lm := m.canILocalMatches[i]
+				via := ""
+				if lm.ImplicitViaGroup != "" {
+					via = " [via " + lm.ImplicitViaGroup + "]"
+				}
+				b.WriteString("  " + styleText.Render(padTrunc(fmt.Sprintf("%s -> %s (scope=%s)%s", lm.BindingRef(), lm.RoleRef(), lm.ScopeNS, via), boxW-8)) + "\n")
+			}
+		} else if m.canIResult != nil && m.targetName != "" {
+			b.WriteString(styleMuted.Render("Local RBAC Rule Trace: no matching snapshot rule found") + "\n")
+		}
 		b.WriteString("\n" + styleMuted.Render("Enter: Run Check (stay open for more)  |  Esc: Close"))
+		content = b.String()
+
+	case modalWhoCan:
+		boxW = minInt(maxInt(termW-8, 76), 102)
+		var b strings.Builder
+		expTag := stylePillOn.Render("Expand Groups: ON")
+		if !m.whoCanExpandGroups {
+			expTag = stylePillOff.Render("Expand Groups: OFF")
+		}
+		b.WriteString(styleTitle.Render(m.title) + "  " + expTag + "\n\n")
+		b.WriteString(styleText.Render("Query (<verb> <resource>[/sub] [ns]): ") + styleTabActive.Render(m.input+"_") + "\n")
+		b.WriteString(styleMuted.Render("Examples: get secrets kube-system | create pods/exec prod | create serviceaccounts/token all") + "\n")
+		if m.inputErr != "" {
+			b.WriteString("\n" + styleErr.Render(m.inputErr) + "\n")
+		}
+		if m.whoCanQueried {
+			b.WriteString("\n" + styleMuted.Render(strings.Repeat("─", boxW-6)) + "\n")
+			if len(m.whoCanMatches) == 0 {
+				b.WriteString(styleOK.Render("  0 non-system subjects match this permission.") + "\n")
+			} else {
+				if m.cursor >= len(m.whoCanMatches) {
+					m.cursor = maxInt(0, len(m.whoCanMatches)-1)
+				}
+				b.WriteString(styleTableHeader.Render("  "+padTrunc("SUBJECT", 28)+" "+padTrunc("SCOPE", 10)+" "+padTrunc("BINDING", 24)+" ROLE / ORIGIN") + "\n")
+				maxRows := minInt(maxInt(termH-18, 4), 10)
+				start := 0
+				if m.cursor >= maxRows {
+					start = m.cursor - maxRows + 1
+				}
+				end := minInt(len(m.whoCanMatches), start+maxRows)
+				for i := start; i < end; i++ {
+					wm := m.whoCanMatches[i]
+					roleInfo := wm.RoleRef()
+					if wm.ImplicitViaGroup != "" {
+						roleInfo += " [" + wm.ImplicitViaGroup + "]"
+					}
+					row := "  " + padTrunc(string(wm.Subject.Key), 28) + " " +
+						padTrunc(wm.ScopeNS, 10) + " " +
+						padTrunc(wm.BindingRef(), 24) + " " +
+						padTrunc(roleInfo, maxInt(boxW-72, 16))
+					if i == m.cursor {
+						b.WriteString(styleSelectedRow.Render(padTrunc(row, boxW-6)) + "\n")
+					} else {
+						b.WriteString(styleText.Render(padTrunc(row, boxW-6)) + "\n")
+					}
+				}
+			}
+		}
+		b.WriteString("\n" + styleMuted.Render("Enter: Query / Jump (Up/Dn select)  |  Tab: Toggle Implicit Groups  |  Esc: Close"))
+		content = b.String()
+
+	case modalRemediation:
+		boxW = minInt(maxInt(termW-8, 76), 100)
+		var b strings.Builder
+		b.WriteString(styleTitle.Render(m.title) + "\n\n")
+		if m.remPlan != nil {
+			p := m.remPlan
+			b.WriteString(styleSubTitle.Render("Action:  ") + styleWarn.Render(p.ActionType) + "\n")
+			b.WriteString(styleSubTitle.Render("Impact:  ") + styleOK.Render(p.Impact) + "\n")
+			b.WriteString(styleSubTitle.Render("Command: ") + styleText.Render(padTrunc(p.KubectlCmd, boxW-16)) + "\n")
+			b.WriteString(styleMuted.Render("Safety:  "+padTrunc(p.SafetyNotes, boxW-16)) + "\n")
+
+			preview := p.SuggestedYAML
+			if preview == "" && len(p.NativePatch) > 0 {
+				preview = string(p.NativePatch)
+			}
+			if preview != "" {
+				b.WriteString("\n" + styleMuted.Render(strings.Repeat("─", boxW-6)) + "\n")
+				lines := strings.Split(strings.TrimSpace(preview), "\n")
+				maxLines := minInt(len(lines), 9)
+				for i := 0; i < maxLines; i++ {
+					b.WriteString("  " + styleText.Render(padTrunc(lines[i], boxW-8)) + "\n")
+				}
+				if len(lines) > maxLines {
+					b.WriteString("  " + styleMuted.Render(fmt.Sprintf("... (%d more line(s); press 'w' to export full YAML)", len(lines)-maxLines)) + "\n")
+				}
+			}
+		}
+		if m.remDryRunMsg != "" {
+			if m.remDryRunOK {
+				b.WriteString("\n" + styleOK.Render("Dry-Run: "+m.remDryRunMsg) + "\n")
+			} else {
+				b.WriteString("\n" + styleErr.Render("Dry-Run: "+m.remDryRunMsg) + "\n")
+			}
+		}
+		if m.inputErr != "" {
+			b.WriteString("\n" + styleErr.Render(m.inputErr) + "\n")
+		}
+		b.WriteString("\n")
+		if m.remReadOnly {
+			b.WriteString(stylePillOn.Render("w: Export YAML/Patch") + "  " +
+				stylePillOff.Render("Apply blocked (--readonly)") + "  " +
+				stylePillOff.Render("Esc: Close"))
+		} else if m.remConfirmApply && m.remDryRunOK {
+			b.WriteString(styleErr.Render("CONFIRM LIVE PATCH: Press 'y' to apply to cluster now, or 'n'/Esc to cancel"))
+		} else {
+			b.WriteString(stylePillOn.Render("w: Export YAML/Patch") + "  " +
+				stylePillWarn.Render("d: Server-Side Dry-Run") + "  " +
+				stylePillWarn.Render("a: Dry-Run & Apply") + "  " +
+				stylePillOff.Render("Esc: Close"))
+		}
+		content = b.String()
+
+	case modalPolicyPreview:
+		boxW = minInt(maxInt(termW-8, 76), 100)
+		var b strings.Builder
+		b.WriteString(styleTitle.Render(m.policyTitle) + "\n")
+		if m.policySummary != "" {
+			b.WriteString(styleMuted.Render(m.policySummary) + "\n")
+		}
+		b.WriteString(styleMuted.Render(strings.Repeat("─", boxW-6)) + "\n")
+		lines := strings.Split(strings.TrimSpace(m.policyYAML), "\n")
+		maxLines := minInt(maxInt(termH-14, 8), 18)
+		if len(lines) > maxLines {
+			for i := 0; i < maxLines; i++ {
+				b.WriteString("  " + styleText.Render(padTrunc(lines[i], boxW-8)) + "\n")
+			}
+			b.WriteString("  " + styleMuted.Render(fmt.Sprintf("... (%d more line(s); press 'w' to save full YAML)", len(lines)-maxLines)) + "\n")
+		} else {
+			for _, ln := range lines {
+				b.WriteString("  " + styleText.Render(padTrunc(ln, boxW-8)) + "\n")
+			}
+		}
+		if m.inputErr != "" {
+			b.WriteString("\n" + styleErr.Render(m.inputErr) + "\n")
+		}
+		b.WriteString("\n" + stylePillOn.Render("w: Save YAML to file") + "   " + stylePillOff.Render("Esc: Close"))
 		content = b.String()
 
 	case modalTokenResult:

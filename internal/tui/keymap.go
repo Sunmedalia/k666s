@@ -79,13 +79,26 @@ func hintsForContext(mode viewMode, kind k8s.ResourceKind, detailTab detailTabKi
 			if !readOnly {
 				h = append(h, keyPair{"B", "BindRole"}, keyPair{"T", "Token"})
 			}
-			h = append(h, keyPair{"I", "Can-I"})
+			h = append(h, keyPair{"I", "Can-I"}, keyPair{"W", "Who-Can"}, keyPair{"G", "GenPolicy"})
 		} else if kind == k8s.KindRoles || kind == k8s.KindClusterRoles || kind == k8s.KindRoleBindings || kind == k8s.KindClusterRoleBindings {
-			h = append(h, keyPair{"I", "Can-I"})
+			h = append(h, keyPair{"I", "Can-I"}, keyPair{"W", "Who-Can"}, keyPair{"G", "GenPolicy"})
 		}
 		h = append(h, keyPair{"Esc", "Back"})
 		return h
 	default:
+		if kind == k8s.KindRBACAudit {
+			return []keyPair{
+				{"h/l", "Tab"},
+				{"j/k", "Select"},
+				{"f/b", "Hop"},
+				{"W", "Who-Can"},
+				{"R", "Remediate"},
+				{"E", "Export"},
+				{"Enter", "Jump"},
+				{"r", "Rescan"},
+				{"?", "Help"},
+			}
+		}
 		if kind == k8s.KindIR {
 			h := []keyPair{
 				{"h/l", "IR Tab"},
@@ -151,9 +164,9 @@ func hintsForContext(mode viewMode, kind k8s.ResourceKind, detailTab detailTabKi
 			if !readOnly {
 				h = append(h, keyPair{"a", "NewSA"}, keyPair{"B", "Bind"}, keyPair{"T", "Token"})
 			}
-			h = append(h, keyPair{"I", "Can-I"})
+			h = append(h, keyPair{"I", "Can-I"}, keyPair{"W", "Who-Can"}, keyPair{"A", "Audit"})
 		} else if kind == k8s.KindRoles || kind == k8s.KindClusterRoles || kind == k8s.KindRoleBindings || kind == k8s.KindClusterRoleBindings {
-			h = append(h, keyPair{"I", "Can-I"})
+			h = append(h, keyPair{"I", "Can-I"}, keyPair{"W", "Who-Can"}, keyPair{"A", "Audit"})
 		}
 		if !readOnly && kind != k8s.KindEvents && kind != k8s.KindEndpoints {
 			h = append(h, keyPair{"Ctrl+D", "Delete"})
@@ -198,4 +211,10 @@ LOG VIEWER & OPERATIONS
   / / n / N       Highlight search (full context kept) / Next or Prev match
   f / p / C / J   Follow / Previous container / Cycle container / Pretty JSON
   x / s / R / o   Pod Shell / Scale / Rollout Restart / Node Cordon
-  a / B / T / I   Create SA / Bind Role / Issue Token & kubeconfig / Can-I check`
+  a / B / T / I   Create SA / Bind Role / Issue Token & kubeconfig / Can-I check
+
+RBAC GOVERNANCE & ATTACK PATHS (A IN RBAC VIEWS / SIDEBAR RBAC AUDIT)
+  h / l or <- ->  Switch tabs: Attack Paths | Choke Points | Who-Can & Matrix | Risky Pods & SAs
+  f / b / Enter   Step hops in attack chain / Jump to selected K8s resource
+  W / I           Reverse Who-Can lookup (with implicit groups) / Can-I SAR + local rule trace
+  R / G / E       Preview/Dry-Run Remediation Patch / Gen Least-Privilege YAML / Export Report`

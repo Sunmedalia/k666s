@@ -450,6 +450,15 @@ func (v *irView) renderFindingsTab(w, h int, focused bool) []string {
 			"  "+styleMuted.Render("(Enter: Jump | Q: Quarantine | B: Evidence | E: Report)"))
 		lines = append(lines, " "+styleSubTitle.Render("Evidence:    ")+styleText.Render(padTrunc(sel.Evidence, maxInt(w-15, 20))))
 		lines = append(lines, " "+styleOK.Render("Remediation: ")+styleText.Render(padTrunc(sel.Remediation, maxInt(w-15, 20))))
+		if sel.Kind == k8s.KindPods && v.report != nil && len(v.report.PodBlastRadius) > 0 {
+			br := v.report.PodBlastRadius[sel.Cluster+"/"+sel.Namespace+"/"+sel.Name]
+			if br == "" {
+				br = v.report.PodBlastRadius[sel.Namespace+"/"+sel.Name]
+			}
+			if br != "" {
+				lines = append(lines, " "+styleErr.Render("BlastRadius: ")+styleWarn.Render(padTrunc(br, maxInt(w-15, 20))))
+			}
+		}
 	}
 	return lines
 }
