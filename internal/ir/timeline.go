@@ -173,12 +173,28 @@ func BuildTimeline(snap *k8s.IRSnapshot, window time.Duration) []TimelineEvent {
 				Time:        mwc.CreationTimestamp.Time,
 				Cluster:     cluster,
 				Source:      "MutatingWebhook",
-				Kind:        k8s.KindClusterRoles,
+				Kind:        k8s.KindMutatingWebhooks,
 				Name:        mwc.Name,
 				Action:      "Created",
 				Severity:    SeverityHigh,
 				SeverityStr: SeverityHigh.String(),
 				Detail:      fmt.Sprintf("webhooks=%d", len(mwc.Webhooks)),
+			})
+		}
+	}
+
+	for _, vwc := range snap.ValidatingWebhooks {
+		if inWindow(vwc.CreationTimestamp.Time) {
+			evs = append(evs, TimelineEvent{
+				Time:        vwc.CreationTimestamp.Time,
+				Cluster:     cluster,
+				Source:      "ValidatingWebhook",
+				Kind:        k8s.KindValidatingWebhooks,
+				Name:        vwc.Name,
+				Action:      "Created",
+				Severity:    SeverityMedium,
+				SeverityStr: SeverityMedium.String(),
+				Detail:      fmt.Sprintf("webhooks=%d", len(vwc.Webhooks)),
 			})
 		}
 	}

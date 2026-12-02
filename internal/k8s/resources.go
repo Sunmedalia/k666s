@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -489,6 +490,18 @@ func (c *Client) ListResource(ctx context.Context, kind ResourceKind, namespace 
 			return nil, err
 		}
 		return buildClusterRoleBindingList(list.Items), nil
+	case KindMutatingWebhooks:
+		list, err := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildMutatingWebhookList(list.Items), nil
+	case KindValidatingWebhooks:
+		list, err := cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildValidatingWebhookList(list.Items), nil
 	default:
 		return nil, fmt.Errorf("unsupported resource kind: %s", kind)
 	}
@@ -1921,6 +1934,22 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		return c.getRoleBindingDetail(ctx, namespace, name)
 	case KindClusterRoleBindings:
 		return c.getClusterRoleBindingDetail(ctx, name)
+	case KindMutatingWebhooks:
+		mwc, err := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return nil, err
+		}
+		detail.RawObject = mwc
+		detail.Status = fmt.Sprintf("%d webhook(s)", len(mwc.Webhooks))
+		detail.Sections = buildWebhookDetailSections("MutatingWebhookConfiguration", mwc.Name, mwc.CreationTimestamp.Time, mwc.Labels, mwc.Webhooks, nil)
+	case KindValidatingWebhooks:
+		vwc, err := cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return nil, err
+		}
+		detail.RawObject = vwc
+		detail.Status = fmt.Sprintf("%d webhook(s)", len(vwc.Webhooks))
+		detail.Sections = buildWebhookDetailSections("ValidatingWebhookConfiguration", vwc.Name, vwc.CreationTimestamp.Time, vwc.Labels, nil, vwc.Webhooks)
 	default:
 		return nil, fmt.Errorf("detail view not supported for %s", kind)
 	}
@@ -1971,8 +2000,125 @@ func InvolvedKindToResourceKind(kind string) (ResourceKind, bool) {
 		return KindRoleBindings, true
 	case "ClusterRoleBinding":
 		return KindClusterRoleBindings, true
+	case "MutatingWebhookConfiguration":
+		return KindMutatingWebhooks, true
+	case "ValidatingWebhookConfiguration":
+		return KindValidatingWebhooks, true
 	default:
 		return "", false
+	}
+}
+
+func buildMutatingWebhookList(items []admissionv1.MutatingWebhookConfiguration) *ResourceList {
+	cols := []TableColumn{
+		{Title: "NAME", Weight: 36, Min: 18},
+		{Title: "WEBHOOKS", Weight: 10, Min: 8},
+		{Title: "ENDPOINTS", Weight: 36, Min: 16},
+		{Title: "CREATED", Weight: 19, Min: 19},
+	}
+	rows := make([]ResourceItem, 0, len(items))
+	for _, m := range items {
+		var eps []string
+		health := HealthOK
+		for _, wh := range m.Webhooks {
+			if wh.ClientConfig.URL != nil && *wh.ClientConfig.URL != "" {
+				eps = append(eps, *wh.ClientConfig.URL)
+				health = HealthWarn
+			} else if wh.ClientConfig.Service != nil {
+				eps = append(eps, wh.ClientConfig.Service.Namespace+"/"+wh.ClientConfig.Service.Name)
+			}
+		}
+		epStr := strings.Join(eps, ", ")
+		if epStr == "" {
+			epStr = "-"
+		}
+		rows = append(rows, ResourceItem{
+			Kind:       KindMutatingWebhooks,
+			Name:       m.Name,
+			Status:     fmt.Sprintf("%d", len(m.Webhooks)),
+			Health:     health,
+			Cells:      []string{m.Name, fmt.Sprintf("%d", len(m.Webhooks)), epStr, formatTimestamp(m.CreationTimestamp.Time)},
+			SearchText: strings.ToLower(m.Name + " " + epStr),
+			CreatedAt:  m.CreationTimestamp.Time,
+		})
+	}
+	sortResourceItems(rows)
+	return &ResourceList{Kind: KindMutatingWebhooks, Columns: cols, Items: rows}
+}
+
+func buildValidatingWebhookList(items []admissionv1.ValidatingWebhookConfiguration) *ResourceList {
+	cols := []TableColumn{
+		{Title: "NAME", Weight: 36, Min: 18},
+		{Title: "WEBHOOKS", Weight: 10, Min: 8},
+		{Title: "ENDPOINTS", Weight: 36, Min: 16},
+		{Title: "CREATED", Weight: 19, Min: 19},
+	}
+	rows := make([]ResourceItem, 0, len(items))
+	for _, v := range items {
+		var eps []string
+		health := HealthOK
+		for _, wh := range v.Webhooks {
+			if wh.ClientConfig.URL != nil && *wh.ClientConfig.URL != "" {
+				eps = append(eps, *wh.ClientConfig.URL)
+				health = HealthWarn
+			} else if wh.ClientConfig.Service != nil {
+				eps = append(eps, wh.ClientConfig.Service.Namespace+"/"+wh.ClientConfig.Service.Name)
+			}
+		}
+		epStr := strings.Join(eps, ", ")
+		if epStr == "" {
+			epStr = "-"
+		}
+		rows = append(rows, ResourceItem{
+			Kind:       KindValidatingWebhooks,
+			Name:       v.Name,
+			Status:     fmt.Sprintf("%d", len(v.Webhooks)),
+			Health:     health,
+			Cells:      []string{v.Name, fmt.Sprintf("%d", len(v.Webhooks)), epStr, formatTimestamp(v.CreationTimestamp.Time)},
+			SearchText: strings.ToLower(v.Name + " " + epStr),
+			CreatedAt:  v.CreationTimestamp.Time,
+		})
+	}
+	sortResourceItems(rows)
+	return &ResourceList{Kind: KindValidatingWebhooks, Columns: cols, Items: rows}
+}
+
+func buildWebhookDetailSections(kindLabel, name string, created time.Time, lbls map[string]string, mut []admissionv1.MutatingWebhook, val []admissionv1.ValidatingWebhook) []DetailSection {
+	var whItems []KeyValue
+	for _, w := range mut {
+		ep := "-"
+		lvl := HealthOK
+		if w.ClientConfig.URL != nil && *w.ClientConfig.URL != "" {
+			ep = *w.ClientConfig.URL
+			lvl = HealthWarn
+		} else if w.ClientConfig.Service != nil {
+			ep = fmt.Sprintf("svc:%s/%s", w.ClientConfig.Service.Namespace, w.ClientConfig.Service.Name)
+		}
+		whItems = append(whItems, KeyValue{Key: w.Name, Value: ep, Level: lvl})
+	}
+	for _, w := range val {
+		ep := "-"
+		lvl := HealthOK
+		if w.ClientConfig.URL != nil && *w.ClientConfig.URL != "" {
+			ep = *w.ClientConfig.URL
+			lvl = HealthWarn
+		} else if w.ClientConfig.Service != nil {
+			ep = fmt.Sprintf("svc:%s/%s", w.ClientConfig.Service.Namespace, w.ClientConfig.Service.Name)
+		}
+		whItems = append(whItems, KeyValue{Key: w.Name, Value: ep, Level: lvl})
+	}
+	return []DetailSection{
+		{
+			Title: "General Info",
+			Items: []KeyValue{
+				{Key: "Kind", Value: kindLabel},
+				{Key: "Name", Value: name},
+				{Key: "Webhooks", Value: fmt.Sprintf("%d", len(whItems))},
+				{Key: "Created", Value: formatTimestamp(created)},
+			},
+		},
+		{Title: "Webhook Endpoints", Items: whItems},
+		buildMapSection("Labels", lbls),
 	}
 }
 

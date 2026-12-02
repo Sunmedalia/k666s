@@ -11,22 +11,25 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/spf13/cobra"
 	"k666s/internal/ir"
+	"k666s/internal/ir/policy"
 	"k666s/internal/k8s"
 )
 
 func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra.Command {
 	var (
-		contexts    []string
-		allContexts bool
+		contexts     []string
+		allContexts  bool
+		irConfigPath string
 	)
 
 	irCmd := &cobra.Command{
 		Use:   "ir",
 		Short: "Incident Response & Intrusion Investigation (multi-Pod, multi-Node, multi-Context)",
-		Long:  "Control-plane MITRE ATT&CK scanning, forensic timeline correlation, concurrent multi-Pod/multi-Node runtime triage, IOC hunting, evidence preservation (SHA256SUMS), and safe containment.",
+		Long:  "Control-plane MITRE ATT&CK / NSA-CISA / CIS compliance scanning, forensic timeline correlation, concurrent multi-Pod/multi-Node runtime triage, IOC hunting, evidence preservation (SHA256SUMS), and safe containment.",
 	}
 	irCmd.PersistentFlags().StringSliceVar(&contexts, "contexts", nil, "Comma-separated kubeconfig contexts to include")
 	irCmd.PersistentFlags().BoolVar(&allContexts, "all-contexts", false, "Scan or hunt across all contexts in kubeconfig")
+	irCmd.PersistentFlags().StringVar(&irConfigPath, "ir-config", "", "Path to offline IR config YAML (default: ~/.config/k666s/ir.yaml or $K666S_IR_CONFIG)")
 
 	buildMC := func(ro bool) (*k8s.MultiClient, error) {
 		ctxs := contexts
@@ -38,14 +41,34 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 
 	// 1. k666s ir scan
 	var (
-		scanSince  time.Duration
-		scanFormat string
-		scanOut    string
+		scanSince             time.Duration
+		scanFormat            string
+		scanOut               string
+		scanFrameworks        []string
+		scanPolicyDir         string
+		scanExceptions        []string
+		scanIncludeSuppressed bool
+		scanFailOn            string
 	)
 	scanCmd := &cobra.Command{
 		Use:   "scan",
-		Short: "Run read-only control-plane MITRE ATT&CK intrusion & drift scan",
+		Short: "Run read-only control-plane security, MITRE ATT&CK, NSA-CISA & CIS compliance scan",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := ir.LoadIRConfig(irConfigPath)
+			if err != nil {
+				return err
+			}
+			polDir := scanPolicyDir
+			if polDir == "" {
+				polDir = cfg.PolicyDir
+			}
+			excs := append([]string{}, cfg.Exceptions...)
+			excs = append(excs, scanExceptions...)
+			fws := scanFrameworks
+			if len(fws) == 0 {
+				fws = cfg.Frameworks
+			}
+
 			mc, err := buildMC(true)
 			if err != nil {
 				return err
@@ -53,13 +76,33 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
-			rep := ir.ScanMultiCluster(ctx, mc, *namespace, scanSince)
-			return outputIRReport(rep, scanFormat, scanOut)
+			rep := ir.ScanMultiClusterWithOptions(ctx, mc, *namespace, ir.ScanOptions{
+				Window:            scanSince,
+				Frameworks:        fws,
+				PolicyDir:         polDir,
+				ExceptionFiles:    excs,
+				IncludeSuppressed: scanIncludeSuppressed,
+			})
+			if err := outputIRReport(rep, scanFormat, scanOut); err != nil {
+				return err
+			}
+			if strings.TrimSpace(scanFailOn) != "" {
+				thresh := ir.ParseSeverity(scanFailOn)
+				if hit, cnt := ir.ExceedsSeverityThreshold(rep, thresh); hit {
+					return fmt.Errorf("policy gate failed: %d finding(s) at or above severity %s", cnt, thresh.String())
+				}
+			}
+			return nil
 		},
 	}
 	scanCmd.Flags().DurationVar(&scanSince, "since", 24*time.Hour, "Timeline lookback window (0 = all)")
-	scanCmd.Flags().StringVar(&scanFormat, "format", "table", "Output format: table, json, md")
-	scanCmd.Flags().StringVarP(&scanOut, "output", "o", "", "Write JSON/Markdown report to file path")
+	scanCmd.Flags().StringVar(&scanFormat, "format", "table", "Output format: table, json, md, sarif")
+	scanCmd.Flags().StringVarP(&scanOut, "output", "o", "", "Write JSON/Markdown/SARIF report to file path")
+	scanCmd.Flags().StringSliceVar(&scanFrameworks, "framework", nil, "Compliance frameworks to evaluate (mitre, nsa, cis)")
+	scanCmd.Flags().StringVar(&scanPolicyDir, "policy-dir", "", "Directory or YAML file of custom SecurityRules/Frameworks/Exceptions")
+	scanCmd.Flags().StringSliceVar(&scanExceptions, "exceptions", nil, "YAML ExceptionPolicy file(s) for approved workloads")
+	scanCmd.Flags().BoolVar(&scanIncludeSuppressed, "include-suppressed", false, "Include findings suppressed by ExceptionPolicy in output")
+	scanCmd.Flags().StringVar(&scanFailOn, "fail-on", "", "Exit non-zero if unsuppressed findings meet or exceed severity (critical, high, medium, low)")
 
 	// 2. k666s ir hunt
 	var (
@@ -352,7 +395,85 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 		},
 	}
 
-	irCmd.AddCommand(scanCmd, huntCmd, timelineCmd, collectCmd, quarantineCmd, unquarantineCmd, suspendCmd, cleanupCmd)
+	// 9. k666s ir rules (list | validate)
+	var (
+		rulesPolicyDir  string
+		rulesExceptions []string
+	)
+	rulesCmd := &cobra.Command{
+		Use:   "rules",
+		Short: "Inspect and validate built-in and custom IR security rules, frameworks, and exceptions",
+	}
+	rulesCmd.PersistentFlags().StringVar(&rulesPolicyDir, "policy-dir", "", "External policy directory or YAML file")
+	rulesCmd.PersistentFlags().StringSliceVar(&rulesExceptions, "exceptions", nil, "External ExceptionPolicy YAML file(s)")
+
+	rulesListCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List all active built-in and custom security rules",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := ir.LoadIRConfig(irConfigPath)
+			if err != nil {
+				return err
+			}
+			polDir := rulesPolicyDir
+			if polDir == "" {
+				polDir = cfg.PolicyDir
+			}
+			excs := append([]string{}, cfg.Exceptions...)
+			excs = append(excs, rulesExceptions...)
+
+			b, err := policy.LoadBundle(policy.LoadOptions{PolicyDir: polDir, ExceptionFiles: excs})
+			if err != nil {
+				return err
+			}
+			fmt.Printf("%-14s  %-8s  %-11s  %-14s  %-10s  %s\n", "RULE ID", "SEV", "ENGINE", "CATEGORY", "REDLINE", "TITLE")
+			fmt.Println(strings.Repeat("─", 96))
+			for _, r := range b.Rules {
+				redline := "no"
+				if r.Metadata.NonSuppressible {
+					redline = "LOCKED"
+				}
+				fmt.Printf("%-14s  %-8s  %-11s  %-14s  %-10s  %s\n",
+					r.Metadata.ID, r.Metadata.Severity, r.EffectiveEngine(), r.Metadata.Category, redline, r.Metadata.Title)
+			}
+			fmt.Printf("\nTotal: %d rule(s), %d framework(s), %d exception(s)\n", len(b.Rules), len(b.Frameworks), len(b.Exceptions))
+			return nil
+		},
+	}
+
+	rulesValidateCmd := &cobra.Command{
+		Use:   "validate",
+		Short: "Validate syntax, CEL compilation, framework references, and exceptions",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := ir.LoadIRConfig(irConfigPath)
+			if err != nil {
+				return err
+			}
+			polDir := rulesPolicyDir
+			if polDir == "" {
+				polDir = cfg.PolicyDir
+			}
+			excs := append([]string{}, cfg.Exceptions...)
+			excs = append(excs, rulesExceptions...)
+
+			vrep := policy.ValidateBundle(policy.LoadOptions{PolicyDir: polDir, ExceptionFiles: excs})
+			for _, w := range vrep.Warnings {
+				fmt.Printf("WARN: %s\n", w)
+			}
+			for _, e := range vrep.Errors {
+				fmt.Printf("ERROR: %s\n", e)
+			}
+			if !vrep.Valid() {
+				return fmt.Errorf("policy validation failed with %d error(s)", len(vrep.Errors))
+			}
+			fmt.Printf("OK: Validated %d rule(s), %d framework(s), %d exception(s), %d runtime signature(s)\n",
+				vrep.RuleCount, vrep.FrameworkCount, vrep.ExceptionCount, vrep.RuntimeSigCnt)
+			return nil
+		},
+	}
+	rulesCmd.AddCommand(rulesListCmd, rulesValidateCmd)
+
+	irCmd.AddCommand(scanCmd, huntCmd, timelineCmd, collectCmd, quarantineCmd, unquarantineCmd, suspendCmd, cleanupCmd, rulesCmd)
 	return irCmd
 }
 
@@ -395,6 +516,13 @@ func outputIRReport(rep *ir.MultiIRReport, format, outPath string) error {
 	case "md", "markdown":
 		fmt.Print(ir.RenderMarkdownReport(rep))
 		return nil
+	case "sarif":
+		b, err := ir.RenderSARIFReport(rep, version)
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(b))
+		return nil
 	default:
 		printIRScanTable(rep)
 		return nil
@@ -425,10 +553,30 @@ func printIRScanTable(rep *ir.MultiIRReport) {
 		fmt.Println(mutedStyle.Render(strings.Repeat("─", 88)))
 	}
 
+	if len(rep.Compliance) > 0 {
+		fmt.Println(titleStyle.Render("Compliance Scorecard:"))
+		for _, c := range rep.Compliance {
+			scStyle := okStyle
+			if c.ScorePercent < 60 {
+				scStyle = errStyle
+			} else if c.ScorePercent < 85 {
+				scStyle = warnStyle
+			}
+			fmt.Printf("  %-28s  %s  (Passed:%d Failed:%d Excepted:%d / %d)\n",
+				c.FrameworkName+" ["+c.FrameworkID+"]",
+				scStyle.Render(fmt.Sprintf("%5.1f%%", c.ScorePercent)),
+				c.Passed, c.Failed, c.Excepted, c.TotalControls)
+		}
+		fmt.Println(mutedStyle.Render(strings.Repeat("─", 88)))
+	}
+
 	if len(rep.Findings) == 0 {
 		fmt.Println(okStyle.Render("OK: " + rep.Summary()))
 	} else {
 		fmt.Println(errStyle.Render("! " + rep.Summary()))
+		if rep.SuppressedCount > 0 {
+			fmt.Println(mutedStyle.Render(fmt.Sprintf("  (%d additional finding(s) suppressed by ExceptionPolicy)", rep.SuppressedCount)))
+		}
 		fmt.Println()
 		for i, f := range rep.Findings {
 			sev := warnStyle.Render("[" + f.Severity.String() + "]")
@@ -437,7 +585,15 @@ func printIRScanTable(rep *ir.MultiIRReport) {
 			} else if f.Severity >= ir.SeverityLow {
 				sev = mutedStyle.Render("[" + f.Severity.String() + "]")
 			}
-			fmt.Printf("%d. %s [%s] %s  %s - %s\n", i+1, sev, f.Cluster, titleStyle.Render(f.MITRE), f.TargetID(), f.Title)
+			ruleTag := ""
+			if f.RuleID != "" {
+				ruleTag = "[" + f.RuleID + "] "
+			}
+			supTag := ""
+			if f.Suppressed {
+				supTag = " " + mutedStyle.Render("[EXCEPTED:"+f.ExceptionName+"]")
+			}
+			fmt.Printf("%d. %s %s[%s] %s  %s - %s%s\n", i+1, sev, ruleTag, f.Cluster, titleStyle.Render(f.MITRE), f.TargetID(), f.Title, supTag)
 			fmt.Printf("   Evidence:    %s\n", f.Evidence)
 			fmt.Printf("   Remediation: %s\n\n", okStyle.Render(f.Remediation))
 		}

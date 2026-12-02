@@ -1,0 +1,220 @@
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-WKLD-001
+  name: privileged-container
+  title: Privileged container detected
+  description: Container runs with securityContext.privileged=true, granting full host kernel capabilities and trivial host escape.
+  category: Escape
+  severity: CRITICAL
+  confidence: HIGH
+  mitreLabel: "T1611 Escape to Host"
+  frameworks:
+    mitre: ["T1611"]
+    nsa: ["C-0057"]
+    cis: ["5.2.2"]
+spec:
+  targetKinds: ["Pod"]
+  skipSystemPods: true
+  match:
+    declarative:
+      builtinCheck: pod_privileged_container
+  remediation: "Quarantine Pod if unexpected ('Q') and set securityContext.privileged=false."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-WKLD-002
+  name: host-namespace-sharing
+  title: Pod shares host namespace
+  description: Pod enables hostPID, hostIPC, or hostNetwork, breaking container namespace isolation.
+  category: Escape
+  severity: HIGH
+  confidence: HIGH
+  mitreLabel: "T1611 Escape to Host"
+  frameworks:
+    mitre: ["T1611"]
+    nsa: ["C-0038"]
+    cis: ["5.2.3", "5.2.4", "5.2.5"]
+spec:
+  targetKinds: ["Pod"]
+  skipSystemPods: true
+  match:
+    declarative:
+      builtinCheck: pod_host_namespaces
+  remediation: "Restrict hostPID/hostIPC/hostNetwork via PodSecurity Admission; inspect pod runtime activity."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-WKLD-003
+  name: sensitive-hostpath-mount
+  title: Sensitive hostPath volume mount
+  description: Pod mounts a sensitive host directory or container runtime socket enabling host compromise.
+  category: Escape
+  severity: CRITICAL
+  confidence: HIGH
+  mitreLabel: "T1611 Escape to Host"
+  frameworks:
+    mitre: ["T1611"]
+    nsa: ["C-0045"]
+    cis: ["5.1.1"]
+spec:
+  targetKinds: ["Pod"]
+  skipSystemPods: true
+  match:
+    declarative:
+      builtinCheck: pod_sensitive_hostpath
+  remediation: "Remove sensitive hostPath volume and audit node filesystem integrity."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-WKLD-004
+  name: dangerous-linux-capabilities
+  title: Dangerous Linux capabilities granted
+  description: Container adds high-risk Linux capabilities such as SYS_ADMIN, SYS_PTRACE, SYS_MODULE, or ALL.
+  category: Escape
+  severity: HIGH
+  confidence: HIGH
+  mitreLabel: "T1611 Escape to Host"
+  frameworks:
+    mitre: ["T1611"]
+    nsa: ["C-0046"]
+    cis: ["5.2.8", "5.2.9"]
+spec:
+  targetKinds: ["Pod"]
+  skipSystemPods: true
+  match:
+    declarative:
+      builtinCheck: pod_dangerous_caps
+  remediation: "Drop ALL capabilities and grant only minimal required capabilities."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-WKLD-005
+  name: raw-ip-registry-image
+  title: Container image pulled from raw IP registry
+  description: Container image references an untrusted raw IPv4 registry address instead of a vetted registry hostname.
+  category: SuspiciousWorkload
+  severity: HIGH
+  confidence: HIGH
+  mitreLabel: "T1525 Implant Internal Image"
+  frameworks:
+    mitre: ["T1525"]
+    nsa: ["C-0077"]
+    cis: ["5.5.1"]
+spec:
+  targetKinds: ["Pod"]
+  match:
+    declarative:
+      builtinCheck: pod_raw_ip_image
+  remediation: "Verify image provenance and digest; block untrusted registries via admission policy."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-WKLD-006
+  name: suspicious-cmd-or-env
+  title: Suspicious execution command or hijack environment variable
+  description: Container command, args, or environment variables contain intrusion patterns (reverse shell, curl|sh, cryptominer, LD_PRELOAD).
+  category: Execution
+  severity: CRITICAL
+  confidence: HIGH
+  mitreLabel: "T1059.004 Unix Shell"
+  frameworks:
+    mitre: ["T1059.004", "T1496", "T1027"]
+    nsa: ["C-0016"]
+spec:
+  targetKinds: ["Pod"]
+  match:
+    declarative:
+      builtinCheck: pod_suspicious_cmd_or_env
+  remediation: "Collect evidence ('B'), quarantine Pod ('Q'), and run Live Hunt ('H') for lateral movement."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-WKLD-007
+  name: rogue-static-pod
+  title: Unexpected Static Pod detected
+  description: Kubelet mirror pod is not a recognized control-plane static pod, indicating possible node-level manifest persistence.
+  category: Persistence
+  severity: CRITICAL
+  confidence: HIGH
+  mitreLabel: "T1543 Static Pod Persistence"
+  frameworks:
+    mitre: ["T1543"]
+    nsa: ["C-0015"]
+spec:
+  targetKinds: ["Pod"]
+  match:
+    declarative:
+      builtinCheck: pod_rogue_static
+  remediation: "Inspect /etc/kubernetes/manifests on the host node immediately and run deep node hunt."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-WKLD-008
+  name: standalone-naked-pod
+  title: Standalone (naked) Pod without controller owner
+  description: Non-system Pod has no OwnerReferences and is not a static mirror pod, typical of ad-hoc attacker shells.
+  category: SuspiciousWorkload
+  severity: MEDIUM
+  confidence: MEDIUM
+  mitreLabel: "T1610 Deploy Container"
+  frameworks:
+    mitre: ["T1610"]
+    nsa: ["C-0015"]
+spec:
+  targetKinds: ["Pod"]
+  match:
+    declarative:
+      builtinCheck: pod_naked
+  remediation: "Verify who created this ad-hoc Pod; collect evidence ('B') before deleting if unauthorized."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-WKLD-009
+  name: ephemeral-debug-container
+  title: Ephemeral debug container attached
+  description: Pod has one or more ephemeralContainers attached, which may indicate debugging or unauthorized runtime inspection.
+  category: Execution
+  severity: HIGH
+  confidence: HIGH
+  mitreLabel: "T1609 Container Admin Command"
+  frameworks:
+    mitre: ["T1609"]
+    nsa: ["C-0002"]
+spec:
+  targetKinds: ["Pod"]
+  match:
+    declarative:
+      builtinCheck: pod_ephemeral_containers
+  remediation: "Confirm whether an authorized operator attached kubectl debug or k666s IR; correlate with Audit Log."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-WKLD-010
+  name: high-priv-sa-token-mount
+  title: Pod mounts high-privilege ServiceAccount token
+  description: Non-system Pod automounts a ServiceAccount bound to high-privilege RBAC rules.
+  category: PrivEsc
+  severity: HIGH
+  confidence: HIGH
+  mitreLabel: "T1528 Steal Application Access Token"
+  frameworks:
+    mitre: ["T1528"]
+    nsa: ["C-0034"]
+    cis: ["5.1.6"]
+spec:
+  targetKinds: ["Pod"]
+  skipSystemNamespaces: true
+  match:
+    declarative:
+      builtinCheck: pod_high_priv_sa
+  remediation: "Set automountServiceAccountToken: false or scope down the ServiceAccount's RBAC permissions."

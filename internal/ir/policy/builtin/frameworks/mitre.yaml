@@ -1,0 +1,73 @@
+apiVersion: k666s.io/v1alpha1
+kind: Framework
+metadata:
+  id: mitre
+  name: MITRE ATT&CK for Containers
+  version: "v15"
+  description: Adversarial tactics and techniques targeting Kubernetes clusters and container workloads.
+spec:
+  controls:
+    - id: T1611
+      name: Escape to Host
+      weight: 3.0
+      ruleIDs: ["K6S-WKLD-001", "K6S-WKLD-002", "K6S-WKLD-003", "K6S-WKLD-004", "K6S-HARD-001", "K6S-HARD-002", "K6S-HARD-004", "K6S-HARD-005", "K6S-HARD-007"]
+    - id: T1078
+      name: Valid Accounts & Anonymous Access
+      weight: 3.0
+      ruleIDs: ["K6S-RBAC-001", "K6S-RBAC-002"]
+    - id: T1098
+      name: Account & RBAC Manipulation
+      weight: 2.5
+      ruleIDs: ["K6S-RBAC-003", "K6S-RBAC-005"]
+    - id: T1484
+      name: Indirect Privilege Escalation
+      weight: 2.0
+      ruleIDs: ["K6S-RBAC-004"]
+    - id: T1528
+      name: Steal Application Access Token
+      weight: 2.0
+      ruleIDs: ["K6S-WKLD-010"]
+    - id: T1552.001
+      name: Credentials in Container Environment
+      weight: 1.5
+      ruleIDs: ["K6S-HARD-006"]
+    - id: T1556
+      name: Admission Webhook Backdoor
+      weight: 2.5
+      ruleIDs: ["K6S-PERS-001"]
+    - id: T1543
+      name: Static Pod Persistence
+      weight: 3.0
+      ruleIDs: ["K6S-WKLD-007"]
+    - id: T1053.003
+      name: Scheduled CronJob Persistence
+      weight: 2.0
+      ruleIDs: ["K6S-PERS-002"]
+    - id: T1610
+      name: Deploy Container / DaemonSet Persistence
+      weight: 2.0
+      ruleIDs: ["K6S-WKLD-008", "K6S-PERS-003"]
+    - id: T1609
+      name: Container Administration Command
+      weight: 1.5
+      ruleIDs: ["K6S-WKLD-009"]
+    - id: T1059.004
+      name: Suspicious Command / Shell Execution
+      weight: 2.5
+      ruleIDs: ["K6S-WKLD-006"]
+    - id: T1525
+      name: Implant Internal Image (Raw IP Registry)
+      weight: 2.0
+      ruleIDs: ["K6S-WKLD-005"]
+    - id: T1557
+      name: Adversary-in-the-Middle (ExternalIPs)
+      weight: 2.0
+      ruleIDs: ["K6S-NET-001"]
+    - id: T1040
+      name: Cleartext Ingress Traffic
+      weight: 1.0
+      ruleIDs: ["K6S-NET-003"]
+    - id: T1021
+      name: Lateral Movement (Missing NetworkPolicy)
+      weight: 1.0
+      ruleIDs: ["K6S-NET-004"]

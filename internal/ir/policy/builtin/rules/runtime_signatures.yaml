@@ -1,0 +1,149 @@
+apiVersion: k666s.io/v1alpha1
+kind: RuntimeSignaturePack
+metadata:
+  id: K6S-RT-PACK-001
+  name: builtin-runtime-signatures
+  title: Built-in Falco/Tracee-inspired Kubernetes Runtime Intrusion Signatures
+  category: Runtime
+  severity: HIGH
+spec:
+  riskyPorts:
+    3333: "Mining pool / stratum port"
+    4444: "Metasploit / reverse shell default port"
+    5555: "Common backdoor / mining port"
+    6666: "Common IRC / C2 port"
+    6667: "IRC C2 port"
+    7777: "Common C2 / mining port"
+    9001: "Tor / common reverse shell port"
+    14433: "Mining pool TLS port"
+    14444: "Mining pool stratum port"
+    45700: "Mining pool port"
+  imdsIPs:
+    - "169.254.169.254"
+    - "100.100.100.200"
+    - "fd00:ec2::254"
+  webParentProcs:
+    - "nginx"
+    - "apache2"
+    - "httpd"
+    - "java"
+    - "node"
+    - "nodejs"
+    - "python"
+    - "python3"
+    - "ruby"
+    - "php-fpm"
+    - "php"
+    - "envoy"
+    - "caddy"
+    - "gunicorn"
+    - "uwsgi"
+    - "uvicorn"
+    - "dotnet"
+    - "tomcat"
+  shellChildProcs:
+    - "sh"
+    - "bash"
+    - "dash"
+    - "ash"
+    - "zsh"
+    - "curl"
+    - "wget"
+    - "nc"
+    - "ncat"
+    - "netcat"
+    - "socat"
+    - "tftp"
+    - "ftp"
+  suspiciousEnvKeys:
+    - "LD_PRELOAD"
+    - "LD_AUDIT"
+    - "BASH_ENV"
+    - "PROMPT_COMMAND"
+    - "PYTHONSTARTUP"
+  benignDeletedPaths:
+    - "/usr/bin/"
+    - "/usr/sbin/"
+    - "/usr/lib/"
+    - "/lib/"
+    - "/bin/"
+    - "/sbin/"
+  highRiskCaps:
+    - "CAP_SYS_ADMIN"
+    - "CAP_SYS_PTRACE"
+    - "CAP_SYS_MODULE"
+    - "CAP_DAC_READ_SEARCH"
+    - "CAP_SYS_RAWIO"
+    - "CAP_BPF"
+  fakeKernelThreadRegex: '^\[k(worker|softirqd|swapd|thread|devtmpfs|integrityd|helper|compactd)'
+  commandSignatures:
+    - id: RT-CMD-001
+      title: "Download-and-execute pipe (curl/wget | sh)"
+      pattern: '(?i)(curl|wget)\s+[^|]+\|\s*(ba)?sh'
+      severity: CRITICAL
+      confidence: HIGH
+      category: Runtime
+      mitre: "T1059.004 Unix Shell"
+      frameworks:
+        mitre: ["T1059.004"]
+      remediation: "Preserve volatile evidence ('B'), quarantine Pod ('Q'), and hunt peer pods/nodes."
+    - id: RT-CMD-002
+      title: "Reverse shell command pattern"
+      pattern: '(?i)/dev/tcp/|nc\s+-[a-z]*e|ncat\s+-[a-z]*e|bash\s+-i\s+>&|mkfifo\s+/tmp|socat\s+.*exec:'
+      severity: CRITICAL
+      confidence: HIGH
+      category: Runtime
+      mitre: "T1059.004 Unix Shell"
+      frameworks:
+        mitre: ["T1059.004"]
+      remediation: "Isolate Pod ('Q') immediately, preserve /proc & network artifacts ('B'), and rotate credentials."
+    - id: RT-CMD-003
+      title: "Cryptominer indicator in process"
+      pattern: '(?i)xmrig|stratum\+tcp|stratum\+ssl|kdevtmpfsi|kinsing|minerd|cpuminer|cryptonight|--donate-level|moneroocean'
+      severity: CRITICAL
+      confidence: HIGH
+      category: Runtime
+      mitre: "T1496 Resource Hijacking"
+      frameworks:
+        mitre: ["T1496"]
+      remediation: "Quarantine workload ('Q'), inspect initial entry vector and persistence CronJobs/Static Pods."
+    - id: RT-CMD-004
+      title: "Encoded or scripted reverse-shell execution"
+      pattern: '(?i)base64\s+-d.*\|\s*(ba)?sh|python[23]?\s+-c\s+[''"].*socket|perl\s+-e\s+[''"].*socket|php\s+-r\s+[''"].*fsockopen|ruby\s+-rsocket'
+      severity: HIGH
+      confidence: HIGH
+      category: Runtime
+      mitre: "T1027 Obfuscated Execution"
+      frameworks:
+        mitre: ["T1027"]
+      remediation: "Preserve volatile evidence ('B'), isolate workload ('Q'), and inspect parent process tree."
+    - id: RT-CMD-005
+      title: "Staged executable in temporary directory"
+      pattern: '(?i)chmod\s+\+x\s+/(tmp|dev/shm|var/tmp)/'
+      severity: HIGH
+      confidence: MEDIUM
+      category: Runtime
+      mitre: "T1105 Ingress Tool Transfer"
+      frameworks:
+        mitre: ["T1105"]
+      remediation: "Inspect staged files in /tmp and /dev/shm and compute hashes before cleanup."
+    - id: RT-CMD-006
+      title: "Container escape utility execution (nsenter/unshare/release_agent)"
+      pattern: '(?i)(nsenter\s+.*--target\s+1|nsenter\s+-t\s*1|unshare\s+-[a-z]*[rpU]|release_agent|notify_on_release|mount\s+.*cgroup|chroot\s+/host)'
+      severity: CRITICAL
+      confidence: HIGH
+      category: Escape
+      mitre: "T1611 Escape to Host"
+      frameworks:
+        mitre: ["T1611"]
+      remediation: "Container escape attempt detected — quarantine Pod ('Q') and audit host node immediately."
+    - id: RT-CMD-007
+      title: "Kubernetes API / ServiceAccount token reconnaissance"
+      pattern: '(?i)(/var/run/secrets/kubernetes\.io/serviceaccount/token|kubectl\s+get\s+secrets|curl\s+.*kubernetes\.default\.svc)'
+      severity: HIGH
+      confidence: MEDIUM
+      category: Discovery
+      mitre: "T1528 Steal Application Access Token"
+      frameworks:
+        mitre: ["T1528"]
+      remediation: "Verify whether this workload is authorized to query the Kubernetes API; audit RBAC permissions."

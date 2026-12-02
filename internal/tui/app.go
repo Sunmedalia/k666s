@@ -321,16 +321,26 @@ func (a *App) fetchIRScanCmd() tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		mc := a.buildIRMultiClient(ctxs)
-		rep := ir.ScanMultiCluster(ctx, mc, ns, win)
+		cfg, _ := ir.LoadIRConfig("")
+		scanOpts := ir.ScanOptions{Window: win}
+		if cfg != nil {
+			scanOpts.PolicyDir = cfg.PolicyDir
+			scanOpts.ExceptionFiles = cfg.Exceptions
+			scanOpts.Frameworks = cfg.Frameworks
+		}
+		rep := ir.ScanMultiClusterWithOptions(ctx, mc, ns, scanOpts)
 		return irScanLoadedMsg{seq: seq, report: rep}
 	}
 }
 
 func defaultProbeImage() string {
+	if cfg, err := ir.LoadIRConfig(""); err == nil && cfg != nil {
+		return cfg.ResolveProbeImage("", false)
+	}
 	if v := strings.TrimSpace(os.Getenv("K666S_IR_PROBE_IMAGE")); v != "" {
 		return v
 	}
-	return "busybox:1.36"
+	return ir.DefaultProbeImage
 }
 
 func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string) tea.Cmd {
@@ -1479,6 +1489,12 @@ func (a *App) handleIRViewKey(msg tea.KeyMsg, paneH int) (tea.Model, tea.Cmd) {
 		lbl := a.ir.cycleWindow()
 		a.setToast("IR timeline window -> "+lbl, false)
 		return a, a.fetchIRScanCmd()
+	case "F":
+		if a.ir.activeTab == irTabFindings {
+			lbl := a.ir.cycleFindingFilter()
+			a.setToast("IR findings filter -> "+lbl, false)
+		}
+		return a, nil
 	case "H":
 		a.modal.openIRHunt(defaultProbeImage())
 		return a, nil

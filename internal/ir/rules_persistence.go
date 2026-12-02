@@ -243,13 +243,17 @@ func inspectAdmissionWebhook(
 		return nil
 	}
 
+	whKind := k8s.KindMutatingWebhooks
+	if whType == "ValidatingWebhook" {
+		whKind = k8s.KindValidatingWebhooks
+	}
 	target := cfgName + "/" + whName
 	out = append(out, IRFinding{
 		Cluster:     cluster,
 		Severity:    sev,
 		Category:    "Persistence",
 		MITRE:       "T1556 Admission Webhook Backdoor",
-		Kind:        k8s.KindClusterRoles, // Cluster-scoped fallback for view jump
+		Kind:        whKind,
 		Name:        cfgName,
 		Title:       fmt.Sprintf("%s %s warrants audit", whType, target),
 		Evidence:    fmt.Sprintf("%s %s: %s", whType, target, strings.Join(reasons, "; ")),

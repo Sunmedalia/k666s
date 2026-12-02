@@ -16,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
+	"k666s/internal/ir/policy"
 	"k666s/internal/k8s"
 )
 
@@ -58,6 +59,17 @@ func RenderMarkdownReport(rep *MultiIRReport) string {
 		b.WriteString("## Scope & Permission Warnings\n\n")
 		for _, w := range rep.Warnings {
 			b.WriteString(fmt.Sprintf("- %s\n", w))
+		}
+		b.WriteString("\n")
+	}
+
+	if len(rep.Compliance) > 0 {
+		b.WriteString("## Compliance Framework Scorecard\n\n")
+		b.WriteString("| Framework | Version | Score | Passed | Failed | Excepted | Total |\n")
+		b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: |\n")
+		for _, c := range rep.Compliance {
+			b.WriteString(fmt.Sprintf("| %s (`%s`) | %s | **%.1f%%** | %d | %d | %d | %d |\n",
+				c.FrameworkName, c.FrameworkID, c.Version, c.ScorePercent, c.Passed, c.Failed, c.Excepted, c.TotalControls))
 		}
 		b.WriteString("\n")
 	}
@@ -121,7 +133,40 @@ func RenderMarkdownReport(rep *MultiIRReport) string {
 	return b.String()
 }
 
-// ExportReport writes the report in JSON or Markdown format to outPath (or auto-generates a filename when outPath is empty).
+// RenderSARIFReport serializes a MultiIRReport into SARIF 2.1.0 JSON format.
+func RenderSARIFReport(rep *MultiIRReport, toolVersion string) ([]byte, error) {
+	if rep == nil {
+		return nil, fmt.Errorf("no IR report to render as SARIF")
+	}
+	var rules []*policy.SecurityRule
+	if eng, err := policy.DefaultEngine(); err == nil && eng != nil {
+		rules = eng.Rules()
+	}
+	inputs := make([]policy.SARIFInputFinding, 0, len(rep.Findings))
+	for _, f := range rep.Findings {
+		inputs = append(inputs, policy.SARIFInputFinding{
+			RuleID:        f.RuleID,
+			Severity:      f.Severity.String(),
+			Confidence:    f.Confidence,
+			Category:      f.Category,
+			MITRE:         f.MITRE,
+			Frameworks:    f.Frameworks,
+			Cluster:       f.Cluster,
+			Kind:          string(f.Kind),
+			Namespace:     f.Namespace,
+			Name:          f.Name,
+			Title:         f.Title,
+			Evidence:      f.Evidence,
+			Remediation:   f.Remediation,
+			Suppressed:    f.Suppressed,
+			ExceptionName: f.ExceptionName,
+		})
+	}
+	return policy.RenderSARIF(toolVersion, rules, inputs)
+}
+
+// ExportReport writes the report in JSON, Markdown, or SARIF 2.1.0 format to outPath
+// (or auto-generates a filename when outPath is empty).
 func ExportReport(rep *MultiIRReport, format, outPath string) (string, error) {
 	if rep == nil {
 		return "", fmt.Errorf("no IR report to export")
@@ -141,8 +186,11 @@ func ExportReport(rep *MultiIRReport, format, outPath string) (string, error) {
 	case "md", "markdown":
 		ext = ".md"
 		data = []byte(RenderMarkdownReport(rep))
+	case "sarif":
+		ext = ".sarif.json"
+		data, err = RenderSARIFReport(rep, "k666s")
 	default:
-		return "", fmt.Errorf("unsupported export format %q (use json or md)", format)
+		return "", fmt.Errorf("unsupported export format %q (use json, md, or sarif)", format)
 	}
 	if err != nil {
 		return "", err

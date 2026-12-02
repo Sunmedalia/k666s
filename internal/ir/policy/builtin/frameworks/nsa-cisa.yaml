@@ -1,0 +1,69 @@
+apiVersion: k666s.io/v1alpha1
+kind: Framework
+metadata:
+  id: nsa
+  name: NSA-CISA Kubernetes Hardening Guide
+  version: "v1.2"
+  description: NSA and CISA Kubernetes hardening controls covering Pod security, network isolation, RBAC, and secrets.
+spec:
+  controls:
+    - id: C-0057
+      name: Privileged Containers & PodSecurity Admission
+      weight: 3.0
+      ruleIDs: ["K6S-WKLD-001", "K6S-HARD-007", "K6S-PERS-002", "K6S-PERS-003"]
+    - id: C-0038
+      name: Host PID/IPC/Network & Process Namespace Isolation
+      weight: 2.5
+      ruleIDs: ["K6S-WKLD-002", "K6S-HARD-005"]
+    - id: C-0045
+      name: HostPath Mount Restrictions
+      weight: 2.5
+      ruleIDs: ["K6S-WKLD-003"]
+    - id: C-0046
+      name: Insecure Linux Capabilities
+      weight: 2.0
+      ruleIDs: ["K6S-WKLD-004"]
+    - id: C-0016
+      name: Allow Privilege Escalation & Suspicious Execution
+      weight: 2.0
+      ruleIDs: ["K6S-HARD-001", "K6S-WKLD-006"]
+    - id: C-0013
+      name: Non-Root Containers
+      weight: 2.0
+      ruleIDs: ["K6S-HARD-002"]
+    - id: C-0017
+      name: Immutable Container Root Filesystem
+      weight: 1.5
+      ruleIDs: ["K6S-HARD-003"]
+    - id: C-0055
+      name: Seccomp Profile Enforcement
+      weight: 1.5
+      ruleIDs: ["K6S-HARD-004"]
+    - id: C-0012
+      name: Credentials in Environment Variables
+      weight: 1.5
+      ruleIDs: ["K6S-HARD-006"]
+    - id: C-0007
+      name: Anonymous Access Disabled
+      weight: 3.0
+      ruleIDs: ["K6S-RBAC-001"]
+    - id: C-0035
+      name: Least-Privilege Cluster Admin & RBAC
+      weight: 3.0
+      ruleIDs: ["K6S-RBAC-002", "K6S-RBAC-003", "K6S-RBAC-004", "K6S-RBAC-005"]
+    - id: C-0034
+      name: Automatic Mapping of ServiceAccount Tokens
+      weight: 2.0
+      ruleIDs: ["K6S-WKLD-010"]
+    - id: C-0030
+      name: Network Policies & External Exposure
+      weight: 1.5
+      ruleIDs: ["K6S-NET-001", "K6S-NET-002", "K6S-NET-003", "K6S-NET-004"]
+    - id: C-0050
+      name: Admission Webhook Security
+      weight: 2.0
+      ruleIDs: ["K6S-PERS-001"]
+    - id: C-0077
+      name: Trusted Image Registries
+      weight: 1.5
+      ruleIDs: ["K6S-WKLD-005"]

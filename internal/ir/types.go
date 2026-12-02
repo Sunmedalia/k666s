@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"k666s/internal/ir/policy"
 	"k666s/internal/k8s"
 )
 
@@ -53,22 +54,30 @@ func ParseSeverity(s string) Severity {
 	}
 }
 
-// IRFinding represents a single security or intrusion finding mapped to MITRE ATT&CK.
+// IRFinding represents a single security or intrusion finding mapped to MITRE ATT&CK and compliance frameworks.
 type IRFinding struct {
-	Cluster     string           `json:"cluster"`
-	Severity    Severity         `json:"severity"`
-	SeverityStr string           `json:"severityLabel"`
-	Category    string           `json:"category"`
-	MITRE       string           `json:"mitre"`
-	Kind        k8s.ResourceKind `json:"kind"`
-	Namespace   string           `json:"namespace,omitempty"`
-	Name        string           `json:"name"`
-	NodeName    string           `json:"nodeName,omitempty"`
-	Title       string           `json:"title"`
-	Evidence    string           `json:"evidence"`
-	Remediation string           `json:"remediation"`
-	Source      string           `json:"source,omitempty"` // "runtime" for live hunt findings
-	Timestamp   time.Time        `json:"timestamp,omitempty"`
+	RuleID        string              `json:"ruleID,omitempty"`
+	Cluster       string              `json:"cluster"`
+	Severity      Severity            `json:"severity"`
+	SeverityStr   string              `json:"severityLabel"`
+	Confidence    string              `json:"confidence,omitempty"`
+	Category      string              `json:"category"`
+	MITRE         string              `json:"mitre"`
+	Frameworks    map[string][]string `json:"frameworks,omitempty"`
+	Kind          k8s.ResourceKind    `json:"kind"`
+	Namespace     string              `json:"namespace,omitempty"`
+	Name          string              `json:"name"`
+	NodeName      string              `json:"nodeName,omitempty"`
+	ContainerName string              `json:"containerName,omitempty"`
+	PID           string              `json:"pid,omitempty"`
+	ProcessTree   string              `json:"processTree,omitempty"`
+	Title         string              `json:"title"`
+	Evidence      string              `json:"evidence"`
+	Remediation   string              `json:"remediation"`
+	Source        string              `json:"source,omitempty"` // "runtime" for live hunt findings
+	Suppressed    bool                `json:"suppressed,omitempty"`
+	ExceptionName string              `json:"exceptionName,omitempty"`
+	Timestamp     time.Time           `json:"timestamp,omitempty"`
 }
 
 // TargetID returns namespace/name or name for cluster-scoped resources.
@@ -256,23 +265,25 @@ type ClusterStatus struct {
 	Error         string `json:"error,omitempty"`
 }
 
-// MultiIRReport aggregates all control-plane findings, timeline events, node risks, and runtime hunts.
+// MultiIRReport aggregates all control-plane findings, compliance scores, timeline events, node risks, and runtime hunts.
 type MultiIRReport struct {
-	GeneratedAt     time.Time             `json:"generatedAt"`
-	Namespace       string                `json:"namespace"`
-	Window          time.Duration         `json:"window"`
-	Clusters        []ClusterStatus       `json:"clusters"`
-	Findings        []IRFinding           `json:"findings"`
-	Timeline        []TimelineEvent       `json:"timeline"`
-	NodeRisks       []NodeRisk            `json:"nodeRisks"`
-	QuarantinedPods []QuarantinedPod      `json:"quarantinedPods"`
-	RuntimeResults  []RuntimeTargetResult `json:"runtimeResults,omitempty"`
-	Warnings        []string              `json:"warnings,omitempty"`
-	CriticalCount   int                   `json:"criticalCount"`
-	HighCount       int                   `json:"highCount"`
-	MediumCount     int                   `json:"mediumCount"`
-	LowCount        int                   `json:"lowCount"`
-	InfoCount       int                   `json:"infoCount"`
+	GeneratedAt     time.Time               `json:"generatedAt"`
+	Namespace       string                  `json:"namespace"`
+	Window          time.Duration           `json:"window"`
+	Clusters        []ClusterStatus         `json:"clusters"`
+	Findings        []IRFinding             `json:"findings"`
+	Compliance      []policy.FrameworkScore `json:"compliance,omitempty"`
+	SuppressedCount int                     `json:"suppressedCount,omitempty"`
+	Timeline        []TimelineEvent         `json:"timeline"`
+	NodeRisks       []NodeRisk              `json:"nodeRisks"`
+	QuarantinedPods []QuarantinedPod        `json:"quarantinedPods"`
+	RuntimeResults  []RuntimeTargetResult   `json:"runtimeResults,omitempty"`
+	Warnings        []string                `json:"warnings,omitempty"`
+	CriticalCount   int                     `json:"criticalCount"`
+	HighCount       int                     `json:"highCount"`
+	MediumCount     int                     `json:"mediumCount"`
+	LowCount        int                     `json:"lowCount"`
+	InfoCount       int                     `json:"infoCount"`
 }
 
 // Summary returns a concise English status string for TUI headers and CLI banners.

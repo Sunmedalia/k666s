@@ -300,7 +300,7 @@ func analyzeWorkloadsAndPods(snap *k8s.IRSnapshot, highPrivSAs map[string]string
 							NodeName:    p.Spec.NodeName,
 							Title:       pat.label,
 							Evidence:    fmt.Sprintf("Container %s cmd/args: %s", c.Name, truncateEvidence(cmdStr, 180)),
-							Remediation: "Collect evidence ('E'), quarantine Pod ('Q'), and run Live Hunt ('H') for lateral movement",
+							Remediation: "Collect evidence ('B'), quarantine Pod ('Q'), and run Live Hunt ('H') for lateral movement",
 							Timestamp:   p.CreationTimestamp.Time,
 						})
 						break

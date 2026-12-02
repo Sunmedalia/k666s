@@ -1,0 +1,198 @@
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-HARD-001
+  name: allow-privilege-escalation
+  title: Container allows privilege escalation
+  description: Container does not explicitly set securityContext.allowPrivilegeEscalation=false.
+  category: Hardening
+  severity: MEDIUM
+  confidence: HIGH
+  mitreLabel: "T1611 Escape to Host"
+  frameworks:
+    mitre: ["T1611"]
+    nsa: ["C-0016"]
+    cis: ["5.2.6"]
+spec:
+  engine: cel
+  targetKinds: ["Pod"]
+  skipSystemPods: true
+  skipSystemNamespaces: true
+  match:
+    cel: |
+      allContainers(object).exists(c,
+        !('securityContext' in c) ||
+        !('allowPrivilegeEscalation' in c.securityContext) ||
+        c.securityContext.allowPrivilegeEscalation != false
+      )
+  evidenceTemplate: "Pod {{.Namespace}}/{{.Name}} has container(s) without securityContext.allowPrivilegeEscalation=false"
+  remediation: "Set securityContext.allowPrivilegeEscalation: false on all containers."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-HARD-002
+  name: run-as-non-root-missing
+  title: Container may run as root (runAsNonRoot not enforced)
+  description: Neither Pod nor Container enforces runAsNonRoot=true.
+  category: Hardening
+  severity: MEDIUM
+  confidence: HIGH
+  mitreLabel: "T1611 Escape to Host"
+  frameworks:
+    mitre: ["T1611"]
+    nsa: ["C-0013"]
+    cis: ["5.2.7"]
+spec:
+  engine: cel
+  targetKinds: ["Pod"]
+  skipSystemPods: true
+  skipSystemNamespaces: true
+  match:
+    cel: |
+      allContainers(object).exists(c,
+        ('securityContext' in c && 'runAsNonRoot' in c.securityContext)
+          ? c.securityContext.runAsNonRoot != true
+          : (!('securityContext' in object.spec) || !('runAsNonRoot' in object.spec.securityContext) || object.spec.securityContext.runAsNonRoot != true)
+      )
+  evidenceTemplate: "Pod {{.Namespace}}/{{.Name}} does not enforce runAsNonRoot=true across all containers"
+  remediation: "Set securityContext.runAsNonRoot: true and a non-zero runAsUser."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-HARD-003
+  name: writable-root-filesystem
+  title: Container root filesystem is writable
+  description: Container does not set securityContext.readOnlyRootFilesystem=true, allowing attackers to drop binaries or tamper with files.
+  category: Hardening
+  severity: LOW
+  confidence: HIGH
+  mitreLabel: "T1565 Data Manipulation"
+  frameworks:
+    mitre: ["T1565"]
+    nsa: ["C-0017"]
+    cis: ["5.2.12"]
+spec:
+  engine: cel
+  targetKinds: ["Pod"]
+  skipSystemPods: true
+  skipSystemNamespaces: true
+  match:
+    cel: |
+      allContainers(object).exists(c,
+        !('securityContext' in c) ||
+        !('readOnlyRootFilesystem' in c.securityContext) ||
+        c.securityContext.readOnlyRootFilesystem != true
+      )
+  evidenceTemplate: "Pod {{.Namespace}}/{{.Name}} has container(s) without readOnlyRootFilesystem=true"
+  remediation: "Set securityContext.readOnlyRootFilesystem: true and mount emptyDir for writable temp directories."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-HARD-004
+  name: missing-seccomp-profile
+  title: Container missing seccomp profile
+  description: Neither Pod nor Container configures a RuntimeDefault or Localhost seccompProfile.
+  category: Hardening
+  severity: LOW
+  confidence: HIGH
+  mitreLabel: "T1611 Escape to Host"
+  frameworks:
+    mitre: ["T1611"]
+    nsa: ["C-0055"]
+    cis: ["5.7.2"]
+spec:
+  engine: cel
+  targetKinds: ["Pod"]
+  skipSystemPods: true
+  skipSystemNamespaces: true
+  match:
+    cel: |
+      allContainers(object).exists(c,
+        !(
+          ('securityContext' in c && 'seccompProfile' in c.securityContext && 'type' in c.securityContext.seccompProfile && c.securityContext.seccompProfile.type != 'Unconfined') ||
+          ('securityContext' in object.spec && 'seccompProfile' in object.spec.securityContext && 'type' in object.spec.securityContext.seccompProfile && object.spec.securityContext.seccompProfile.type != 'Unconfined')
+        )
+      )
+  evidenceTemplate: "Pod {{.Namespace}}/{{.Name}} lacks a RuntimeDefault or Localhost seccompProfile"
+  remediation: "Set spec.securityContext.seccompProfile.type: RuntimeDefault."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-HARD-005
+  name: share-process-namespace
+  title: Pod enables shareProcessNamespace
+  description: Containers inside the Pod share a PID namespace, enabling cross-container process inspection and signaling.
+  category: Hardening
+  severity: MEDIUM
+  confidence: HIGH
+  mitreLabel: "T1611 Escape to Host"
+  frameworks:
+    mitre: ["T1611"]
+    nsa: ["C-0038"]
+spec:
+  engine: cel
+  targetKinds: ["Pod"]
+  skipSystemPods: true
+  skipSystemNamespaces: true
+  match:
+    cel: |
+      'shareProcessNamespace' in object.spec && object.spec.shareProcessNamespace == true
+  evidenceTemplate: "Pod {{.Namespace}}/{{.Name}} sets spec.shareProcessNamespace=true"
+  remediation: "Disable shareProcessNamespace unless strictly required for a vetted sidecar architecture."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-HARD-006
+  name: hardcoded-secret-env
+  title: Hardcoded sensitive credential in container environment
+  description: Container spec embeds a literal sensitive credential in env[].value instead of secretKeyRef or mounted volume.
+  category: Hardening
+  severity: MEDIUM
+  confidence: MEDIUM
+  mitreLabel: "T1552.001 Credentials in Files/Env"
+  frameworks:
+    mitre: ["T1552.001"]
+    nsa: ["C-0012"]
+    cis: ["5.4.1"]
+spec:
+  targetKinds: ["Pod"]
+  skipSystemPods: true
+  skipSystemNamespaces: true
+  match:
+    declarative:
+      builtinCheck: pod_hardcoded_secret_env
+  remediation: "Move sensitive values to Kubernetes Secrets or an external secrets manager and mount as files."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-HARD-007
+  name: namespace-missing-psa-enforce
+  title: Namespace lacks PodSecurity Admission enforce label
+  description: Non-system Namespace does not enforce a PodSecurity Admission standard (baseline or restricted).
+  category: Hardening
+  severity: LOW
+  confidence: HIGH
+  mitreLabel: "T1611 Escape to Host"
+  frameworks:
+    mitre: ["T1611"]
+    nsa: ["C-0057"]
+    cis: ["5.2.1"]
+spec:
+  engine: cel
+  targetKinds: ["Namespace"]
+  skipSystemNamespaces: true
+  match:
+    cel: |
+      !isSystemNS && (
+        !('metadata' in object) ||
+        !('labels' in object.metadata) ||
+        !('pod-security.kubernetes.io/enforce' in object.metadata.labels)
+      )
+  evidenceTemplate: "Namespace {{.Name}} has no pod-security.kubernetes.io/enforce label configured"
+  remediation: "Label namespace with pod-security.kubernetes.io/enforce=baseline or restricted."

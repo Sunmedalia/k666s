@@ -37,10 +37,19 @@ var irWindowOptions = []struct {
 	{"All", 0},
 }
 
+var irFindingFilters = []string{
+	"All",
+	"CRIT+HIGH",
+	"MITRE",
+	"NSA",
+	"CIS",
+}
+
 type irView struct {
 	report         *ir.MultiIRReport
 	activeTab      irTabKind
 	windowIdx      int
+	findingFilter  int
 	selectedCtxs   []string
 	hunting        bool
 	scanning       bool
@@ -53,6 +62,52 @@ func newIRView() irView {
 	return irView{
 		windowIdx: 2, // default 24h
 	}
+}
+
+func (v *irView) cycleFindingFilter() string {
+	v.findingFilter = (v.findingFilter + 1) % len(irFindingFilters)
+	v.cursors[irTabFindings] = 0
+	v.offsets[irTabFindings] = 0
+	return irFindingFilters[v.findingFilter]
+}
+
+func (v *irView) findingFilterLabel() string {
+	if v.findingFilter >= 0 && v.findingFilter < len(irFindingFilters) {
+		return irFindingFilters[v.findingFilter]
+	}
+	return "All"
+}
+
+func (v *irView) filteredFindings() []ir.IRFinding {
+	if v.report == nil || len(v.report.Findings) == 0 {
+		return nil
+	}
+	mode := v.findingFilterLabel()
+	if mode == "All" {
+		return v.report.Findings
+	}
+	var out []ir.IRFinding
+	for _, f := range v.report.Findings {
+		switch mode {
+		case "CRIT+HIGH":
+			if f.Severity <= ir.SeverityHigh {
+				out = append(out, f)
+			}
+		case "MITRE":
+			if f.MITRE != "" || len(f.Frameworks["mitre"]) > 0 {
+				out = append(out, f)
+			}
+		case "NSA":
+			if len(f.Frameworks["nsa"]) > 0 {
+				out = append(out, f)
+			}
+		case "CIS":
+			if len(f.Frameworks["cis"]) > 0 {
+				out = append(out, f)
+			}
+		}
+	}
+	return out
 }
 
 func (v *irView) windowDuration() time.Duration {
@@ -125,7 +180,7 @@ func (v *irView) activeLen() int {
 	}
 	switch v.activeTab {
 	case irTabFindings:
-		return len(v.report.Findings)
+		return len(v.filteredFindings())
 	case irTabTimeline:
 		return len(v.report.Timeline)
 	case irTabLiveHunt:
@@ -140,7 +195,7 @@ func (v *irView) activeLen() int {
 func (v *irView) clampCursors() {
 	lens := [4]int{}
 	if v.report != nil {
-		lens[0] = len(v.report.Findings)
+		lens[0] = len(v.filteredFindings())
 		lens[1] = len(v.report.Timeline)
 		lens[2] = len(v.report.RuntimeResults)
 		lens[3] = len(v.report.NodeRisks)
@@ -188,14 +243,15 @@ func (v *irView) move(delta, visibleRows int) {
 }
 
 func (v *irView) selectedFinding() *ir.IRFinding {
-	if v.report == nil || len(v.report.Findings) == 0 {
+	findings := v.filteredFindings()
+	if len(findings) == 0 {
 		return nil
 	}
 	i := v.cursors[irTabFindings]
-	if i < 0 || i >= len(v.report.Findings) {
+	if i < 0 || i >= len(findings) {
 		return nil
 	}
-	f := v.report.Findings[i]
+	f := findings[i]
 	return &f
 }
 
@@ -382,23 +438,55 @@ func (v *irView) renderFindingsTab(w, h int, focused bool) []string {
 	if v.report == nil {
 		return []string{"", styleMuted.Render("  Initializing control-plane intrusion scan...")}
 	}
-	if len(v.report.Findings) == 0 {
-		return []string{
+	var lines []string
+	if len(v.report.Compliance) > 0 || v.findingFilterLabel() != "All" {
+		var parts []string
+		for _, c := range v.report.Compliance {
+			st := styleOK
+			if c.ScorePercent < 60 {
+				st = styleErr
+			} else if c.ScorePercent < 85 {
+				st = styleWarn
+			}
+			parts = append(parts, st.Render(fmt.Sprintf("%s:%.0f%%", strings.ToUpper(c.FrameworkID), c.ScorePercent)))
+		}
+		filterPill := stylePillOff.Render("Filter(F): " + v.findingFilterLabel())
+		if v.findingFilterLabel() != "All" {
+			filterPill = stylePillOn.Render("Filter(F): " + v.findingFilterLabel())
+		}
+		supInfo := ""
+		if v.report.SuppressedCount > 0 {
+			supInfo = "  " + styleMuted.Render(fmt.Sprintf("Excepted:%d", v.report.SuppressedCount))
+		}
+		scoreLine := " " + styleSubTitle.Render("Compliance:") + " " + strings.Join(parts, " | ") + "  " + filterPill + supInfo
+		lines = append(lines, scoreLine)
+	}
+
+	findings := v.filteredFindings()
+	if len(findings) == 0 {
+		if len(v.report.Findings) > 0 {
+			return append(lines,
+				"",
+				"  "+styleMuted.Render(fmt.Sprintf("No findings match filter [%s]. Press 'F' to cycle filter.", v.findingFilterLabel())),
+			)
+		}
+		return append(lines,
 			"",
-			"  " + styleOK.Render("OK: No control-plane intrusion indicators detected."),
+			"  "+styleOK.Render("OK: No control-plane intrusion indicators detected."),
 			"",
-			styleMuted.Render("  Active IR Checks (MITRE ATT&CK):"),
-			styleMuted.Render("   - Escape: privileged, hostPID/hostIPC/hostNet, sensitive hostPath, dangerous caps"),
+			styleMuted.Render("  Active IR Checks (MITRE ATT&CK / NSA-CISA / CIS):"),
+			styleMuted.Render("   - Escape & Hardening: privileged, hostNS, hostPath, caps, seccomp, runAsNonRoot, PSA"),
 			styleMuted.Render("   - Persistence: rogue Static Pods, suspicious CronJobs/DaemonSets, Admission Webhooks"),
-			styleMuted.Render("   - PrivEsc: system:anonymous, wildcard RBAC, impersonate/escalate, secrets/pods-exec SA"),
+			styleMuted.Render("   - PrivEsc: system:anonymous, wildcard RBAC, indirect privesc, aggregated roles, SA tokens"),
 			styleMuted.Render("   - Execution: raw-IP images, curl|sh / reverse-shell / miner cmds, naked Pods"),
 			"",
 			styleMuted.Render("  Tip: Press 'H' to run a concurrent Multi-Pod / Multi-Node Live Runtime & IOC Hunt."),
-		}
+		)
 	}
 
 	detailH := 6
-	listH := maxInt(h-detailH-2, 3)
+	extraTop := len(lines)
+	listH := maxInt(h-detailH-2-extraTop, 3)
 	idx := int(irTabFindings)
 	if v.cursors[idx] >= v.offsets[idx]+listH {
 		v.offsets[idx] = v.cursors[idx] - listH + 1
@@ -407,7 +495,6 @@ func (v *irView) renderFindingsTab(w, h int, focused bool) []string {
 		v.offsets[idx] = v.cursors[idx]
 	}
 
-	var lines []string
 	titleW := maxInt(w-84, 16)
 	lines = append(lines, " "+styleTableHeader.Render(
 		padTrunc("SEV", 9)+" "+
@@ -418,9 +505,9 @@ func (v *irView) renderFindingsTab(w, h int, focused bool) []string {
 			padTrunc("FINDING", titleW),
 	))
 
-	end := minInt(len(v.report.Findings), v.offsets[idx]+listH)
+	end := minInt(len(findings), v.offsets[idx]+listH)
 	for i := v.offsets[idx]; i < end; i++ {
-		f := v.report.Findings[i]
+		f := findings[i]
 		row := fmt.Sprintf(" %s %s %s %s %s %s",
 			padTrunc(f.Severity.String(), 9),
 			padTrunc(f.Cluster, 14),
@@ -445,9 +532,13 @@ func (v *irView) renderFindingsTab(w, h int, focused bool) []string {
 		if sel.Kind == k8s.KindPods && v.isPodQuarantined(sel.Cluster, sel.Namespace, sel.Name) {
 			qTag = " " + styleErr.Render("[QUARANTINED]")
 		}
-		lines = append(lines, " "+styleForIRSeverity(sel.Severity).Bold(true).Render("["+sel.Severity.String()+"] "+sel.MITRE)+
+		ruleTag := ""
+		if sel.RuleID != "" {
+			ruleTag = " [" + sel.RuleID + "]"
+		}
+		lines = append(lines, " "+styleForIRSeverity(sel.Severity).Bold(true).Render("["+sel.Severity.String()+"]"+ruleTag+" "+sel.MITRE)+
 			"  "+styleTitle.Render(sel.Cluster+"/"+sel.TargetID())+qTag+
-			"  "+styleMuted.Render("(Enter: Jump | Q: Quarantine | B: Evidence | E: Report)"))
+			"  "+styleMuted.Render("(Enter: Jump | F: Filter | Q: Quarantine | B: Evidence | E: Report)"))
 		lines = append(lines, " "+styleSubTitle.Render("Evidence:    ")+styleText.Render(padTrunc(sel.Evidence, maxInt(w-15, 20))))
 		lines = append(lines, " "+styleOK.Render("Remediation: ")+styleText.Render(padTrunc(sel.Remediation, maxInt(w-15, 20))))
 	}

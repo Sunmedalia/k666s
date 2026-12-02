@@ -56,7 +56,7 @@ func (c *Client) FetchIRSnapshot(ctx context.Context, namespace string) (*IRSnap
 		mu.Unlock()
 	}
 
-	wg.Add(7)
+	wg.Add(9)
 	go func() {
 		defer wg.Done()
 		baseSnap, err := c.FetchSnapshot(ctx, namespace)
@@ -68,6 +68,26 @@ func (c *Client) FetchIRSnapshot(ctx context.Context, namespace string) (*IRSnap
 			irSnap.Warnings = append(irSnap.Warnings, baseSnap.Warnings...)
 		}
 		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		if ns == metav1.NamespaceAll {
+			if list, err := cs.CoreV1().Namespaces().List(ctx, metav1.ListOptions{}); err == nil {
+				mu.Lock()
+				irSnap.Namespaces = list.Items
+				mu.Unlock()
+			} else {
+				addWarn("namespaces", err)
+			}
+		} else {
+			if nsObj, err := cs.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{}); err == nil && nsObj != nil {
+				mu.Lock()
+				irSnap.Namespaces = []corev1.Namespace{*nsObj}
+				mu.Unlock()
+			} else if err != nil && !apierrors.IsNotFound(err) {
+				addWarn("namespaces", err)
+			}
+		}
 	}()
 	go func() {
 		defer wg.Done()
@@ -127,6 +147,17 @@ func (c *Client) FetchIRSnapshot(ctx context.Context, namespace string) (*IRSnap
 			mu.Unlock()
 		} else {
 			addWarn("validatingwebhookconfigurations", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if list, err := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{}); err == nil {
+			mu.Lock()
+			irSnap.ValidatingAdmissionPolicies = list.Items
+			mu.Unlock()
+		} else if !apierrors.IsNotFound(err) {
+			// Older clusters (< 1.30) return 404 for ValidatingAdmissionPolicies; ignore silently.
+			addWarn("validatingadmissionpolicies", err)
 		}
 	}()
 

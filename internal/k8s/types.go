@@ -45,12 +45,15 @@ const (
 	KindClusterRoles        ResourceKind = "clusterroles"
 	KindRoleBindings        ResourceKind = "rolebindings"
 	KindClusterRoleBindings ResourceKind = "clusterrolebindings"
+	KindMutatingWebhooks    ResourceKind = "mutatingwebhooks"
+	KindValidatingWebhooks  ResourceKind = "validatingwebhooks"
 )
 
 // IsNamespaced returns true if the resource kind is scoped to a namespace.
 func (k ResourceKind) IsNamespaced() bool {
 	switch k {
-	case KindNodes, KindNamespaces, KindPVs, KindStorageClasses, KindClusterRoles, KindClusterRoleBindings:
+	case KindNodes, KindNamespaces, KindPVs, KindStorageClasses, KindClusterRoles, KindClusterRoleBindings,
+		KindMutatingWebhooks, KindValidatingWebhooks:
 		return false
 	default:
 		return true
@@ -112,6 +115,10 @@ func (k ResourceKind) DisplayName() string {
 		return "RoleBindings"
 	case KindClusterRoleBindings:
 		return "ClusterRoleBindings"
+	case KindMutatingWebhooks:
+		return "MutatingWebhooks"
+	case KindValidatingWebhooks:
+		return "ValidatingWebhooks"
 	default:
 		return string(k)
 	}
@@ -318,14 +325,16 @@ type ClusterSnapshot struct {
 // IRSnapshot extends ClusterSnapshot with security- and persistence-relevant resources.
 type IRSnapshot struct {
 	*ClusterSnapshot
-	ClusterName        string
-	CronJobs           []batchv1.CronJob
-	Jobs               []batchv1.Job
-	Ingresses          []networkingv1.Ingress
-	NetworkPolicies    []networkingv1.NetworkPolicy
-	MutatingWebhooks   []admissionv1.MutatingWebhookConfiguration
-	ValidatingWebhooks []admissionv1.ValidatingWebhookConfiguration
-	Warnings           []string
+	ClusterName                 string
+	Namespaces                  []corev1.Namespace
+	CronJobs                    []batchv1.CronJob
+	Jobs                        []batchv1.Job
+	Ingresses                   []networkingv1.Ingress
+	NetworkPolicies             []networkingv1.NetworkPolicy
+	MutatingWebhooks            []admissionv1.MutatingWebhookConfiguration
+	ValidatingWebhooks          []admissionv1.ValidatingWebhookConfiguration
+	ValidatingAdmissionPolicies []admissionv1.ValidatingAdmissionPolicy
+	Warnings                    []string
 }
 
 // QuarantineResult describes the outcome of isolating a Pod with a deny-all NetworkPolicy.

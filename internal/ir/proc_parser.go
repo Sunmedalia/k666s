@@ -234,7 +234,7 @@ func EvaluateRuntimeArtifacts(res *RuntimeTargetResult, ioc *IOCQuery) []IRFindi
 				NodeName:    res.NodeName,
 				Title:       fmt.Sprintf("Running process backed by deleted binary (PID %s)", p.PID),
 				Evidence:    fmt.Sprintf("target=%s pid=%s uid=%s exe=%s cmd=%s", res.TargetLabel(), p.PID, p.UID, p.Exe, truncateEvidence(p.Cmdline, 120)),
-				Remediation: "Collect evidence ('E') and quarantine Pod ('Q') immediately; inspect /proc/" + p.PID + "/exe before termination",
+				Remediation: "Collect evidence ('B') and quarantine Pod ('Q') immediately; inspect /proc/" + p.PID + "/exe before termination",
 				Timestamp:   now,
 			})
 		}
@@ -253,7 +253,7 @@ func EvaluateRuntimeArtifacts(res *RuntimeTargetResult, ioc *IOCQuery) []IRFindi
 					NodeName:    res.NodeName,
 					Title:       fmt.Sprintf("Suspicious live process: %s (PID %s)", pat.label, p.PID),
 					Evidence:    fmt.Sprintf("target=%s pid=%s uid=%s cmd=%s", res.TargetLabel(), p.PID, p.UID, truncateEvidence(p.Cmdline, 140)),
-					Remediation: "Preserve volatile evidence ('E'), isolate workload ('Q'), and hunt peer pods/nodes",
+					Remediation: "Preserve volatile evidence ('B'), isolate workload ('Q'), and hunt peer pods/nodes",
 					Timestamp:   now,
 				})
 				break

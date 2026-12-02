@@ -1,0 +1,41 @@
+apiVersion: k666s.io/v1alpha1
+kind: ExceptionPolicy
+metadata:
+  name: builtin-k666s-ir-probe
+  reason: "k666s temporary node forensic probes are read-only host mounts and auto-deleted"
+  owner: "k666s-builtin"
+spec:
+  ruleIDs:
+    - K6S-WKLD-001
+    - K6S-WKLD-002
+    - K6S-WKLD-003
+    - K6S-WKLD-004
+    - K6S-WKLD-008
+    - K6S-HARD-001
+    - K6S-HARD-002
+    - K6S-HARD-003
+    - K6S-HARD-004
+  kinds: ["Pod"]
+  matchLabels:
+    k666s.io/ir-probe: "true"
+---
+apiVersion: k666s.io/v1alpha1
+kind: ExceptionPolicy
+metadata:
+  name: builtin-cni-daemonsets
+  reason: "Standard CNI network plugins require hostNetwork and hostPath sockets inside dedicated CNI namespaces"
+  owner: "k666s-builtin"
+spec:
+  ruleIDs:
+    - K6S-WKLD-001
+    - K6S-WKLD-002
+    - K6S-WKLD-003
+    - K6S-WKLD-004
+    - K6S-PERS-003
+  namespaces:
+    - calico-system
+    - tigera-operator
+    - cilium-system
+    - kube-flannel
+  kinds: ["Pod", "DaemonSet"]
+  nameRegex: "^(calico-node|cilium|kube-flannel|canal|antrea-agent|weave-net)-.*$"
