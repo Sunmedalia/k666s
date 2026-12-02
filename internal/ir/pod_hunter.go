@@ -15,14 +15,18 @@ import (
 
 // PodHuntOptions configures a concurrent multi-Pod runtime forensic sweep.
 type PodHuntOptions struct {
-	Namespace      string
-	LabelSelector  string
-	PodNames       []string // Optional explicit pod names (ns/name or name)
-	SuspiciousOnly bool     // Only hunt Pods flagged in SuspiciousSet
-	SuspiciousSet  map[string]bool
-	IOC            *IOCQuery
-	Concurrency    int
-	PerPodTimeout  time.Duration
+	Namespace         string
+	LabelSelector     string
+	PodNames          []string // Optional explicit pod names (ns/name or name)
+	SuspiciousOnly    bool     // Only hunt Pods flagged in SuspiciousSet
+	SuspiciousSet     map[string]bool
+	IOC               *IOCQuery
+	Concurrency       int
+	PerPodTimeout     time.Duration
+	ExecMode          string // "exec" (default read-only) or "ephemeral" (explicit opt-in)
+	EphemeralFallback bool   // Opt-in: attach ephemeral debug container when /bin/sh is absent (distroless/scratch)
+	DebugImage        string // Trusted debug image for ephemeral fallback (default: busybox:1.36)
+	DebugProfile      string // "auto" (default, PSA restricted-safe) or "forensic" (adds SYS_PTRACE if allowed)
 }
 
 type podTarget struct {
@@ -226,6 +230,50 @@ head -n 80 %s/modules 2>/dev/null || true
 	return b.String()
 }
 
+// buildEphemeralTargetCollectorScript builds a pure-POSIX collector script designed to execute
+// inside a cdebug-style EphemeralContainer sharing the target container's PID namespace.
+// It locates the target workload's main PID and traverses /proc/<target-pid>/root read-only
+// so distroless/scratch containers without /bin/sh can be inspected thoroughly.
+func buildEphemeralTargetCollectorScript(customPaths []string) string {
+	var b strings.Builder
+	b.WriteString("set +e\n")
+	b.WriteString(`self_pid="$$"
+target_pid=""
+for p in /proc/[0-9]*; do
+  [ -d "$p" ] || continue
+  pid="${p##*/}"
+  [ "$pid" = "$self_pid" ] && continue
+  cmd=$(tr '\0\r\n' '   ' < "$p/cmdline" 2>/dev/null | cut -c1-120)
+  case "$cmd" in *K666S_PROCS*) continue ;; esac
+  if [ -r "$p/root" ]; then
+    if [ -z "$target_pid" ] || [ "$pid" -lt "$target_pid" ] 2>/dev/null; then
+      target_pid="$pid"
+    fi
+  fi
+done
+fs_prefix=""
+[ -n "$target_pid" ] && [ -d "/proc/$target_pid/root" ] && fs_prefix="/proc/$target_pid/root"
+`)
+	// Delegate to the standard collector logic using $fs_prefix dynamically for files/persistence
+	// while reading /proc directly from the shared PID/net namespace.
+	body := buildCollectorScript("__K666S_FSPREFIX__", true, customPaths)
+	body = strings.ReplaceAll(body, "__K666S_FSPREFIX__", "$fs_prefix")
+	// In custom paths, single quotes would prevent $fs_prefix expansion — switch those to double quotes safely.
+	body = strings.ReplaceAll(body, "'$fs_prefix/", "\"$fs_prefix/")
+	body = strings.ReplaceAll(body, "' ] && echo 'FOUND_CUSTOM_PATH:", "\" ] && echo 'FOUND_CUSTOM_PATH:")
+	// Remove node-only /host persistence sections since ephemeral containers run in container context, not /host.
+	if idx := strings.Index(body, `static_dir="$fs_prefix/etc/kubernetes/manifests"`); idx >= 0 {
+		endIdx := strings.Index(body[idx:], "echo '"+markerCustomPaths+"'")
+		if endIdx >= 0 {
+			body = body[:idx] + body[idx+endIdx:]
+		} else {
+			body = body[:idx]
+		}
+	}
+	b.WriteString(body)
+	return b.String()
+}
+
 // HuntPods runs concurrent non-interactive runtime triage across matching Pods in one or more clusters.
 func HuntPods(ctx context.Context, mc *k8s.MultiClient, opts PodHuntOptions) []RuntimeTargetResult {
 	if mc == nil {
@@ -285,7 +333,7 @@ func HuntPods(ctx context.Context, mc *k8s.MultiClient, opts PodHuntOptions) []R
 	if len(targets) == 0 {
 		return nil
 	}
-	return executePodTargets(ctx, targets, opts.IOC, opts.Concurrency, opts.PerPodTimeout)
+	return executePodTargetsWithOptions(ctx, targets, opts)
 }
 
 func shouldHuntPod(cluster string, p *corev1.Pod, explicitSet map[string]bool, suspiciousOnly bool, suspiciousSet map[string]bool) bool {
@@ -312,11 +360,22 @@ func shouldHuntPod(cluster string, p *corev1.Pod, explicitSet map[string]bool, s
 
 // huntSinglePod runs runtime /proc collection directly on an already-fetched Pod without listing its namespace.
 func huntSinglePod(ctx context.Context, client *k8s.Client, cluster string, pod *corev1.Pod, ioc *IOCQuery, timeout time.Duration) []RuntimeTargetResult {
+	return huntSinglePodWithOptions(ctx, client, cluster, pod, PodHuntOptions{
+		IOC:           ioc,
+		PerPodTimeout: timeout,
+		Concurrency:   4,
+	})
+}
+
+func huntSinglePodWithOptions(ctx context.Context, client *k8s.Client, cluster string, pod *corev1.Pod, opts PodHuntOptions) []RuntimeTargetResult {
 	if client == nil || pod == nil || pod.Status.Phase != corev1.PodRunning {
 		return nil
 	}
-	if timeout <= 0 {
-		timeout = 6 * time.Second
+	if opts.PerPodTimeout <= 0 {
+		opts.PerPodTimeout = 6 * time.Second
+	}
+	if opts.Concurrency <= 0 {
+		opts.Concurrency = 4
 	}
 	targets := make([]podTarget, 0, len(pod.Spec.Containers))
 	for _, c := range pod.Spec.Containers {
@@ -332,19 +391,54 @@ func huntSinglePod(ctx context.Context, client *k8s.Client, cluster string, pod 
 	if len(targets) == 0 {
 		return nil
 	}
-	return executePodTargets(ctx, targets, ioc, 4, timeout)
+	return executePodTargetsWithOptions(ctx, targets, opts)
 }
 
 func executePodTargets(ctx context.Context, targets []podTarget, ioc *IOCQuery, concurrency int, perPodTimeout time.Duration) []RuntimeTargetResult {
+	return executePodTargetsWithOptions(ctx, targets, PodHuntOptions{
+		IOC:           ioc,
+		Concurrency:   concurrency,
+		PerPodTimeout: perPodTimeout,
+	})
+}
+
+func executePodTargetsWithOptions(ctx context.Context, targets []podTarget, opts PodHuntOptions) []RuntimeTargetResult {
+	ioc := opts.IOC
 	if ioc != nil {
 		ioc.Compile()
 	}
+	concurrency := opts.Concurrency
+	if concurrency <= 0 {
+		concurrency = 12
+	}
+	perPodTimeout := opts.PerPodTimeout
+	if perPodTimeout <= 0 {
+		perPodTimeout = 6 * time.Second
+	}
+	execMode := strings.ToLower(strings.TrimSpace(opts.ExecMode))
+	if execMode == "" {
+		execMode = "exec"
+	}
+	debugImg := strings.TrimSpace(opts.DebugImage)
+	if debugImg == "" {
+		debugImg = DefaultDebugImage
+	}
+	debugProfile := strings.TrimSpace(opts.DebugProfile)
+	if debugProfile == "" {
+		debugProfile = k8s.DebugProfileAuto
+	}
+
 	var customPaths []string
 	if ioc != nil {
 		customPaths = ioc.Paths
 	}
-	script := buildCollectorScript("", false, customPaths)
-	cmd := []string{"/bin/sh", "-c", script}
+	execScript := buildCollectorScript("", false, customPaths)
+	execCmd := []string{"/bin/sh", "-c", execScript}
+
+	var ephemCmd []string
+	if execMode == "ephemeral" || opts.EphemeralFallback {
+		ephemCmd = []string{"/bin/sh", "-c", buildEphemeralTargetCollectorScript(customPaths)}
+	}
 
 	results := make([]RuntimeTargetResult, len(targets))
 	var wg sync.WaitGroup
@@ -365,7 +459,7 @@ func executePodTargets(ctx context.Context, targets []podTarget, ioc *IOCQuery, 
 					Name:           t.podName,
 					Container:      t.container,
 					NodeName:       t.nodeName,
-					CollectionMode: "exec",
+					CollectionMode: execMode,
 					Status:         "Error",
 					Error:          ctx.Err().Error(),
 				}
@@ -373,10 +467,13 @@ func executePodTargets(ctx context.Context, targets []podTarget, ioc *IOCQuery, 
 			}
 
 			start := time.Now()
-			pctx, cancel := context.WithTimeout(ctx, perPodTimeout)
+			timeout := perPodTimeout
+			if execMode == "ephemeral" && timeout < 25*time.Second {
+				timeout = 25 * time.Second
+			}
+			pctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 
-			stdout, stderr, err := t.client.ExecCapture(pctx, t.namespace, t.podName, t.container, cmd, 512*1024)
 			res := RuntimeTargetResult{
 				Cluster:        t.cluster,
 				TargetType:     "Pod",
@@ -385,22 +482,66 @@ func executePodTargets(ctx context.Context, targets []podTarget, ioc *IOCQuery, 
 				Container:      t.container,
 				NodeName:       t.nodeName,
 				CollectionMode: "exec",
-				DurationMs:     time.Since(start).Milliseconds(),
 			}
 
-			if err != nil {
-				errMsg := strings.TrimSpace(err.Error() + " " + stderr)
-				if isNoShellExecError(errMsg) {
-					res.Status = "Skipped (no /bin/sh)"
-					res.Error = "Distroless/scratch container without /bin/sh; pass --ephemeral-fallback or --deep-node"
-				} else {
-					res.Status = "Error"
-					res.Error = truncateEvidence(errMsg, 140)
+			var (
+				stdout string
+				stderr string
+				err    error
+				runEph = execMode == "ephemeral"
+			)
+
+			if !runEph {
+				stdout, stderr, err = t.client.ExecCapture(pctx, t.namespace, t.podName, t.container, execCmd, 512*1024)
+				if err != nil {
+					errMsg := strings.TrimSpace(err.Error() + " " + stderr)
+					if isNoShellExecError(errMsg) {
+						if opts.EphemeralFallback {
+							runEph = true
+						} else {
+							res.DurationMs = time.Since(start).Milliseconds()
+							res.Status = "Skipped (no /bin/sh)"
+							res.Error = "Distroless/scratch container without /bin/sh; pass --ephemeral-fallback or --deep-node"
+							results[idx] = res
+							return
+						}
+					} else {
+						res.DurationMs = time.Since(start).Milliseconds()
+						res.Status = "Error"
+						res.Error = truncateEvidence(errMsg, 140)
+						results[idx] = res
+						return
+					}
 				}
-				results[idx] = res
-				return
 			}
 
+			if runEph {
+				res.CollectionMode = "ephemeral"
+				ectx, ecancel := context.WithTimeout(ctx, maxDuration(timeout, 30*time.Second))
+				defer ecancel()
+				var meta *k8s.EphemeralResult
+				stdout, meta, err = t.client.RunEphemeralDebugCollector(ectx, k8s.EphemeralCollectorOptions{
+					Namespace:       t.namespace,
+					PodName:         t.podName,
+					TargetContainer: t.container,
+					DebugImage:      debugImg,
+					Profile:         debugProfile,
+					Command:         ephemCmd,
+					MaxLogBytes:     512 * 1024,
+				})
+				if err != nil {
+					res.DurationMs = time.Since(start).Milliseconds()
+					res.Status = "Error"
+					res.Error = truncateEvidence(err.Error(), 180)
+					results[idx] = res
+					return
+				}
+				if meta != nil && meta.SecurityNote != "" {
+					res.Error = meta.SecurityNote
+				}
+			}
+
+			res.DurationMs = time.Since(start).Milliseconds()
 			parsed := ParseCollectorOutputFull(stdout)
 			res.Processes = parsed.Processes
 			res.Connections = parsed.Connections
@@ -411,6 +552,8 @@ func executePodTargets(ctx context.Context, targets []podTarget, ioc *IOCQuery, 
 			res.Alerts = EvaluateRuntimeArtifacts(&res, ioc)
 			if len(res.Alerts) > 0 {
 				res.Status = fmt.Sprintf("ALERTS (%d)", len(res.Alerts))
+			} else if res.CollectionMode == "ephemeral" {
+				res.Status = "OK (ephemeral)"
 			} else {
 				res.Status = "OK"
 			}
@@ -429,6 +572,13 @@ func executePodTargets(ctx context.Context, targets []podTarget, ioc *IOCQuery, 
 		return results[i].TargetLabel() < results[j].TargetLabel()
 	})
 	return results
+}
+
+func maxDuration(a, b time.Duration) time.Duration {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func isNoShellExecError(msg string) bool {

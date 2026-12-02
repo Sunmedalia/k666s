@@ -135,6 +135,13 @@ type irHuntFinishedMsg struct {
 	err     error
 }
 
+type quarantinePreviewMsg struct {
+	cluster   string
+	namespace string
+	podName   string
+	preview   *k8s.QuarantineResult
+}
+
 // App is the root Bubble Tea model for k666s.
 type App struct {
 	client          *k8s.Client
@@ -343,7 +350,7 @@ func defaultProbeImage() string {
 	return ir.DefaultProbeImage
 }
 
-func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string) tea.Cmd {
+func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string, ephemeralFallback bool) tea.Cmd {
 	if a.client == nil {
 		return nil
 	}
@@ -374,20 +381,24 @@ func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string) tea.Cmd {
 				return irHuntFinishedMsg{err: fmt.Errorf("no flagged suspicious pods in current scan; run Mode 1 (All Pods) instead")}
 			}
 			results := ir.HuntPods(ctx, mc, ir.PodHuntOptions{
-				Namespace:      ns,
-				SuspiciousOnly: true,
-				SuspiciousSet:  suspSet,
-				IOC:            ioc,
-				Concurrency:    12,
-				PerPodTimeout:  6 * time.Second,
+				Namespace:         ns,
+				SuspiciousOnly:    true,
+				SuspiciousSet:     suspSet,
+				IOC:               ioc,
+				Concurrency:       12,
+				PerPodTimeout:     6 * time.Second,
+				EphemeralFallback: ephemeralFallback,
+				DebugImage:        probeImg,
 			})
 			return irHuntFinishedMsg{results: results, summary: "Suspicious Pods Sweep"}
 		default:
 			results := ir.HuntPods(ctx, mc, ir.PodHuntOptions{
-				Namespace:     ns,
-				IOC:           ioc,
-				Concurrency:   12,
-				PerPodTimeout: 6 * time.Second,
+				Namespace:         ns,
+				IOC:               ioc,
+				Concurrency:       12,
+				PerPodTimeout:     6 * time.Second,
+				EphemeralFallback: ephemeralFallback,
+				DebugImage:        probeImg,
 			})
 			return irHuntFinishedMsg{results: results, summary: "All Pods Sweep"}
 		}
@@ -812,6 +823,23 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			alerts += len(r.Alerts)
 		}
 		a.setToast(fmt.Sprintf("Live Hunt done: %d target(s), %d alert(s)", len(msg.results), alerts), alerts > 0)
+		return a, nil
+
+	case quarantinePreviewMsg:
+		if a.modal.kind == modalConfirm && a.modal.confirm.actionType == "quarantine" &&
+			a.modal.confirm.namespace == msg.namespace && a.modal.confirm.name == msg.podName && msg.preview != nil {
+			var notes []string
+			if msg.preview.CNIType != "" {
+				notes = append(notes, "CNI="+msg.preview.CNIType)
+			}
+			if len(msg.preview.ConflictingPolicies) > 0 {
+				notes = append(notes, "Conflicting allow NetPols: "+strings.Join(msg.preview.ConflictingPolicies, ", "))
+			}
+			if msg.preview.CNIWarning != "" {
+				notes = append(notes, msg.preview.CNIWarning)
+			}
+			a.modal.confirm.quarPreviewWarning = strings.Join(notes, " | ")
+		}
 		return a, nil
 
 	case editorFinishedMsg:
@@ -1576,6 +1604,21 @@ func (a *App) handleIRViewKey(msg tea.KeyMsg, paneH int) (tea.Model, tea.Cmd) {
 				name:       pod,
 				message:    fmt.Sprintf("Isolate Pod %s%s/%s with deny-all Ingress+Egress NetworkPolicy (keeps Pod alive for forensics)?", clusterTag, ns, pod),
 			})
+			if a.client != nil {
+				return a, func() tea.Msg {
+					ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+					defer cancel()
+					targetClient, cerr := a.resolveClusterClient(cluster)
+					if cerr != nil {
+						return nil
+					}
+					prev, perr := targetClient.PreviewQuarantineImpact(ctx, ns, pod)
+					if perr != nil {
+						return nil
+					}
+					return quarantinePreviewMsg{cluster: cluster, namespace: ns, podName: pod, preview: prev}
+				}
+			}
 		}
 		return a, nil
 	case "L":
@@ -1929,6 +1972,16 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "esc", "n", "N":
 			a.modal.close()
 			return a, nil
+		case "d", "D":
+			if a.modal.confirm.actionType == "quarantine" {
+				a.modal.confirm.quarDetachLabels = !a.modal.confirm.quarDetachLabels
+			}
+			return a, nil
+		case "c", "C":
+			if a.modal.confirm.actionType == "quarantine" {
+				a.modal.confirm.quarCNINativeDeny = !a.modal.confirm.quarCNINativeDeny
+			}
+			return a, nil
 		case "y", "Y", "enter":
 			act := a.modal.confirm
 			a.modal.close()
@@ -2157,30 +2210,47 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case modalIRHunt:
+		switch k {
+		case "ctrl+e":
+			if a.modal.irHuntMode != 2 {
+				a.modal.irEphemeralFallback = !a.modal.irEphemeralFallback
+				if !a.modal.irEphemeralFallback {
+					a.modal.irHuntFocus = 0
+				}
+				a.modal.inputErr = ""
+			}
+			return a, nil
+		case "ctrl+b":
+			if a.modal.irHuntMode == 2 {
+				a.modal.irNodeEBPF = !a.modal.irNodeEBPF
+				a.modal.inputErr = ""
+			}
+			return a, nil
+		}
 		switch msg.Type {
 		case tea.KeyEsc:
 			a.modal.close()
 		case tea.KeyDown:
 			a.modal.irHuntMode = (a.modal.irHuntMode + 1) % 3
-			if a.modal.irHuntMode != 2 {
+			if a.modal.irHuntMode != 2 && !a.modal.irEphemeralFallback {
 				a.modal.irHuntFocus = 0
 			}
 			a.modal.inputErr = ""
 		case tea.KeyUp:
 			a.modal.irHuntMode = (a.modal.irHuntMode + 2) % 3
-			if a.modal.irHuntMode != 2 {
+			if a.modal.irHuntMode != 2 && !a.modal.irEphemeralFallback {
 				a.modal.irHuntFocus = 0
 			}
 			a.modal.inputErr = ""
 		case tea.KeyTab, tea.KeyShiftTab:
-			if a.modal.irHuntMode == 2 {
+			if a.modal.irHuntMode == 2 || a.modal.irEphemeralFallback {
 				a.modal.irHuntFocus = (a.modal.irHuntFocus + 1) % 2
 			} else {
 				a.modal.irHuntMode = (a.modal.irHuntMode + 1) % 3
 			}
 			a.modal.inputErr = ""
 		case tea.KeyBackspace:
-			if a.modal.irHuntMode == 2 && a.modal.irHuntFocus == 1 {
+			if (a.modal.irHuntMode == 2 || a.modal.irEphemeralFallback) && a.modal.irHuntFocus == 1 {
 				if len(a.modal.irProbeImage) > 0 {
 					rs := []rune(a.modal.irProbeImage)
 					a.modal.irProbeImage = string(rs[:len(rs)-1])
@@ -2193,20 +2263,21 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			mode := a.modal.irHuntMode
 			iocRaw := a.modal.input
 			probeImg := strings.TrimSpace(a.modal.irProbeImage)
-			if mode == 2 && a.client != nil && a.client.ReadOnly() {
+			ephFallback := a.modal.irEphemeralFallback
+			if (mode == 2 || ephFallback) && a.client != nil && a.client.ReadOnly() {
 				a.modal.inputErr = k8s.ErrReadOnly.Error()
 				return a, nil
 			}
-			if mode == 2 && probeImg == "" {
-				a.modal.inputErr = "Trusted probe image cannot be empty (e.g. busybox:1.36)"
+			if (mode == 2 || ephFallback) && probeImg == "" {
+				a.modal.inputErr = "Trusted probe/debug image cannot be empty (e.g. busybox:1.36)"
 				return a, nil
 			}
 			a.modal.close()
 			a.ir.activeTab = irTabLiveHunt
 			a.setToast("Starting concurrent Live Runtime Hunt...", false)
-			return a, a.runIRHuntCmd(mode, iocRaw, probeImg)
+			return a, a.runIRHuntCmd(mode, iocRaw, probeImg, ephFallback)
 		case tea.KeyRunes, tea.KeySpace:
-			if a.modal.irHuntMode == 2 && a.modal.irHuntFocus == 1 {
+			if (a.modal.irHuntMode == 2 || a.modal.irEphemeralFallback) && a.modal.irHuntFocus == 1 {
 				if msg.Type == tea.KeyRunes {
 					a.modal.irProbeImage += msg.String()
 				}
@@ -2299,13 +2370,22 @@ func (a *App) executeConfirmedAction(act confirmAction) tea.Cmd {
 			if cerr != nil {
 				return actionResultMsg{err: cerr}
 			}
-			res, err := targetClient.QuarantinePod(ctx, act.namespace, act.name)
+			res, err := targetClient.QuarantinePodWithOptions(ctx, act.namespace, act.name, k8s.QuarantineOptions{
+				DetachFromServices: act.quarDetachLabels,
+				CNINativeDeny:      act.quarCNINativeDeny,
+			})
 			if err != nil {
 				return actionResultMsg{err: err}
 			}
 			msg := fmt.Sprintf("Quarantined %s/%s (NetworkPolicy/%s)", res.Namespace, res.PodName, res.PolicyName)
 			if act.cluster != "" {
 				msg = "[" + act.cluster + "] " + msg
+			}
+			if len(res.DetachedLabels) > 0 {
+				msg += fmt.Sprintf(" [detached %d labels]", len(res.DetachedLabels))
+			}
+			if res.CNINativePolicy != "" {
+				msg += " [" + res.CNINativePolicy + "]"
 			}
 			if res.CNIWarning != "" {
 				msg += " | WARN: " + res.CNIWarning

@@ -106,37 +106,42 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 
 	// 2. k666s ir hunt
 	var (
-		huntSelector       string
-		huntPods           []string
-		huntSuspiciousOnly bool
-		huntNodes          []string
-		huntDeepNode       bool
-		huntProbeImage     string
-		huntProbeNS        string
-		huntIOCIPs         []string
-		huntIOCDomains     []string
-		huntIOCKeywords    []string
-		huntIOCPorts       []int
-		huntIOCPaths       []string
-		huntIOCSHA256s     []string
-		huntIOCFile        string
-		huntConcurrency    int
-		huntTimeout        time.Duration
-		huntFormat         string
-		huntOut            string
+		huntSelector          string
+		huntPods              []string
+		huntSuspiciousOnly    bool
+		huntExecMode          string
+		huntEphemeralFallback bool
+		huntDebugImage        string
+		huntDebugProfile      string
+		huntNodes             []string
+		huntDeepNode          bool
+		huntProbeImage        string
+		huntProbeNS           string
+		huntIOCIPs            []string
+		huntIOCDomains        []string
+		huntIOCKeywords       []string
+		huntIOCPorts          []int
+		huntIOCPaths          []string
+		huntIOCSHA256s        []string
+		huntIOCFile           string
+		huntConcurrency       int
+		huntTimeout           time.Duration
+		huntFormat            string
+		huntOut               string
 	)
 	huntCmd := &cobra.Command{
 		Use:   "hunt",
 		Short: "Run concurrent Multi-Pod runtime triage and/or Multi-Node deep host probe with IOC matching",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if huntDeepNode && *readOnly {
+			needsMutate := huntDeepNode || huntEphemeralFallback || strings.EqualFold(strings.TrimSpace(huntExecMode), "ephemeral")
+			if needsMutate && *readOnly {
 				return k8s.ErrReadOnly
 			}
 			cfg, err := ir.LoadIRConfig(irConfigPath)
 			if err != nil {
 				return err
 			}
-			mc, err := buildMC(*readOnly && !huntDeepNode)
+			mc, err := buildMC(*readOnly && !needsMutate)
 			if err != nil {
 				return err
 			}
@@ -202,15 +207,20 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 					scanRep := ir.ScanMultiCluster(ctx, mc, *namespace, 24*time.Hour)
 					suspSet = ir.SuspiciousPodSet(scanRep)
 				}
+				debugImg := cfg.ResolveDebugImage(huntDebugImage, cmd.Flags().Changed("debug-image"))
 				podRes := ir.HuntPods(ctx, mc, ir.PodHuntOptions{
-					Namespace:      *namespace,
-					LabelSelector:  huntSelector,
-					PodNames:       huntPods,
-					SuspiciousOnly: huntSuspiciousOnly,
-					SuspiciousSet:  suspSet,
-					IOC:            ioc,
-					Concurrency:    huntConcurrency,
-					PerPodTimeout:  huntTimeout,
+					Namespace:         *namespace,
+					LabelSelector:     huntSelector,
+					PodNames:          huntPods,
+					SuspiciousOnly:    huntSuspiciousOnly,
+					SuspiciousSet:     suspSet,
+					IOC:               ioc,
+					Concurrency:       huntConcurrency,
+					PerPodTimeout:     huntTimeout,
+					ExecMode:          huntExecMode,
+					EphemeralFallback: huntEphemeralFallback,
+					DebugImage:        debugImg,
+					DebugProfile:      huntDebugProfile,
 				})
 				allResults = append(allResults, podRes...)
 			}
@@ -226,6 +236,10 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 	huntCmd.Flags().StringVarP(&huntSelector, "selector", "l", "", "Pod label selector (e.g. app=nginx)")
 	huntCmd.Flags().StringSliceVar(&huntPods, "pods", nil, "Explicit Pod names (namespace/name or name)")
 	huntCmd.Flags().BoolVar(&huntSuspiciousOnly, "suspicious-only", false, "Only hunt Pods flagged by control-plane IR scan")
+	huntCmd.Flags().StringVar(&huntExecMode, "exec-mode", "exec", "Pod collection mode: exec (default read-only) or ephemeral (opt-in cdebug)")
+	huntCmd.Flags().BoolVar(&huntEphemeralFallback, "ephemeral-fallback", false, "Opt-in: attach ephemeral debug container when target container has no /bin/sh (distroless/scratch; blocked in --readonly)")
+	huntCmd.Flags().StringVar(&huntDebugImage, "debug-image", ir.DefaultDebugImage, "Trusted debug image for --ephemeral-fallback / --exec-mode=ephemeral")
+	huntCmd.Flags().StringVar(&huntDebugProfile, "debug-profile", k8s.DebugProfileAuto, "Ephemeral debug SecurityContext profile: auto (PSA restricted-safe) or forensic (adds SYS_PTRACE if allowed)")
 	huntCmd.Flags().StringSliceVar(&huntNodes, "nodes", nil, "Target Node names for --deep-node probe (default: all nodes)")
 	huntCmd.Flags().BoolVar(&huntDeepNode, "deep-node", false, "Opt-in: launch ephemeral privileged read-only /host probe pods on Nodes (auto-deleted)")
 	huntCmd.Flags().StringVar(&huntProbeImage, "probe-image", ir.DefaultProbeImage, "Container image for --deep-node probe (use a node-cached image in air-gapped clusters)")
@@ -317,9 +331,13 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 	collectCmd.Flags().StringVarP(&collectOutDir, "output", "o", "ir-evidence", "Base directory for evidence bundles")
 
 	// 5. k666s ir quarantine <namespace/pod>
+	var (
+		quarDetachLabels  bool
+		quarCNINativeDeny bool
+	)
 	quarantineCmd := &cobra.Command{
 		Use:   "quarantine <namespace/pod>",
-		Short: "Isolate a Pod with a deny-all NetworkPolicy without deleting volatile evidence",
+		Short: "Isolate a Pod with CNI-aware deny-all containment without deleting volatile evidence",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ns, pod, err := splitNSTarget(args[0], *namespace)
@@ -330,20 +348,45 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 			if err != nil {
 				return err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 
-			res, err := client.QuarantinePod(ctx, ns, pod)
+			res, err := client.QuarantinePodWithOptions(ctx, ns, pod, k8s.QuarantineOptions{
+				DetachFromServices: quarDetachLabels,
+				CNINativeDeny:      quarCNINativeDeny,
+			})
 			if err != nil {
 				return err
 			}
-			fmt.Printf("OK: Quarantined %s/%s with deny-all NetworkPolicy/%s\n", res.Namespace, res.PodName, res.PolicyName)
+			verifyTag := "UNVERIFIED (review warnings)"
+			if res.Verified {
+				verifyTag = "VERIFIED"
+			}
+			fmt.Printf("OK: Quarantined %s/%s with deny-all NetworkPolicy/%s [CNI=%s | %s]\n",
+				res.Namespace, res.PodName, res.PolicyName, res.CNIType, verifyTag)
+			if len(res.ConflictingPolicies) > 0 {
+				fmt.Printf("  CONFLICT: Same-namespace allow NetworkPolicies matching Pod: %s\n", strings.Join(res.ConflictingPolicies, ", "))
+			}
+			if len(res.DetachedLabels) > 0 {
+				fmt.Printf("  DETACHED: Backed up & stripped %d business label(s) (reversible via 'k666s ir unquarantine')\n", len(res.DetachedLabels))
+			}
+			if res.OwnerWarning != "" {
+				fmt.Printf("  OWNER:    %s\n", res.OwnerWarning)
+			}
+			if res.CNINativePolicy != "" {
+				fmt.Printf("  NATIVE:   Applied explicit CNI deny policy %s\n", res.CNINativePolicy)
+			}
 			if res.CNIWarning != "" {
-				fmt.Printf("WARN: %s\n", res.CNIWarning)
+				fmt.Printf("  WARN:     %s\n", res.CNIWarning)
+			}
+			if res.ConntrackWarning != "" {
+				fmt.Printf("  NOTE:     %s\n", res.ConntrackWarning)
 			}
 			return nil
 		},
 	}
+	quarantineCmd.Flags().BoolVar(&quarDetachLabels, "detach-from-services", false, "Opt-in: back up & strip business labels to detach Pod from Services and Additive Allow NetworkPolicies (restored on unquarantine)")
+	quarantineCmd.Flags().BoolVar(&quarCNINativeDeny, "cni-native-deny", false, "Opt-in: also create explicit high-priority Calico/Cilium deny policy via CRD")
 
 	// 6. k666s ir unquarantine <namespace/pod>
 	unquarantineCmd := &cobra.Command{

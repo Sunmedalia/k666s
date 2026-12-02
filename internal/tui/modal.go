@@ -27,12 +27,15 @@ const (
 )
 
 type confirmAction struct {
-	actionType string // "delete", "restart", "cordon", "uncordon", "quarantine", "unquarantine"
-	cluster    string // optional target context for multi-cluster IR actions
-	kind       k8s.ResourceKind
-	namespace  string
-	name       string
-	message    string
+	actionType         string // "delete", "restart", "cordon", "uncordon", "quarantine", "unquarantine"
+	cluster            string // optional target context for multi-cluster IR actions
+	kind               k8s.ResourceKind
+	namespace          string
+	name               string
+	message            string
+	quarDetachLabels   bool
+	quarCNINativeDeny  bool
+	quarPreviewWarning string
 }
 
 type modalState struct {
@@ -54,10 +57,13 @@ type modalState struct {
 	canIResult  *k8s.PermissionCheckResult
 	tokenResult *k8s.SATokenResult
 
-	irHuntMode     int // 0=All Pods in NS, 1=Suspicious Pods, 2=Deep Node Probe
-	irHuntFocus    int // 0=IOCs input, 1=Probe Image input (when irHuntMode==2)
-	irProbeImage   string
-	irSelectedCtxs map[string]bool
+	irHuntMode          int // 0=All Pods in NS, 1=Suspicious Pods, 2=Deep Node Probe
+	irHuntFocus         int // 0=IOCs input, 1=Probe/Debug Image input
+	irProbeImage        string
+	irEphemeralFallback bool // Opt-in distroless ephemeral debug fallback for Pod sweeps
+	irNodeEBPF          bool // Opt-in CO-RE eBPF window mode for Deep Node Probe (Phase 5)
+	irEBPFDuration      string
+	irSelectedCtxs      map[string]bool
 }
 
 func (m *modalState) openSelect(kind modalKind, title string, opts []string, current string) {
@@ -139,6 +145,9 @@ func (m *modalState) openIRHunt(defaultProbeImage string) {
 	m.title = "IR Live Runtime & IOC Hunt"
 	m.irHuntMode = 0
 	m.irHuntFocus = 0
+	m.irEphemeralFallback = false
+	m.irNodeEBPF = false
+	m.irEBPFDuration = "20s"
 	if strings.TrimSpace(defaultProbeImage) == "" {
 		defaultProbeImage = "busybox:1.36"
 	}
@@ -243,10 +252,28 @@ func (m *modalState) render(termW, termH int) string {
 		content = b.String()
 
 	case modalConfirm:
-		boxW = minInt(maxInt(termW/2, 48), 72)
-		content = styleErr.Render("! "+m.title) + "\n\n" +
-			styleText.Render(m.confirm.message) + "\n\n" +
-			stylePillWarn.Render("y / Enter: Confirm") + "   " + stylePillOff.Render("n / Esc: Cancel")
+		boxW = minInt(maxInt(termW/2, 54), 80)
+		var b strings.Builder
+		b.WriteString(styleErr.Render("! "+m.title) + "\n\n")
+		b.WriteString(styleText.Render(m.confirm.message) + "\n")
+		if m.confirm.actionType == "quarantine" {
+			b.WriteString("\n" + styleSubTitle.Render("Containment Safeguards (Additive NetworkPolicy Defense):") + "\n")
+			dMark := "[ ]"
+			if m.confirm.quarDetachLabels {
+				dMark = "[x]"
+			}
+			cMark := "[ ]"
+			if m.confirm.quarCNINativeDeny {
+				cMark = "[x]"
+			}
+			b.WriteString(styleText.Render("  "+dMark+" (d) Detach business labels (backup/restore; bypasses Allow NetworkPolicies)") + "\n")
+			b.WriteString(styleText.Render("  "+cMark+" (c) Apply CNI-native explicit Deny (Calico/Cilium CRD)") + "\n")
+			if m.confirm.quarPreviewWarning != "" {
+				b.WriteString("\n" + styleWarn.Render("WARN: "+m.confirm.quarPreviewWarning) + "\n")
+			}
+		}
+		b.WriteString("\n" + stylePillWarn.Render("y / Enter: Confirm") + "   " + stylePillOff.Render("n / Esc: Cancel"))
+		content = b.String()
 
 	case modalScale:
 		boxW = 54
@@ -371,15 +398,34 @@ func (m *modalState) render(termW, termH int) string {
 			if m.irHuntFocus == 1 {
 				imgVal = styleTabActive.Render(m.irProbeImage + "_")
 			}
+			ebpfMark := "[ ]"
+			if m.irNodeEBPF {
+				ebpfMark = "[x]"
+			}
 			b.WriteString("\n" + styleText.Render("Trusted Probe Image (Tab to edit): ") + imgVal + "\n")
-			b.WriteString(styleWarn.Render("Note: Launches privileged RO /host pods using this explicit image (auto-deleted on exit).") + "\n")
+			b.WriteString(styleText.Render("  "+ebpfMark+" (Ctrl+B) Opt-in CO-RE eBPF short window ("+m.irEBPFDuration+", auto-fallback to static)") + "\n")
+			b.WriteString(styleWarn.Render("Note: Launches RO /host probe pod using this explicit image (auto-deleted on exit).") + "\n")
+		} else {
+			ephMark := "[ ]"
+			if m.irEphemeralFallback {
+				ephMark = "[x]"
+			}
+			b.WriteString("\n" + styleText.Render("  "+ephMark+" (Ctrl+E) Opt-in Ephemeral Fallback for distroless/scratch pods (mutates pod.spec)") + "\n")
+			if m.irEphemeralFallback {
+				imgVal := styleText.Render(m.irProbeImage)
+				if m.irHuntFocus == 1 {
+					imgVal = styleTabActive.Render(m.irProbeImage + "_")
+				}
+				b.WriteString(styleText.Render("  Trusted Debug Image (Tab to edit): ") + imgVal + "\n")
+				b.WriteString(styleWarn.Render("  Note: Blocked in --readonly; ephemeralContainers remain recorded in pod.spec.") + "\n")
+			}
 		}
 		if m.inputErr != "" {
 			b.WriteString("\n" + styleErr.Render(m.inputErr) + "\n")
 		}
-		hint := "Enter: Start Hunt  |  Up/Down: Mode  |  Esc: Cancel"
+		hint := "Enter: Start Hunt  |  Up/Down: Mode  |  Ctrl+E: Distroless Fallback  |  Esc: Cancel"
 		if m.irHuntMode == 2 {
-			hint = "Enter: Start Hunt  |  Up/Down: Mode  |  Tab: IOC/Image Field  |  Esc: Cancel"
+			hint = "Enter: Start Hunt  |  Up/Down: Mode  |  Tab: IOC/Image  |  Ctrl+B: eBPF  |  Esc: Cancel"
 		}
 		b.WriteString("\n" + styleMuted.Render(hint))
 		content = b.String()

@@ -85,4 +85,38 @@ func TestIRComplianceScoreBarAndFilterCycleEnglishOnly(t *testing.T) {
 		t.Fatalf("expected CIS filter with 1 finding, got mode=%s len=%d", app.ir.findingFilterLabel(), len(app.ir.filteredFindings()))
 	}
 	assertNoCJK(t, app.View())
+
+	// Open Quarantine modal and toggle Detach Labels (d) & CNI Native Deny (c)
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}})
+	if app.modal.kind != modalConfirm || app.modal.confirm.actionType != "quarantine" {
+		t.Fatalf("expected quarantine confirm modal, got %v", app.modal.kind)
+	}
+	app.Update(quarantinePreviewMsg{
+		cluster: "prod-1", namespace: "app", podName: "priv-pod",
+		preview: &k8s.QuarantineResult{CNIType: "calico", ConflictingPolicies: []string{"allow-egress"}},
+	})
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	if !app.modal.confirm.quarDetachLabels || !app.modal.confirm.quarCNINativeDeny {
+		t.Fatalf("expected quarantine modal toggles d & c enabled")
+	}
+	qv := app.View()
+	assertNoCJK(t, qv)
+	if !strings.Contains(qv, "allow-egress") || !strings.Contains(qv, "Detach business labels") {
+		t.Errorf("quarantine modal missing expected English conflict/toggle text")
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Open Live Hunt modal and toggle Ctrl+E distroless fallback
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'H'}})
+	app.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
+	if !app.modal.irEphemeralFallback {
+		t.Fatalf("expected Ctrl+E to toggle irEphemeralFallback in Live Hunt modal")
+	}
+	hv := app.View()
+	assertNoCJK(t, hv)
+	if !strings.Contains(hv, "Ephemeral Fallback") || !strings.Contains(hv, "Trusted Debug Image") {
+		t.Errorf("Live Hunt modal missing ephemeral fallback UI elements")
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 }

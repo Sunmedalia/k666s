@@ -16,6 +16,9 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -26,6 +29,21 @@ const (
 	LabelIRQuarantinePod = "k666s.io/quarantine-pod"
 	// LabelIRProbe identifies ephemeral host-probe pods launched by k666s IR.
 	LabelIRProbe = "k666s.io/ir-probe"
+	// AnnotationQuarantineOrigLabels stores JSON-serialized original business labels backed up during --detach-from-services.
+	AnnotationQuarantineOrigLabels = "k666s.io/quarantine-orig-labels"
+)
+
+var (
+	calicoNetPolGVR = schema.GroupVersionResource{
+		Group:    "crd.projectcalico.org",
+		Version:  "v1",
+		Resource: "networkpolicies",
+	}
+	ciliumNetPolGVR = schema.GroupVersionResource{
+		Group:    "cilium.io",
+		Version:  "v2",
+		Resource: "ciliumnetworkpolicies",
+	}
 )
 
 // FetchIRSnapshot collects a comprehensive security-oriented snapshot for Incident Response.
@@ -172,30 +190,100 @@ func (c *Client) FetchIRSnapshot(ctx context.Context, namespace string) (*IRSnap
 // QuarantinePod isolates a Pod without deleting it by applying a quarantine label and
 // creating a deny-all Ingress+Egress NetworkPolicy selecting that Pod.
 func (c *Client) QuarantinePod(ctx context.Context, namespace, podName string) (*QuarantineResult, error) {
+	return c.QuarantinePodWithOptions(ctx, namespace, podName, QuarantineOptions{})
+}
+
+// PreviewQuarantineImpact runs a strictly read-only preflight check for quarantining a Pod,
+// returning CNI capabilities, Additive NetworkPolicy conflicts, hostNetwork, and OwnerReferences warnings.
+func (c *Client) PreviewQuarantineImpact(ctx context.Context, namespace, podName string) (*QuarantineResult, error) {
+	cs := c.Clientset()
+	pod, err := cs.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get pod %s/%s: %w", namespace, podName, err)
+	}
+	cni := c.DetectCNICapabilities(ctx)
+	conflicts := c.FindConflictingNetworkPolicies(ctx, pod)
+
+	var warnings []string
+	if pod.Spec.HostNetwork {
+		warnings = append(warnings, "Pod uses hostNetwork=true; NetworkPolicy cannot isolate host-network traffic (cordon node or collect & delete pod)")
+	}
+	if cni.Warning != "" {
+		warnings = append(warnings, cni.Warning)
+	}
+	if len(conflicts) > 0 {
+		warnings = append(warnings, fmt.Sprintf("Additive NetworkPolicy conflict: %s also select this Pod and allow traffic; use --detach-from-services or --cni-native-deny for strict isolation", strings.Join(conflicts, ", ")))
+	}
+	ownerWarn := buildOwnerDetachWarning(pod)
+	return &QuarantineResult{
+		Namespace:             namespace,
+		PodName:               podName,
+		PolicyName:            quarantinePolicyName(podName),
+		CNIType:               cni.PrimaryCNI,
+		EnforcesNetworkPolicy: cni.EnforcesNetworkPolicy,
+		ConflictingPolicies:   conflicts,
+		OwnerWarning:          ownerWarn,
+		ConntrackWarning:      "Note: pre-existing established TCP/conntrack connections may remain open until flushed or process exits",
+		CNIWarning:            strings.Join(warnings, "; "),
+		Verified:              cni.EnforcesNetworkPolicy && !pod.Spec.HostNetwork && len(conflicts) == 0,
+	}, nil
+}
+
+// QuarantinePodWithOptions isolates a Pod with CNI capability awareness, Additive NetworkPolicy
+// conflict detection, optional reversible label detachment (--detach-from-services), and
+// optional CNI-native explicit Deny policies (--cni-native-deny for Calico/Cilium).
+func (c *Client) QuarantinePodWithOptions(ctx context.Context, namespace, podName string, opts QuarantineOptions) (*QuarantineResult, error) {
 	if c.readOnly {
 		return nil, ErrReadOnly
 	}
 	cs := c.Clientset()
 	now := time.Now().UTC()
 
-	// Check Pod first to surface HostNetwork isolation caveat.
-	var hostNetWarn string
-	if pod, err := cs.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{}); err != nil {
+	pod, err := cs.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
+	if err != nil {
 		return nil, fmt.Errorf("failed to get pod %s/%s: %w", namespace, podName, err)
-	} else if pod.Spec.HostNetwork {
+	}
+
+	var hostNetWarn string
+	if pod.Spec.HostNetwork {
 		hostNetWarn = "Pod uses hostNetwork=true; NetworkPolicy cannot isolate host-network traffic (cordon node or collect & delete pod)"
+	}
+
+	// Preflight Additive NetworkPolicy conflict detection BEFORE stripping labels
+	conflicts := c.FindConflictingNetworkPolicies(ctx, pod)
+
+	var detachedLabels map[string]string
+	var ownerWarn string
+	labelPatch := map[string]any{
+		LabelIRQuarantined:   "true",
+		LabelIRQuarantinePod: uniqueLabelValue(podName),
+	}
+	annPatch := map[string]any{
+		"k666s.io/quarantined-at": now.Format(time.RFC3339),
+	}
+	if opts.DetachFromServices {
+		ownerWarn = buildOwnerDetachWarning(pod)
+		origLabels := make(map[string]string)
+		for k, v := range pod.Labels {
+			if k == LabelIRQuarantined || k == LabelIRQuarantinePod {
+				continue
+			}
+			origLabels[k] = v
+			labelPatch[k] = nil
+		}
+		if len(origLabels) > 0 {
+			detachedLabels = origLabels
+			if rawOrig, merr := json.Marshal(origLabels); merr == nil {
+				annPatch[AnnotationQuarantineOrigLabels] = string(rawOrig)
+			}
+		}
 	}
 
 	podLabelVal := uniqueLabelValue(podName)
 	patchObj := map[string]any{
 		"metadata": map[string]any{
-			"labels": map[string]string{
-				LabelIRQuarantined:   "true",
-				LabelIRQuarantinePod: podLabelVal,
-			},
-			"annotations": map[string]string{
-				"k666s.io/quarantined-at": now.Format(time.RFC3339),
-			},
+			"labels":      labelPatch,
+			"annotations": annPatch,
 		},
 	}
 	patchBytes, err := json.Marshal(patchObj)
@@ -207,15 +295,23 @@ func (c *Client) QuarantinePod(ctx context.Context, namespace, podName string) (
 	}
 
 	rollbackLabels := func() {
+		rbLabels := map[string]any{
+			LabelIRQuarantined:   nil,
+			LabelIRQuarantinePod: nil,
+		}
+		for k, v := range detachedLabels {
+			rbLabels[k] = v
+		}
+		rbAnns := map[string]any{
+			"k666s.io/quarantined-at": nil,
+		}
+		if len(detachedLabels) > 0 {
+			rbAnns[AnnotationQuarantineOrigLabels] = nil
+		}
 		rbPatch, merr := json.Marshal(map[string]any{
 			"metadata": map[string]any{
-				"labels": map[string]any{
-					LabelIRQuarantined:   nil,
-					LabelIRQuarantinePod: nil,
-				},
-				"annotations": map[string]any{
-					"k666s.io/quarantined-at": nil,
-				},
+				"labels":      rbLabels,
+				"annotations": rbAnns,
 			},
 		})
 		if merr == nil {
@@ -268,40 +364,86 @@ func (c *Client) QuarantinePod(ctx context.Context, namespace, podName string) (
 		return nil, fmt.Errorf("failed to check quarantine NetworkPolicy: %w", err)
 	}
 
+	cni := c.DetectCNICapabilities(ctx)
 	var warnings []string
 	if hostNetWarn != "" {
 		warnings = append(warnings, hostNetWarn)
 	}
-	if cniWarn := c.detectNetworkPolicyCNIWarning(ctx); cniWarn != "" {
-		warnings = append(warnings, cniWarn)
+	if cni.Warning != "" {
+		warnings = append(warnings, cni.Warning)
 	}
 
+	var cniNativePol string
+	if opts.CNINativeDeny {
+		nativeName, nerr := c.applyCNINativeDeny(ctx, namespace, polName, podLabelVal, cni)
+		if nerr != nil {
+			warnings = append(warnings, "CNI native deny skipped: "+nerr.Error())
+		} else if nativeName != "" {
+			cniNativePol = nativeName
+		}
+	}
+
+	if len(conflicts) > 0 && !opts.DetachFromServices && cniNativePol == "" {
+		warnings = append(warnings, fmt.Sprintf(
+			"Additive NetworkPolicy trap: existing policy %q also selects this Pod and permits traffic; native NetworkPolicy cannot override allow rules — re-run with --detach-from-services or --cni-native-deny",
+			strings.Join(conflicts, ", "),
+		))
+	}
+
+	verified := cni.EnforcesNetworkPolicy && !pod.Spec.HostNetwork &&
+		(len(conflicts) == 0 || opts.DetachFromServices || cniNativePol != "")
+
 	res := &QuarantineResult{
-		Namespace:     namespace,
-		PodName:       podName,
-		PolicyName:    polName,
-		CNIWarning:    strings.Join(warnings, "; "),
-		QuarantinedAt: now,
+		Namespace:             namespace,
+		PodName:               podName,
+		PolicyName:            polName,
+		CNIType:               cni.PrimaryCNI,
+		EnforcesNetworkPolicy: cni.EnforcesNetworkPolicy,
+		ConflictingPolicies:   conflicts,
+		DetachedLabels:        detachedLabels,
+		OwnerWarning:          ownerWarn,
+		CNINativePolicy:       cniNativePol,
+		ConntrackWarning:      "Pre-existing established TCP/conntrack connections may persist until CNI conntrack flush or workload restart",
+		CNIWarning:            strings.Join(warnings, "; "),
+		Verified:              verified,
+		QuarantinedAt:         now,
 	}
 	return res, nil
 }
 
-// UnquarantinePod removes the quarantine label and deletes the quarantine NetworkPolicy.
+// UnquarantinePod removes the quarantine label, restores any original business labels backed up by
+// --detach-from-services, and deletes both standard and CNI-native quarantine policies.
 func (c *Client) UnquarantinePod(ctx context.Context, namespace, podName string) error {
 	if c.readOnly {
 		return ErrReadOnly
 	}
 	cs := c.Clientset()
 
+	labelPatch := map[string]any{
+		LabelIRQuarantined:   nil,
+		LabelIRQuarantinePod: nil,
+	}
+	annPatch := map[string]any{
+		"k666s.io/quarantined-at":      nil,
+		AnnotationQuarantineOrigLabels: nil,
+	}
+
+	// Check if original labels were backed up during --detach-from-services and restore them.
+	if pod, gerr := cs.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{}); gerr == nil && pod != nil {
+		if rawOrig := pod.Annotations[AnnotationQuarantineOrigLabels]; rawOrig != "" {
+			var orig map[string]string
+			if uerr := json.Unmarshal([]byte(rawOrig), &orig); uerr == nil {
+				for k, v := range orig {
+					labelPatch[k] = v
+				}
+			}
+		}
+	}
+
 	patchObj := map[string]any{
 		"metadata": map[string]any{
-			"labels": map[string]any{
-				LabelIRQuarantined:   nil,
-				LabelIRQuarantinePod: nil,
-			},
-			"annotations": map[string]any{
-				"k666s.io/quarantined-at": nil,
-			},
+			"labels":      labelPatch,
+			"annotations": annPatch,
 		},
 	}
 	patchBytes, err := json.Marshal(patchObj)
@@ -316,7 +458,131 @@ func (c *Client) UnquarantinePod(ctx context.Context, namespace, podName string)
 	if err := cs.NetworkingV1().NetworkPolicies(namespace).Delete(ctx, polName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("failed to delete quarantine NetworkPolicy %s: %w", polName, err)
 	}
+
+	// Best-effort cleanup of any CNI-native explicit deny policies created with --cni-native-deny.
+	if dyn := c.DynamicClient(); dyn != nil {
+		_ = dyn.Resource(calicoNetPolGVR).Namespace(namespace).Delete(ctx, polName, metav1.DeleteOptions{})
+		_ = dyn.Resource(ciliumNetPolGVR).Namespace(namespace).Delete(ctx, polName, metav1.DeleteOptions{})
+	}
 	return nil
+}
+
+// FindConflictingNetworkPolicies identifies existing same-namespace NetworkPolicies whose PodSelector
+// matches pod.Labels and that contain non-empty Ingress or Egress allow rules (the Kubernetes Additive NetworkPolicy trap).
+func (c *Client) FindConflictingNetworkPolicies(ctx context.Context, pod *corev1.Pod) []string {
+	if pod == nil || c.Clientset() == nil {
+		return nil
+	}
+	list, err := c.Clientset().NetworkingV1().NetworkPolicies(pod.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil || list == nil {
+		return nil
+	}
+	podLabels := labels.Set(pod.Labels)
+	var conflicts []string
+	for _, np := range list.Items {
+		if strings.HasPrefix(np.Name, "k666s-quarantine-") || np.Labels[LabelIRQuarantined] == "true" {
+			continue
+		}
+		sel, serr := metav1.LabelSelectorAsSelector(&np.Spec.PodSelector)
+		if serr != nil || !sel.Matches(podLabels) {
+			continue
+		}
+		if len(np.Spec.Ingress) > 0 || len(np.Spec.Egress) > 0 {
+			conflicts = append(conflicts, np.Name)
+		}
+	}
+	sort.Strings(conflicts)
+	return conflicts
+}
+
+func buildOwnerDetachWarning(pod *corev1.Pod) string {
+	if pod == nil || len(pod.OwnerReferences) == 0 {
+		return ""
+	}
+	var owners []string
+	for _, ref := range pod.OwnerReferences {
+		owners = append(owners, ref.Kind+"/"+ref.Name)
+	}
+	return fmt.Sprintf("Pod is managed by %s; detaching business labels isolates this Pod for forensics while the controller will spin up a replacement Pod", strings.Join(owners, ", "))
+}
+
+func (c *Client) applyCNINativeDeny(ctx context.Context, namespace, polName, podLabelVal string, cni CNICapabilities) (string, error) {
+	dyn := c.DynamicClient()
+	if dyn == nil {
+		return "", fmt.Errorf("dynamic client unavailable")
+	}
+	if cni.HasCalicoCRD || cni.PrimaryCNI == "calico" {
+		obj := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "crd.projectcalico.org/v1",
+				"kind":       "NetworkPolicy",
+				"metadata": map[string]any{
+					"name":      polName,
+					"namespace": namespace,
+					"labels": map[string]any{
+						"app.kubernetes.io/managed-by": "k666s-ir",
+						LabelIRQuarantined:             "true",
+					},
+				},
+				"spec": map[string]any{
+					"order":    float64(0),
+					"selector": fmt.Sprintf("%s == 'true' && %s == '%s'", LabelIRQuarantined, LabelIRQuarantinePod, podLabelVal),
+					"types":    []any{"Ingress", "Egress"},
+					"ingress":  []any{map[string]any{"action": "Deny"}},
+					"egress":   []any{map[string]any{"action": "Deny"}},
+				},
+			},
+		}
+		if existing, err := dyn.Resource(calicoNetPolGVR).Namespace(namespace).Get(ctx, polName, metav1.GetOptions{}); err == nil && existing != nil {
+			obj.SetResourceVersion(existing.GetResourceVersion())
+			if _, err := dyn.Resource(calicoNetPolGVR).Namespace(namespace).Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+				return "", err
+			}
+		} else {
+			if _, err := dyn.Resource(calicoNetPolGVR).Namespace(namespace).Create(ctx, obj, metav1.CreateOptions{}); err != nil {
+				return "", err
+			}
+		}
+		return "CalicoNetworkPolicy/" + polName, nil
+	}
+	if cni.HasCiliumCRD || cni.PrimaryCNI == "cilium" {
+		obj := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "cilium.io/v2",
+				"kind":       "CiliumNetworkPolicy",
+				"metadata": map[string]any{
+					"name":      polName,
+					"namespace": namespace,
+					"labels": map[string]any{
+						"app.kubernetes.io/managed-by": "k666s-ir",
+						LabelIRQuarantined:             "true",
+					},
+				},
+				"spec": map[string]any{
+					"endpointSelector": map[string]any{
+						"matchLabels": map[string]any{
+							LabelIRQuarantined:   "true",
+							LabelIRQuarantinePod: podLabelVal,
+						},
+					},
+					"ingressDeny": []any{map[string]any{"fromEntities": []any{"all"}}},
+					"egressDeny":  []any{map[string]any{"toEntities": []any{"all"}}},
+				},
+			},
+		}
+		if existing, err := dyn.Resource(ciliumNetPolGVR).Namespace(namespace).Get(ctx, polName, metav1.GetOptions{}); err == nil && existing != nil {
+			obj.SetResourceVersion(existing.GetResourceVersion())
+			if _, err := dyn.Resource(ciliumNetPolGVR).Namespace(namespace).Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+				return "", err
+			}
+		} else {
+			if _, err := dyn.Resource(ciliumNetPolGVR).Namespace(namespace).Create(ctx, obj, metav1.CreateOptions{}); err != nil {
+				return "", err
+			}
+		}
+		return "CiliumNetworkPolicy/" + polName, nil
+	}
+	return "", fmt.Errorf("no Calico or Cilium CRD detected (primary CNI=%q); use --detach-from-services instead", cni.PrimaryCNI)
 }
 
 // SuspendCronJob patches spec.suspend on a CronJob to halt attacker persistence without deleting forensic data.
@@ -570,27 +836,141 @@ func sanitizeLabelValue(v string) string {
 	return s
 }
 
-func (c *Client) detectNetworkPolicyCNIWarning(ctx context.Context) string {
-	cniNamespaces := []string{"kube-system", "kube-flannel", "calico-system", "tigera-operator", "cilium-system"}
-	hasFlannel := false
-	hasPolicyCNI := false
+// DetectCNICapabilities inspects CNI pods and CRDs to determine NetworkPolicy enforcement
+// and whether Calico/Cilium native explicit-deny policies are supported.
+func (c *Client) DetectCNICapabilities(ctx context.Context) CNICapabilities {
+	caps := CNICapabilities{
+		PrimaryCNI:            "unknown",
+		EnforcesNetworkPolicy: true, // assume enforcing unless a known non-enforcing CNI is detected
+	}
+	if c.Clientset() == nil {
+		return caps
+	}
+
+	cniNamespaces := []string{"kube-system", "kube-flannel", "calico-system", "tigera-operator", "cilium-system", "antrea-system"}
+	found := make(map[string]bool)
+	hasAWSNetPolAgent := false
+	hasAzureNPM := false
+
 	for _, ns := range cniNamespaces {
 		pods, err := c.Clientset().CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
-		if err != nil {
+		if err != nil || pods == nil {
 			continue
 		}
 		for _, p := range pods.Items {
 			lower := strings.ToLower(p.Name)
-			if strings.Contains(lower, "flannel") {
-				hasFlannel = true
-			}
-			if strings.Contains(lower, "calico") || strings.Contains(lower, "cilium") || strings.Contains(lower, "weave") || strings.Contains(lower, "antrea") || strings.Contains(lower, "kube-router") {
-				hasPolicyCNI = true
+			switch {
+			case strings.Contains(lower, "cilium"):
+				found["cilium"] = true
+			case strings.Contains(lower, "calico"):
+				found["calico"] = true
+			case strings.Contains(lower, "antrea"):
+				found["antrea"] = true
+			case strings.Contains(lower, "weave"):
+				found["weave"] = true
+			case strings.Contains(lower, "kube-router"):
+				found["kube-router"] = true
+			case strings.Contains(lower, "anetd"):
+				found["gke-dataplane-v2"] = true
+			case strings.Contains(lower, "kindnet"):
+				found["kindnet"] = true
+			case strings.Contains(lower, "flannel"):
+				found["flannel"] = true
+			case strings.Contains(lower, "aws-node"):
+				found["aws-vpc-cni"] = true
+				for _, cont := range p.Spec.Containers {
+					if strings.Contains(strings.ToLower(cont.Name), "network-policy") || strings.Contains(strings.ToLower(cont.Image), "network-policy") {
+						hasAWSNetPolAgent = true
+					}
+					for _, env := range cont.Env {
+						if env.Name == "ENABLE_NETWORK_POLICY" && strings.EqualFold(env.Value, "true") {
+							hasAWSNetPolAgent = true
+						}
+					}
+				}
+			case strings.Contains(lower, "azure-npm"):
+				hasAzureNPM = true
+				found["azure-npm"] = true
+			case strings.Contains(lower, "azure-cni") || strings.Contains(lower, "azure-ip-masq"):
+				found["azure-cni"] = true
 			}
 		}
 	}
-	if hasFlannel && !hasPolicyCNI {
-		return "Cluster appears to use Flannel without a NetworkPolicy controller (Calico/Cilium); verify CNI enforces NetworkPolicy or cordon/scale workload."
+
+	// Best-effort CRD discovery for Calico/Cilium native explicit-deny support.
+	if disc := c.Clientset().Discovery(); disc != nil {
+		if resList, err := disc.ServerResourcesForGroupVersion("cilium.io/v2"); err == nil && resList != nil {
+			for _, r := range resList.APIResources {
+				if r.Kind == "CiliumNetworkPolicy" || r.Name == "ciliumnetworkpolicies" {
+					caps.HasCiliumCRD = true
+					found["cilium"] = true
+					break
+				}
+			}
+		}
+		if resList, err := disc.ServerResourcesForGroupVersion("crd.projectcalico.org/v1"); err == nil && resList != nil {
+			for _, r := range resList.APIResources {
+				if r.Kind == "NetworkPolicy" || r.Name == "networkpolicies" {
+					caps.HasCalicoCRD = true
+					found["calico"] = true
+					break
+				}
+			}
+		}
 	}
-	return ""
+
+	for k := range found {
+		caps.DetectedCNIs = append(caps.DetectedCNIs, k)
+	}
+	sort.Strings(caps.DetectedCNIs)
+
+	hasPolicyCNI := found["cilium"] || found["calico"] || found["antrea"] || found["weave"] || found["kube-router"] || found["gke-dataplane-v2"] || hasAWSNetPolAgent || hasAzureNPM
+
+	switch {
+	case found["cilium"]:
+		caps.PrimaryCNI = "cilium"
+		caps.EnforcesNetworkPolicy = true
+	case found["calico"]:
+		caps.PrimaryCNI = "calico"
+		caps.EnforcesNetworkPolicy = true
+	case found["antrea"]:
+		caps.PrimaryCNI = "antrea"
+		caps.EnforcesNetworkPolicy = true
+	case found["gke-dataplane-v2"]:
+		caps.PrimaryCNI = "gke-dataplane-v2"
+		caps.EnforcesNetworkPolicy = true
+	case found["weave"]:
+		caps.PrimaryCNI = "weave"
+		caps.EnforcesNetworkPolicy = true
+	case found["kube-router"]:
+		caps.PrimaryCNI = "kube-router"
+		caps.EnforcesNetworkPolicy = true
+	case found["kindnet"] && !hasPolicyCNI:
+		caps.PrimaryCNI = "kindnet"
+		caps.EnforcesNetworkPolicy = false
+		caps.Warning = "Cluster uses Kindnet which does NOT enforce Kubernetes NetworkPolicy; use --detach-from-services, cordon node, or delete Pod after evidence collection"
+	case found["flannel"] && !hasPolicyCNI:
+		caps.PrimaryCNI = "flannel"
+		caps.EnforcesNetworkPolicy = false
+		caps.Warning = "Cluster appears to use Flannel without a NetworkPolicy controller (Calico/Cilium); verify CNI enforces NetworkPolicy or cordon/scale workload"
+	case found["aws-vpc-cni"] && !hasPolicyCNI:
+		caps.PrimaryCNI = "aws-vpc-cni"
+		caps.EnforcesNetworkPolicy = false
+		caps.Warning = "Cluster uses AWS VPC CNI without aws-network-policy-agent or Calico detected; NetworkPolicy may NOT be enforced (verify EKS network policy controller or use --detach-from-services)"
+	case found["azure-cni"] && !hasPolicyCNI:
+		caps.PrimaryCNI = "azure-cni"
+		caps.EnforcesNetworkPolicy = false
+		caps.Warning = "Cluster uses Azure CNI without Azure NPM/Calico/Cilium detected; verify NetworkPolicy enforcement"
+	case found["aws-vpc-cni"]:
+		caps.PrimaryCNI = "aws-vpc-cni"
+		caps.EnforcesNetworkPolicy = true
+	case found["azure-npm"]:
+		caps.PrimaryCNI = "azure-npm"
+		caps.EnforcesNetworkPolicy = true
+	}
+	return caps
+}
+
+func (c *Client) detectNetworkPolicyCNIWarning(ctx context.Context) string {
+	return c.DetectCNICapabilities(ctx).Warning
 }

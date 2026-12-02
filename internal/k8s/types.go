@@ -337,11 +337,36 @@ type IRSnapshot struct {
 	Warnings                    []string
 }
 
-// QuarantineResult describes the outcome of isolating a Pod with a deny-all NetworkPolicy.
+// CNICapabilities describes detected cluster CNI plugins and NetworkPolicy enforcement capability.
+type CNICapabilities struct {
+	DetectedCNIs          []string `json:"detectedCNIs,omitempty"`
+	PrimaryCNI            string   `json:"primaryCNI"`
+	EnforcesNetworkPolicy bool     `json:"enforcesNetworkPolicy"`
+	HasCiliumCRD          bool     `json:"hasCiliumCRD,omitempty"`
+	HasCalicoCRD          bool     `json:"hasCalicoCRD,omitempty"`
+	Warning               string   `json:"warning,omitempty"`
+}
+
+// QuarantineOptions controls enhanced CNI-aware Pod containment options.
+type QuarantineOptions struct {
+	DetachFromServices bool // Back up original labels in annotation and strip them to detach from Services & Allow NetworkPolicies
+	CNINativeDeny      bool // Also create explicit high-priority Calico/Cilium deny policy via dynamicClient
+}
+
+// QuarantineResult describes the outcome of isolating a Pod with a deny-all NetworkPolicy
+// and CNI/Additive-NetworkPolicy verification details.
 type QuarantineResult struct {
-	Namespace      string
-	PodName        string
-	PolicyName     string
-	CNIWarning     string
-	QuarantinedAt  time.Time
+	Namespace             string            `json:"namespace"`
+	PodName               string            `json:"podName"`
+	PolicyName            string            `json:"policyName"`
+	CNIType               string            `json:"cniType,omitempty"`
+	EnforcesNetworkPolicy bool              `json:"enforcesNetworkPolicy"`
+	ConflictingPolicies   []string          `json:"conflictingPolicies,omitempty"`
+	DetachedLabels        map[string]string `json:"detachedLabels,omitempty"`
+	OwnerWarning          string            `json:"ownerWarning,omitempty"`
+	CNINativePolicy       string            `json:"cniNativePolicy,omitempty"`
+	ConntrackWarning      string            `json:"conntrackWarning,omitempty"`
+	CNIWarning            string            `json:"cniWarning,omitempty"`
+	Verified              bool              `json:"verified"`
+	QuarantinedAt         time.Time         `json:"quarantinedAt"`
 }
