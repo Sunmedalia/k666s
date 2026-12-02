@@ -6,6 +6,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k666s/internal/config"
 	"k666s/internal/k8s"
 )
 
@@ -113,5 +114,28 @@ func TestHighlightYAMLUnicodeCaseFoldingDoesNotPanic(t *testing.T) {
 	out := HighlightYAML(src, "match_me", true)
 	if !strings.Contains(out, "match_me") {
 		t.Fatalf("expected unicode-safe highlight to preserve match_me, got: %s", out)
+	}
+}
+
+func TestApplyThemeSwitchesFormatStylesCleanly(t *testing.T) {
+	t.Cleanup(func() { ApplyTheme(config.DefaultTheme()) })
+	for _, skin := range config.BuiltinSkinNames() {
+		th, err := config.LoadTheme("", skin)
+		if err != nil {
+			t.Fatalf("LoadTheme(%s) err=%v", skin, err)
+		}
+		ApplyTheme(th)
+		if ActiveThemeName() != skin {
+			t.Fatalf("expected ActiveThemeName=%s, got %s", skin, ActiveThemeName())
+		}
+		if y := HighlightYAML("kind: Pod\nreplicas: 2\nenabled: true", "Pod", true); !strings.Contains(y, "replicas") {
+			t.Fatalf("HighlightYAML failed under skin %s", skin)
+		}
+		if l := FormatLogLine(k8s.LogLine{PodName: "api-1", ContainerName: "app", Timestamp: "12:00:00", Text: "ERROR boom"}, LogFormatOpts{ShowTimestamp: true}); len(l) != 1 {
+			t.Fatalf("FormatLogLine failed under skin %s", skin)
+		}
+		if b := ProgressBar(0.9, 10); !strings.Contains(b, "90%") {
+			t.Fatalf("ProgressBar failed under skin %s", skin)
+		}
 	}
 }

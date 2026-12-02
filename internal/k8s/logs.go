@@ -27,10 +27,14 @@ type LogOptions struct {
 
 // LogLine is a single structured line emitted by the log streamer.
 type LogLine struct {
-	Source    string // pod/container or container name
-	Timestamp string
-	Text      string
-	IsSystem  bool
+	Source        string // pod/container or container name
+	Namespace     string
+	PodName       string
+	ContainerName string
+	Timestamp     string
+	Text          string
+	IsSystem      bool
+	SystemEvent   string // "+", "-", "err", "cap"
 }
 
 // GetPodContainers returns regular container names and init container names for a Pod.
@@ -220,6 +224,17 @@ func (c *Client) workloadSelector(ctx context.Context, kind ResourceKind, namesp
 		return "", err
 	}
 	return s.String(), nil
+}
+
+// ReadBoundedLine reads one newline-delimited line without allocating unbounded memory
+// when a container writes huge single-line payloads without newlines.
+func ReadBoundedLine(r *bufio.Reader, limit int) (string, error) {
+	return readBoundedLine(r, limit)
+}
+
+// SplitLogTimestamp separates an RFC3339Nano kubelet log prefix into compact HH:MM:SS.mmm and body.
+func SplitLogTimestamp(line string, hasTS bool) (string, string) {
+	return splitLogTimestamp(line, hasTS)
 }
 
 const maxLogLineBytes = 64 * 1024

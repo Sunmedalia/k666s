@@ -22,9 +22,11 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/klog/v2"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -348,6 +350,13 @@ func TestReadOnlyBlocksMutatingOperations(t *testing.T) {
 	if _, err := cl.RunNodeProbePod(ctx, "node1", "kube-system", "busybox:1.36", []string{"/bin/sh", "-c", "id"}); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("expected ErrReadOnly on RunNodeProbePod, got %v", err)
 	}
+	crdGVR := schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
+	if err := cl.DeleteDynamic(ctx, crdGVR, true, "prod", "web-tls", false); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly on DeleteDynamic, got %v", err)
+	}
+	if err := cl.ApplyYAMLDynamic(ctx, crdGVR, true, "prod", "web-tls", "apiVersion: cert-manager.io/v1\nkind: Certificate\n"); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly on ApplyYAMLDynamic, got %v", err)
+	}
 }
 
 func TestReadBoundedLinePreventsUnboundedAllocation(t *testing.T) {
@@ -614,5 +623,15 @@ func TestFetchLegacySATokenSecretMetadataAndRemediationGuard(t *testing.T) {
 	}, true)
 	if _, err := roCl.ApplyRBACRemediation(context.Background(), KindServiceAccounts, "prod", "legacy-sa", "application/merge-patch+json", []byte(`{}`), false, false); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("expected ErrReadOnly in read-only mode, got %v", err)
+	}
+}
+
+func TestSilenceKlogCapturesInMemoryRingBuffer(t *testing.T) {
+	SilenceKlog()
+	klog.Errorf("reflector-403-test-marker")
+	klog.Flush()
+	lines := RecentKlogLines(20)
+	if !strings.Contains(strings.Join(lines, "\n"), "reflector-403-test-marker") {
+		t.Fatalf("expected silenced klog ring buffer to capture marker, got %v", lines)
 	}
 }
