@@ -11,31 +11,48 @@ import (
 )
 
 func (h *Host) handleIRHuntKey(msg tea.KeyMsg) tea.Cmd {
+	switch msg.String() {
+	case "ctrl+e":
+		if h.irHuntMode != 2 {
+			h.irEphemeralFallback = !h.irEphemeralFallback
+			if !h.irEphemeralFallback {
+				h.irHuntFocus = 0
+			}
+			h.inputErr = ""
+		}
+		return nil
+	case "ctrl+b":
+		if h.irHuntMode == 2 {
+			h.irNodeEBPF = !h.irNodeEBPF
+			h.inputErr = ""
+		}
+		return nil
+	}
 	switch msg.Type {
 	case tea.KeyEsc:
 		h.Close()
 		return h.closeModalCmd()
 	case tea.KeyDown:
 		h.irHuntMode = (h.irHuntMode + 1) % 3
-		if h.irHuntMode != 2 {
+		if h.irHuntMode != 2 && !h.irEphemeralFallback {
 			h.irHuntFocus = 0
 		}
 		h.inputErr = ""
 	case tea.KeyUp:
 		h.irHuntMode = (h.irHuntMode + 2) % 3
-		if h.irHuntMode != 2 {
+		if h.irHuntMode != 2 && !h.irEphemeralFallback {
 			h.irHuntFocus = 0
 		}
 		h.inputErr = ""
 	case tea.KeyTab, tea.KeyShiftTab:
-		if h.irHuntMode == 2 {
+		if h.irHuntMode == 2 || h.irEphemeralFallback {
 			h.irHuntFocus = (h.irHuntFocus + 1) % 2
 		} else {
 			h.irHuntMode = (h.irHuntMode + 1) % 3
 		}
 		h.inputErr = ""
 	case tea.KeyBackspace:
-		if h.irHuntMode == 2 && h.irHuntFocus == 1 {
+		if (h.irHuntMode == 2 || h.irEphemeralFallback) && h.irHuntFocus == 1 {
 			if len(h.irProbeImage) > 0 {
 				rs := []rune(h.irProbeImage)
 				h.irProbeImage = string(rs[:len(rs)-1])
@@ -48,21 +65,31 @@ func (h *Host) handleIRHuntKey(msg tea.KeyMsg) tea.Cmd {
 		mode := h.irHuntMode
 		iocRaw := h.input
 		probeImg := strings.TrimSpace(h.irProbeImage)
-		if mode == 2 && h.ctx != nil && h.ctx.IsReadOnly() {
+		ephFallback := h.irEphemeralFallback
+		nodeEBPF := h.irNodeEBPF
+		ebpfDur := h.irEBPFDuration
+		if (mode == 2 || ephFallback) && h.ctx != nil && h.ctx.IsReadOnly() {
 			h.inputErr = k8s.ErrReadOnly.Error()
 			return nil
 		}
-		if mode == 2 && probeImg == "" {
-			h.inputErr = "Trusted probe image cannot be empty (e.g. busybox:1.36)"
+		if (mode == 2 || ephFallback) && probeImg == "" {
+			h.inputErr = "Trusted probe/debug image cannot be empty (e.g. busybox:1.36)"
 			return nil
 		}
 		h.Close()
 		return tea.Batch(
 			h.closeModalCmd(),
-			h.emit(appctx.RunIRHuntMsg{Mode: mode, IOCRaw: iocRaw, ProbeImage: probeImg}),
+			h.emit(appctx.RunIRHuntMsg{
+				Mode:              mode,
+				IOCRaw:            iocRaw,
+				ProbeImage:        probeImg,
+				EphemeralFallback: ephFallback,
+				NodeEBPF:          nodeEBPF,
+				EBPFDuration:      ebpfDur,
+			}),
 		)
 	case tea.KeyRunes, tea.KeySpace:
-		if h.irHuntMode == 2 && h.irHuntFocus == 1 {
+		if (h.irHuntMode == 2 || h.irEphemeralFallback) && h.irHuntFocus == 1 {
 			if msg.Type == tea.KeyRunes {
 				h.irProbeImage += msg.String()
 			}
@@ -78,7 +105,7 @@ func (h *Host) renderIRHunt() (int, string) {
 	modes := []string{
 		"1. Multi-Pod Runtime Sweep (All Running Pods in scope)",
 		"2. Multi-Pod Runtime Sweep (Suspicious / Flagged Pods only)",
-		"3. Multi-Node Deep Host Probe (Ephemeral privileged RO /host mount)",
+		"3. Multi-Node Deep Host Probe (Ephemeral RO /host or CO-RE eBPF)",
 	}
 	var b strings.Builder
 	b.WriteString(styles.Title.Render(h.title) + "\n\n")
@@ -93,7 +120,7 @@ func (h *Host) renderIRHunt() (int, string) {
 		b.WriteString(rowStyle.Render(styles.PadTrunc(prefix+lbl, boxW-6)) + "\n")
 	}
 	iocVal := h.input
-	if h.irHuntMode != 2 || h.irHuntFocus == 0 {
+	if (h.irHuntMode != 2 && !h.irEphemeralFallback) || h.irHuntFocus == 0 {
 		iocVal = styles.TabActive.Render(h.input + "_")
 	} else {
 		iocVal = styles.Text.Render(h.input)
@@ -106,15 +133,34 @@ func (h *Host) renderIRHunt() (int, string) {
 		if h.irHuntFocus == 1 {
 			imgVal = styles.TabActive.Render(h.irProbeImage + "_")
 		}
+		ebpfMark := "[ ]"
+		if h.irNodeEBPF {
+			ebpfMark = "[x]"
+		}
 		b.WriteString("\n" + styles.Text.Render("Trusted Probe Image (Tab to edit): ") + imgVal + "\n")
-		b.WriteString(styles.Warn.Render("Note: Launches privileged RO /host pods using this explicit image (auto-deleted on exit).") + "\n")
+		b.WriteString(styles.Text.Render("  "+ebpfMark+" (Ctrl+B) Opt-in CO-RE eBPF short window ("+h.irEBPFDuration+", least-privilege)") + "\n")
+		b.WriteString(styles.Warn.Render("Note: Launches RO /host probe pod using this explicit image (auto-deleted on exit).") + "\n")
+	} else {
+		ephMark := "[ ]"
+		if h.irEphemeralFallback {
+			ephMark = "[x]"
+		}
+		b.WriteString("\n" + styles.Text.Render("  "+ephMark+" (Ctrl+E) Opt-in Ephemeral Fallback for distroless/scratch pods (mutates pod.spec)") + "\n")
+		if h.irEphemeralFallback {
+			imgVal := styles.Text.Render(h.irProbeImage)
+			if h.irHuntFocus == 1 {
+				imgVal = styles.TabActive.Render(h.irProbeImage + "_")
+			}
+			b.WriteString(styles.Text.Render("  Trusted Debug Image (Tab to edit): ") + imgVal + "\n")
+			b.WriteString(styles.Warn.Render("  Note: Blocked in --readonly; ephemeralContainers remain permanently in pod.spec.") + "\n")
+		}
 	}
 	if h.inputErr != "" {
 		b.WriteString("\n" + styles.Err.Render(h.inputErr) + "\n")
 	}
-	hint := "Enter: Start Hunt  |  Up/Down: Mode  |  Esc: Cancel"
+	hint := "Enter: Start Hunt  |  Up/Down: Mode  |  Ctrl+E: Distroless Fallback  |  Esc: Cancel"
 	if h.irHuntMode == 2 {
-		hint = "Enter: Start Hunt  |  Up/Down: Mode  |  Tab: IOC/Image Field  |  Esc: Cancel"
+		hint = "Enter: Start Hunt  |  Up/Down: Mode  |  Tab: IOC/Image  |  Ctrl+B: eBPF  |  Esc: Cancel"
 	}
 	b.WriteString("\n" + styles.Muted.Render(hint))
 	return boxW, b.String()

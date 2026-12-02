@@ -23,6 +23,7 @@ import (
 	diagfmt "k666s/internal/diag/format"
 	"k666s/internal/format"
 	"k666s/internal/ir"
+	"k666s/internal/ir/policy"
 	"k666s/internal/k8s"
 	"k666s/internal/k8s/discovery"
 	"k666s/internal/k8s/logstream"
@@ -590,6 +591,22 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		a.setToast(fmt.Sprintf("Live Hunt done: %d target(s), %d alert(s)", len(msg.Results), alerts), alerts > 0)
 		return nil
 
+	case appctx.QuarantinePreviewMsg:
+		if msg.Preview != nil {
+			var notes []string
+			if msg.Preview.CNIType != "" {
+				notes = append(notes, "CNI="+msg.Preview.CNIType)
+			}
+			if len(msg.Preview.ConflictingPolicies) > 0 {
+				notes = append(notes, "Conflicting allow NetPols: "+strings.Join(msg.Preview.ConflictingPolicies, ", "))
+			}
+			if msg.Preview.CNIWarning != "" {
+				notes = append(notes, msg.Preview.CNIWarning)
+			}
+			a.modal.SetQuarantinePreview(msg.Cluster, msg.Namespace, msg.PodName, strings.Join(notes, " | "))
+		}
+		return nil
+
 	case appctx.EditorFinishedMsg:
 		defer os.Remove(msg.TempFile)
 		if msg.Err != nil {
@@ -741,6 +758,23 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 	case appctx.OpenConfirmModalMsg:
 		a.modal.OpenConfirm(msg.Title, msg.Action)
 		a.focus.Push(focus.AreaModal)
+		if msg.Action.ActionType == "quarantine" && a.ctx.Client != nil {
+			baseClient := a.ctx.Client
+			cluster := msg.Action.Cluster
+			ns := msg.Action.Namespace
+			pod := msg.Action.Name
+			return a.tasks.Run("quarantine-preview", 6*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+				targetClient, cerr := resolveClusterClientFrom(baseClient, cluster)
+				if cerr != nil {
+					return nil
+				}
+				prev, perr := targetClient.PreviewQuarantineImpact(ctx, ns, pod)
+				if perr != nil {
+					return nil
+				}
+				return appctx.QuarantinePreviewMsg{Cluster: cluster, Namespace: ns, PodName: pod, Preview: prev}
+			})
+		}
 		return nil
 
 	case appctx.ExecuteConfirmActionMsg:
@@ -945,7 +979,21 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 	case appctx.RunIRHuntMsg:
 		a.ir.SetActiveTab(pages.IRTabLiveHunt)
 		a.setToast("Starting concurrent Live Runtime Hunt...", false)
-		return a.runIRHuntCmd(msg.Mode, msg.IOCRaw, msg.ProbeImage)
+		return a.runIRHuntCmd(msg.Mode, msg.IOCRaw, msg.ProbeImage, msg.EphemeralFallback, msg.NodeEBPF, msg.EBPFDuration)
+
+	case appctx.ExportIRReportMsg:
+		if msg.Report == nil {
+			return nil
+		}
+		rep := msg.Report
+		a.setToast("Exporting IR Markdown report...", false)
+		return a.tasks.Run("ir-export", 15*time.Second, func(_ context.Context, _ uint64) tea.Msg {
+			outPath, err := ir.ExportReport(rep, "md", "")
+			if err != nil {
+				return appctx.ActionResultMsg{Err: fmt.Errorf("export IR report: %w", err)}
+			}
+			return appctx.ActionResultMsg{Msg: "Exported IR report -> ./" + outPath}
+		})
 
 	case appctx.OpenIRClustersModalMsg:
 		if a.ctx.Client != nil {
@@ -978,9 +1026,10 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			a.setToast("Offline mode: cannot collect evidence", true)
 			return nil
 		}
+		baseClient := a.ctx.Client
 		a.setToast(fmt.Sprintf("Collecting evidence bundle for %s/%s...", msg.Namespace, msg.PodName), false)
 		return a.tasks.Run("ir-evidence", 20*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
-			targetClient, cerr := a.resolveClusterClient(msg.Cluster)
+			targetClient, cerr := resolveClusterClientFrom(baseClient, msg.Cluster)
 			if cerr != nil {
 				return appctx.ActionResultMsg{Err: cerr}
 			}
@@ -1549,28 +1598,32 @@ func waitLogBatchCmd(streamID int, ch <-chan k8s.LogLine) tea.Cmd {
 	}
 }
 
-func (a *App) buildIRMultiClient(selectedCtxs []string) *k8s.MultiClient {
-	if a.ctx.Client == nil {
+func buildIRMultiClientFrom(baseClient *k8s.Client, selectedCtxs []string) *k8s.MultiClient {
+	if baseClient == nil {
 		return nil
 	}
-	if len(selectedCtxs) == 0 || (len(selectedCtxs) == 1 && selectedCtxs[0] == a.ctx.Client.CurrentContext()) {
-		return k8s.NewMultiClientFromSingle(a.ctx.Client, nil)
+	if len(selectedCtxs) == 0 || (len(selectedCtxs) == 1 && selectedCtxs[0] == baseClient.CurrentContext()) {
+		return k8s.NewMultiClientFromSingle(baseClient, nil)
 	}
-	mc, err := k8s.NewMultiClient(a.ctx.Client.KubeconfigPath(), selectedCtxs, false, a.ctx.Client.ReadOnly())
+	mc, err := k8s.NewMultiClient(baseClient.KubeconfigPath(), selectedCtxs, false, baseClient.ReadOnly())
 	if err != nil && mc == nil {
-		return k8s.NewMultiClientFromSingle(a.ctx.Client, nil)
+		return k8s.NewMultiClientFromSingle(baseClient, nil)
 	}
 	return mc
 }
 
-func (a *App) resolveClusterClient(cluster string) (*k8s.Client, error) {
-	if a.ctx.Client == nil {
+func resolveClusterClientFrom(baseClient *k8s.Client, cluster string) (*k8s.Client, error) {
+	if baseClient == nil {
 		return nil, fmt.Errorf("offline mode: no kubernetes client")
 	}
-	if cluster == "" || cluster == a.ctx.Client.CurrentContext() {
-		return a.ctx.Client, nil
+	if cluster == "" || cluster == baseClient.CurrentContext() {
+		return baseClient, nil
 	}
-	return k8s.NewClient(a.ctx.Client.KubeconfigPath(), cluster, a.ctx.Client.ReadOnly())
+	return k8s.NewClient(baseClient.KubeconfigPath(), cluster, baseClient.ReadOnly())
+}
+
+func (a *App) resolveClusterClient(cluster string) (*k8s.Client, error) {
+	return resolveClusterClientFrom(a.ctx.Client, cluster)
 }
 
 func (a *App) fetchIRScanCmd() tea.Cmd {
@@ -1578,22 +1631,31 @@ func (a *App) fetchIRScanCmd() tea.Cmd {
 		return nil
 	}
 	a.ir.SetScanning(true)
+	baseClient := a.ctx.Client
 	ns := a.ctx.Namespace
 	win := a.ir.WindowDuration()
 	seq := a.ctx.ScopeGen
 	ctxs := append([]string(nil), a.ir.SelectedContexts()...)
 	return a.tasks.Run("ir-scan", 20*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
-		mc := a.buildIRMultiClient(ctxs)
-		rep := ir.ScanMultiCluster(ctx, mc, ns, win)
+		mc := buildIRMultiClientFrom(baseClient, ctxs)
+		cfg, _ := ir.LoadIRConfig("")
+		scanOpts := ir.ScanOptions{Window: win}
+		if cfg != nil {
+			scanOpts.PolicyDir = cfg.PolicyDir
+			scanOpts.ExceptionFiles = cfg.Exceptions
+			scanOpts.Frameworks = cfg.Frameworks
+		}
+		rep := ir.ScanMultiClusterWithOptions(ctx, mc, ns, scanOpts)
 		return appctx.IRScanLoadedMsg{Seq: seq, Report: rep}
 	})
 }
 
-func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string) tea.Cmd {
+func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string, ephemeralFallback, nodeEBPF bool, ebpfDurStr string) tea.Cmd {
 	if a.ctx.Client == nil {
 		return nil
 	}
 	a.ir.SetHunting(true)
+	baseClient := a.ctx.Client
 	ns := a.ctx.Namespace
 	seq := a.ctx.ScopeGen
 	suspSet := ir.SuspiciousPodSet(a.ir.Report())
@@ -1601,38 +1663,67 @@ func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string) tea.Cmd {
 	ctxs := append([]string(nil), a.ir.SelectedContexts()...)
 	probeImg = strings.TrimSpace(probeImg)
 	if probeImg == "" {
-		probeImg = "busybox:1.36"
+		probeImg = ir.DefaultProbeImage
 	}
-	return a.tasks.Run("ir-hunt", 60*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
-		mc := a.buildIRMultiClient(ctxs)
+	ebpfDur := 20 * time.Second
+	if parsed, err := time.ParseDuration(strings.TrimSpace(ebpfDurStr)); err == nil && parsed > 0 {
+		ebpfDur = parsed
+	}
+	return a.tasks.Run("ir-hunt", 90*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		mc := buildIRMultiClientFrom(baseClient, ctxs)
+		cfg, _ := ir.LoadIRConfig("")
+		var runtimePack *policy.RuntimeSignaturePack
+		if cfg != nil && cfg.PolicyDir != "" {
+			runtimePack, _ = policy.LoadBuiltinRuntimePack(cfg.PolicyDir)
+		}
 		switch mode {
 		case 2:
+			nodeMode := "static"
+			summary := "Deep Node Host Probe (" + probeImg + ")"
+			ebpfImg := ir.DefaultEBPFImage
+			if cfg != nil {
+				ebpfImg = cfg.ResolveEBPFImage("", false)
+			}
+			if nodeEBPF {
+				nodeMode = "ebpf"
+				summary = fmt.Sprintf("Deep Node eBPF Window (%s, %s)", ebpfDur, ebpfImg)
+			}
 			results := ir.HuntNodesDeep(ctx, mc, ir.NodeHuntOptions{
 				ProbeImage:     probeImg,
+				Mode:           nodeMode,
+				Duration:       ebpfDur,
+				EBPFImage:      ebpfImg,
 				IOC:            ioc,
+				RuntimePack:    runtimePack,
 				Concurrency:    4,
-				PerNodeTimeout: 30 * time.Second,
+				PerNodeTimeout: ebpfDur + 30*time.Second,
 			})
-			return appctx.IRHuntFinishedMsg{Seq: seq, Results: results, Summary: "Deep Node Host Probe (" + probeImg + ")"}
+			return appctx.IRHuntFinishedMsg{Seq: seq, Results: results, Summary: summary}
 		case 1:
 			if len(suspSet) == 0 {
 				return appctx.IRHuntFinishedMsg{Seq: seq, Err: fmt.Errorf("no flagged suspicious pods in current scan; run Mode 1 (All Pods) instead")}
 			}
 			results := ir.HuntPods(ctx, mc, ir.PodHuntOptions{
-				Namespace:      ns,
-				SuspiciousOnly: true,
-				SuspiciousSet:  suspSet,
-				IOC:            ioc,
-				Concurrency:    12,
-				PerPodTimeout:  6 * time.Second,
+				Namespace:         ns,
+				SuspiciousOnly:    true,
+				SuspiciousSet:     suspSet,
+				IOC:               ioc,
+				RuntimePack:       runtimePack,
+				Concurrency:       12,
+				PerPodTimeout:     6 * time.Second,
+				EphemeralFallback: ephemeralFallback,
+				DebugImage:        probeImg,
 			})
 			return appctx.IRHuntFinishedMsg{Seq: seq, Results: results, Summary: "Suspicious Pods Sweep"}
 		default:
 			results := ir.HuntPods(ctx, mc, ir.PodHuntOptions{
-				Namespace:     ns,
-				IOC:           ioc,
-				Concurrency:   12,
-				PerPodTimeout: 6 * time.Second,
+				Namespace:         ns,
+				IOC:               ioc,
+				RuntimePack:       runtimePack,
+				Concurrency:       12,
+				PerPodTimeout:     6 * time.Second,
+				EphemeralFallback: ephemeralFallback,
+				DebugImage:        probeImg,
 			})
 			return appctx.IRHuntFinishedMsg{Seq: seq, Results: results, Summary: "All Pods Sweep"}
 		}
@@ -1649,40 +1740,44 @@ func (a *App) executeConfirmedAction(act appctx.ConfirmAction) tea.Cmd {
 	if a.ctx.Client == nil {
 		return nil
 	}
+	baseClient := a.ctx.Client
 	return a.tasks.Run("action", 12*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
 		switch act.ActionType {
 		case "delete":
 			var derr error
 			if act.GVR.Resource != "" && (act.IsCRD || !isBuiltinEditKind(act.Kind)) {
-				derr = a.ctx.Client.DeleteDynamic(ctx, act.GVR, act.Namespaced, act.Namespace, act.Name, false)
+				derr = baseClient.DeleteDynamic(ctx, act.GVR, act.Namespaced, act.Namespace, act.Name, false)
 			} else {
-				derr = a.ctx.Client.Delete(ctx, act.Kind, act.Namespace, act.Name, false)
+				derr = baseClient.Delete(ctx, act.Kind, act.Namespace, act.Name, false)
 			}
 			if derr != nil {
 				return appctx.ActionResultMsg{Err: derr}
 			}
 			return appctx.ActionResultMsg{Msg: fmt.Sprintf("Deleted %s %s", act.Kind, act.Name)}
 		case "restart":
-			if err := a.ctx.Client.RolloutRestart(ctx, act.Kind, act.Namespace, act.Name); err != nil {
+			if err := baseClient.RolloutRestart(ctx, act.Kind, act.Namespace, act.Name); err != nil {
 				return appctx.ActionResultMsg{Err: err}
 			}
 			return appctx.ActionResultMsg{Msg: fmt.Sprintf("Triggered rollout restart for %s/%s", act.Namespace, act.Name)}
 		case "cordon":
-			if err := a.ctx.Client.SetNodeUnschedulable(ctx, act.Name, true); err != nil {
+			if err := baseClient.SetNodeUnschedulable(ctx, act.Name, true); err != nil {
 				return appctx.ActionResultMsg{Err: err}
 			}
 			return appctx.ActionResultMsg{Msg: fmt.Sprintf("Cordoned node %s", act.Name)}
 		case "uncordon":
-			if err := a.ctx.Client.SetNodeUnschedulable(ctx, act.Name, false); err != nil {
+			if err := baseClient.SetNodeUnschedulable(ctx, act.Name, false); err != nil {
 				return appctx.ActionResultMsg{Err: err}
 			}
 			return appctx.ActionResultMsg{Msg: fmt.Sprintf("Uncordoned node %s", act.Name)}
 		case "quarantine":
-			targetClient, cerr := a.resolveClusterClient(act.Cluster)
+			targetClient, cerr := resolveClusterClientFrom(baseClient, act.Cluster)
 			if cerr != nil {
 				return appctx.ActionResultMsg{Err: cerr}
 			}
-			res, err := targetClient.QuarantinePod(ctx, act.Namespace, act.Name)
+			res, err := targetClient.QuarantinePodWithOptions(ctx, act.Namespace, act.Name, k8s.QuarantineOptions{
+				DetachFromServices: act.QuarDetachLabels,
+				CNINativeDeny:      act.QuarCNINativeDeny,
+			})
 			if err != nil {
 				return appctx.ActionResultMsg{Err: err}
 			}
@@ -1690,12 +1785,18 @@ func (a *App) executeConfirmedAction(act appctx.ConfirmAction) tea.Cmd {
 			if act.Cluster != "" {
 				msg = "[" + act.Cluster + "] " + msg
 			}
+			if len(res.DetachedLabels) > 0 {
+				msg += fmt.Sprintf(" [detached %d labels]", len(res.DetachedLabels))
+			}
+			if res.CNINativePolicy != "" {
+				msg += " [" + res.CNINativePolicy + "]"
+			}
 			if res.CNIWarning != "" {
 				msg += " | WARN: " + res.CNIWarning
 			}
 			return appctx.ActionResultMsg{Msg: msg}
 		case "unquarantine":
-			targetClient, cerr := a.resolveClusterClient(act.Cluster)
+			targetClient, cerr := resolveClusterClientFrom(baseClient, act.Cluster)
 			if cerr != nil {
 				return appctx.ActionResultMsg{Err: cerr}
 			}

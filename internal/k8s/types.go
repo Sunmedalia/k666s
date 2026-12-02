@@ -367,25 +367,64 @@ type SecretMetadata struct {
 // IRSnapshot extends ClusterSnapshot with security- and persistence-relevant resources.
 type IRSnapshot struct {
 	*ClusterSnapshot
-	ClusterName        string
-	Namespaces         []corev1.Namespace
-	CronJobs           []batchv1.CronJob
-	Jobs               []batchv1.Job
-	Ingresses          []networkingv1.Ingress
-	NetworkPolicies    []networkingv1.NetworkPolicy
-	MutatingWebhooks   []admissionv1.MutatingWebhookConfiguration
-	ValidatingWebhooks []admissionv1.ValidatingWebhookConfiguration
-	SecretMeta         []SecretMetadata
-	Warnings           []string
+	ClusterName                 string
+	Namespaces                  []corev1.Namespace
+	CronJobs                    []batchv1.CronJob
+	Jobs                        []batchv1.Job
+	Ingresses                   []networkingv1.Ingress
+	NetworkPolicies             []networkingv1.NetworkPolicy
+	MutatingWebhooks            []admissionv1.MutatingWebhookConfiguration
+	ValidatingWebhooks          []admissionv1.ValidatingWebhookConfiguration
+	ValidatingAdmissionPolicies []admissionv1.ValidatingAdmissionPolicy
+	SecretMeta                  []SecretMetadata
+	Warnings                    []string
 }
 
-// QuarantineResult describes the outcome of isolating a Pod with a deny-all NetworkPolicy.
+// CNICapabilities describes detected cluster CNI plugins and NetworkPolicy enforcement capability.
+type CNICapabilities struct {
+	DetectedCNIs          []string `json:"detectedCNIs,omitempty"`
+	PrimaryCNI            string   `json:"primaryCNI"`
+	EnforcesNetworkPolicy bool     `json:"enforcesNetworkPolicy"`
+	HasCiliumCRD          bool     `json:"hasCiliumCRD,omitempty"`
+	HasCalicoCRD          bool     `json:"hasCalicoCRD,omitempty"`
+	Warning               string   `json:"warning,omitempty"`
+}
+
+// QuarantineOptions controls enhanced CNI-aware Pod containment options.
+type QuarantineOptions struct {
+	DetachFromServices bool // Back up original labels in annotation and strip them to detach from Services & Allow NetworkPolicies
+	CNINativeDeny      bool // Also create explicit high-priority Calico/Cilium deny policy via dynamicClient
+}
+
+// NodeProbePodOptions configures an ephemeral on-demand Node forensic probe Pod.
+// Supports both "static" (read-only /host mount) and "ebpf" (minimal-capability CO-RE eBPF window).
+type NodeProbePodOptions struct {
+	NodeName       string
+	ProbeNamespace string
+	ProbeImage     string
+	Mode           string // "static" (default) or "ebpf"
+	Command        []string
+	Args           []string
+	MaxLogBytes    int
+	PollInterval   time.Duration
+}
+
+// QuarantineResult describes the outcome of isolating a Pod with a deny-all NetworkPolicy
+// and CNI/Additive-NetworkPolicy verification details.
 type QuarantineResult struct {
-	Namespace     string
-	PodName       string
-	PolicyName    string
-	CNIWarning    string
-	QuarantinedAt time.Time
+	Namespace             string            `json:"namespace"`
+	PodName               string            `json:"podName"`
+	PolicyName            string            `json:"policyName"`
+	CNIType               string            `json:"cniType,omitempty"`
+	EnforcesNetworkPolicy bool              `json:"enforcesNetworkPolicy"`
+	ConflictingPolicies   []string          `json:"conflictingPolicies,omitempty"`
+	DetachedLabels        map[string]string `json:"detachedLabels,omitempty"`
+	OwnerWarning          string            `json:"ownerWarning,omitempty"`
+	CNINativePolicy       string            `json:"cniNativePolicy,omitempty"`
+	ConntrackWarning      string            `json:"conntrackWarning,omitempty"`
+	CNIWarning            string            `json:"cniWarning,omitempty"`
+	Verified              bool              `json:"verified"`
+	QuarantinedAt         time.Time         `json:"quarantinedAt"`
 }
 
 // CollectionState records whether a diagnostic resource dataset was collected, forbidden, unsupported, or skipped.

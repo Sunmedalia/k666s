@@ -1,0 +1,111 @@
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-RBAC-001
+  name: rbac-anonymous-binding
+  title: Unauthenticated or anonymous RBAC binding
+  description: system:anonymous or system:unauthenticated is bound to a non-public Role or ClusterRole.
+  category: PrivEsc
+  severity: CRITICAL
+  confidence: HIGH
+  nonSuppressible: true
+  mitreLabel: "T1078 Valid Accounts"
+  frameworks:
+    mitre: ["T1078"]
+    nsa: ["C-0007"]
+    cis: ["5.1.1"]
+spec:
+  targetKinds: ["ClusterRoleBinding", "RoleBinding"]
+  match:
+    declarative:
+      builtinCheck: rbac_anonymous_binding
+  remediation: "Delete or restrict binding immediately; never grant system:anonymous/unauthenticated privileged roles."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-RBAC-002
+  name: rbac-cluster-admin-tampered
+  title: Built-in cluster-admin binding tampered
+  description: Built-in ClusterRoleBinding/cluster-admin grants superuser privileges to subjects other than Group/system:masters.
+  category: PrivEsc
+  severity: CRITICAL
+  confidence: HIGH
+  nonSuppressible: true
+  mitreLabel: "T1078 Valid Accounts"
+  frameworks:
+    mitre: ["T1078"]
+    nsa: ["C-0035"]
+    cis: ["5.1.1"]
+spec:
+  targetKinds: ["ClusterRoleBinding"]
+  match:
+    declarative:
+      builtinCheck: rbac_cluster_admin_tamper
+  remediation: "Audit ClusterRoleBinding/cluster-admin immediately and remove unauthorized subjects."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-RBAC-003
+  name: rbac-high-priv-binding
+  title: High-privilege RBAC binding
+  description: Subject is granted cluster-admin, wildcard permissions, privilege escalation verbs (impersonate/escalate/bind), secret read, pods/exec, token minting, or RBAC/webhook write access.
+  category: PrivEsc
+  severity: HIGH
+  confidence: HIGH
+  mitreLabel: "T1098 Account Manipulation"
+  frameworks:
+    mitre: ["T1098", "T1484", "T1552.007", "T1609"]
+    nsa: ["C-0035", "C-0015"]
+    cis: ["5.1.2", "5.1.3"]
+spec:
+  targetKinds: ["ClusterRoleBinding", "RoleBinding"]
+  match:
+    declarative:
+      builtinCheck: rbac_high_priv_binding
+  remediation: "Audit subject legitimacy; replace with least-privilege namespaced RoleBinding or delete binding."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-RBAC-004
+  name: rbac-indirect-privesc
+  title: Indirect RBAC privilege escalation vector
+  description: Binding grants workload creation/patching (pods/create, deployments/daemonsets write, CSR approval) enabling indirect privilege escalation.
+  category: PrivEsc
+  severity: HIGH
+  confidence: MEDIUM
+  mitreLabel: "T1484 Privilege Escalation"
+  frameworks:
+    mitre: ["T1484"]
+    nsa: ["C-0035"]
+    cis: ["5.1.4"]
+spec:
+  targetKinds: ["ClusterRoleBinding", "RoleBinding"]
+  match:
+    declarative:
+      builtinCheck: rbac_indirect_privesc
+  remediation: "Constrain workload creation/mutation permissions to dedicated namespaces and enforce PodSecurity Admission."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-RBAC-005
+  name: rbac-aggregated-clusterrole
+  title: Custom aggregated ClusterRole detected
+  description: Non-system ClusterRole uses aggregationRule, allowing indirect rule injection by creating matching labeled ClusterRoles.
+  category: PrivEsc
+  severity: MEDIUM
+  confidence: MEDIUM
+  mitreLabel: "T1098 Account Manipulation"
+  frameworks:
+    mitre: ["T1098"]
+    nsa: ["C-0035"]
+    cis: ["5.1.8"]
+spec:
+  targetKinds: ["ClusterRole"]
+  match:
+    declarative:
+      builtinCheck: rbac_aggregated_role
+  remediation: "Review all ClusterRoles matching this aggregationRule selector and restrict clusterrole create/label rights."

@@ -1,0 +1,73 @@
+apiVersion: k666s.io/v1alpha1
+kind: Framework
+metadata:
+  id: cis
+  name: CIS Kubernetes Benchmark
+  version: "v1.8"
+  description: CIS Kubernetes Benchmark Section 5 (Policies - RBAC, Pod Security, Network Policies, Secrets).
+spec:
+  controls:
+    - id: "5.1.1"
+      name: Ensure cluster-admin role is only used where required
+      weight: 3.0
+      ruleIDs: ["K6S-RBAC-001", "K6S-RBAC-002", "K6S-WKLD-003"]
+    - id: "5.1.2"
+      name: Minimize access to secrets
+      weight: 2.5
+      ruleIDs: ["K6S-RBAC-003"]
+    - id: "5.1.4"
+      name: Minimize access to create pods and workloads
+      weight: 2.0
+      ruleIDs: ["K6S-RBAC-004"]
+    - id: "5.1.6"
+      name: Ensure ServiceAccount tokens are only mounted where necessary
+      weight: 2.0
+      ruleIDs: ["K6S-WKLD-010"]
+    - id: "5.1.8"
+      name: Limit use of Bind, Impersonate, Escalate, and Aggregated Roles
+      weight: 2.0
+      ruleIDs: ["K6S-RBAC-005"]
+    - id: "5.2.1"
+      name: Ensure Pod Security Standards / Admission Controls are enforced
+      weight: 2.0
+      ruleIDs: ["K6S-HARD-007", "K6S-PERS-001"]
+    - id: "5.2.2"
+      name: Minimize admission of privileged containers
+      weight: 3.0
+      ruleIDs: ["K6S-WKLD-001"]
+    - id: "5.2.3"
+      name: Minimize admission of hostPID/hostIPC/hostNetwork containers
+      weight: 2.5
+      ruleIDs: ["K6S-WKLD-002"]
+    - id: "5.2.6"
+      name: Minimize admission of containers with allowPrivilegeEscalation
+      weight: 2.0
+      ruleIDs: ["K6S-HARD-001"]
+    - id: "5.2.7"
+      name: Minimize admission of root containers
+      weight: 2.0
+      ruleIDs: ["K6S-HARD-002"]
+    - id: "5.2.8"
+      name: Minimize admission of containers with added capabilities
+      weight: 2.0
+      ruleIDs: ["K6S-WKLD-004"]
+    - id: "5.2.12"
+      name: Enforce read-only root filesystem
+      weight: 1.5
+      ruleIDs: ["K6S-HARD-003"]
+    - id: "5.3.2"
+      name: Ensure all exposed namespaces have NetworkPolicies
+      weight: 1.5
+      ruleIDs: ["K6S-NET-004"]
+    - id: "5.4.1"
+      name: Prefer using secrets as files over environment variables
+      weight: 1.5
+      ruleIDs: ["K6S-HARD-006"]
+    - id: "5.5.1"
+      name: Image provenance and trusted registry enforcement
+      weight: 1.5
+      ruleIDs: ["K6S-WKLD-005"]
+    - id: "5.7.2"
+      name: Ensure seccomp profile is set to RuntimeDefault or Localhost
+      weight: 1.5
+      ruleIDs: ["K6S-HARD-004"]

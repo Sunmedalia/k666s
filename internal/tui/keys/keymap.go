@@ -96,11 +96,12 @@ const FullHelpText = `GLOBAL NAVIGATION (VIM hjkl = Left / Down / Up / Right)
 
 INCIDENT RESPONSE & INTRUSION HUNT (0 IR HUNT)
   h / l or <- ->  Switch IR tabs: Findings | Timeline | Live Hunt | Nodes & Contain
-  H               Launch Live Runtime & IOC Hunt (Multi-Pod SPDY Exec / Deep Node Probe)
+  F               Cycle Findings filter (All / CRIT+HIGH / MITRE / NSA / CIS)
+  H               Launch Live Runtime & IOC Hunt (Pod Exec / Opt-In Ephemeral / Node Static or eBPF)
   M / W           Select Multi-Cluster scope / Cycle Timeline window (1h/6h/24h/7d/All)
   Enter / L       Jump to finding resource (auto-switches context) / View Pod Logs
-  Q               Quarantine / Unquarantine Pod (deny-all NetworkPolicy; blocked in --readonly)
-  B / E           Collect Pod Evidence Bundle (SHA256SUMS) / Export Markdown IR Report
+  Q               CNI-aware Pod Quarantine / Unquarantine (d: Detach Labels, c: CNI Native Deny)
+  B / E           Collect Chain-of-Custody Pod Evidence Bundle / Export Markdown IR Report
 
 TABLE FILTERING & SORTING
   /               Live keyword filter (Enter confirm, Esc clear)

@@ -179,6 +179,13 @@ type IRHuntFinishedMsg struct {
 	Err     error
 }
 
+type QuarantinePreviewMsg struct {
+	Cluster   string
+	Namespace string
+	PodName   string
+	Preview   *k8s.QuarantineResult
+}
+
 // ---- Outbound Child -> Root Intents ----
 
 type ToastMsg struct {
@@ -262,18 +269,21 @@ type FocusSidebarMsg struct{}
 type FocusMainMsg struct{}
 
 type ConfirmAction struct {
-	ActionType string // "delete", "restart", "cordon", "uncordon", "quarantine", "unquarantine", "plugin"
-	Cluster    string
-	Kind       k8s.ResourceKind
-	GVR        schema.GroupVersionResource
-	Namespaced bool
-	IsCRD      bool
-	Namespace  string
-	Name       string
-	Message    string
-	PluginSpec *config.PluginSpec
-	PluginArgs []string
-	PluginEnv  []string
+	ActionType         string // "delete", "restart", "cordon", "uncordon", "quarantine", "unquarantine", "plugin"
+	Cluster            string
+	Kind               k8s.ResourceKind
+	GVR                schema.GroupVersionResource
+	Namespaced         bool
+	IsCRD              bool
+	Namespace          string
+	Name               string
+	Message            string
+	QuarDetachLabels   bool
+	QuarCNINativeDeny  bool
+	QuarPreviewWarning string
+	PluginSpec         *config.PluginSpec
+	PluginArgs         []string
+	PluginEnv          []string
 }
 
 type TriggerPluginMsg struct {
@@ -393,9 +403,16 @@ type OpenIRHuntModalMsg struct {
 }
 
 type RunIRHuntMsg struct {
-	Mode       int
-	IOCRaw     string
-	ProbeImage string
+	Mode              int
+	IOCRaw            string
+	ProbeImage        string
+	EphemeralFallback bool
+	NodeEBPF          bool
+	EBPFDuration      string
+}
+
+type ExportIRReportMsg struct {
+	Report *ir.MultiIRReport
 }
 
 type OpenIRClustersModalMsg struct{}

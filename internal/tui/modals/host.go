@@ -78,10 +78,13 @@ type Host struct {
 	policyYAML    string
 	policySummary string
 
-	irHuntMode     int // 0=All Pods in NS, 1=Suspicious Pods, 2=Deep Node Probe
-	irHuntFocus    int // 0=IOCs input, 1=Probe Image input (when irHuntMode==2)
-	irProbeImage   string
-	irSelectedCtxs map[string]bool
+	irHuntMode          int // 0=All Pods in NS, 1=Suspicious Pods, 2=Deep Node Probe
+	irHuntFocus         int // 0=IOCs input, 1=Probe/Debug Image input
+	irProbeImage        string
+	irEphemeralFallback bool
+	irNodeEBPF          bool
+	irEBPFDuration      string
+	irSelectedCtxs      map[string]bool
 
 	healthRefs       []k8s.ResourceRef
 	healthFinding    *diag.Finding
@@ -107,6 +110,20 @@ func (h *Host) Confirm() appctx.ConfirmAction { return h.confirm }
 func (h *Host) IRHuntMode() int           { return h.irHuntMode }
 func (h *Host) IRHuntFocus() int          { return h.irHuntFocus }
 func (h *Host) IRProbeImage() string      { return h.irProbeImage }
+func (h *Host) IREphemeralFallback() bool { return h.irEphemeralFallback }
+func (h *Host) IRNodeEBPF() bool          { return h.irNodeEBPF }
+func (h *Host) IREBPFDuration() string    { return h.irEBPFDuration }
+
+// SetQuarantinePreview attaches CNI/Additive-NetPol preflight warnings only if the matching quarantine confirm modal is still open.
+func (h *Host) SetQuarantinePreview(cluster, ns, pod, warn string) {
+	if h.kind != KindConfirm || h.confirm.ActionType != "quarantine" {
+		return
+	}
+	if h.confirm.Cluster != cluster || h.confirm.Namespace != ns || h.confirm.Name != pod {
+		return
+	}
+	h.confirm.QuarPreviewWarning = warn
+}
 
 func (h *Host) SetInputError(msg string)           { h.inputErr = msg }
 func (h *Host) InputErr() string                   { return h.inputErr }
@@ -297,6 +314,9 @@ func (h *Host) OpenIRHunt(defaultProbeImage string) {
 	h.title = "IR Live Runtime & IOC Hunt"
 	h.irHuntMode = 0
 	h.irHuntFocus = 0
+	h.irEphemeralFallback = false
+	h.irNodeEBPF = false
+	h.irEBPFDuration = "20s"
 	if strings.TrimSpace(defaultProbeImage) == "" {
 		defaultProbeImage = "busybox:1.36"
 	}

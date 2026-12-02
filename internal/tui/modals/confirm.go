@@ -14,6 +14,16 @@ func (h *Host) handleConfirmKey(msg tea.KeyMsg) tea.Cmd {
 	case "esc", "n", "N":
 		h.Close()
 		return h.closeModalCmd()
+	case "d", "D":
+		if h.confirm.ActionType == "quarantine" {
+			h.confirm.QuarDetachLabels = !h.confirm.QuarDetachLabels
+		}
+		return nil
+	case "c", "C":
+		if h.confirm.ActionType == "quarantine" {
+			h.confirm.QuarCNINativeDeny = !h.confirm.QuarCNINativeDeny
+		}
+		return nil
 	case "y", "Y":
 		act := h.confirm
 		h.Close()
@@ -37,15 +47,32 @@ func (h *Host) handleConfirmKey(msg tea.KeyMsg) tea.Cmd {
 }
 
 func (h *Host) renderConfirm(termW int) (int, string) {
-	boxW := styles.MinInt(styles.MaxInt(termW/2, 48), 72)
+	boxW := styles.MinInt(styles.MaxInt(termW/2, 54), 80)
 	confirmHint := "y / Enter: Confirm"
 	if h.confirm.ActionType == "plugin" {
 		confirmHint = "y: Confirm"
 	}
-	content := styles.Err.Render("! "+h.title) + "\n\n" +
-		styles.Text.Render(h.confirm.Message) + "\n\n" +
-		styles.PillWarn.Render(confirmHint) + "   " + styles.PillOff.Render("n / Esc: Cancel")
-	return boxW, content
+	var b strings.Builder
+	b.WriteString(styles.Err.Render("! "+h.title) + "\n\n")
+	b.WriteString(styles.Text.Render(h.confirm.Message) + "\n")
+	if h.confirm.ActionType == "quarantine" {
+		b.WriteString("\n" + styles.SubTitle.Render("Containment Safeguards (Additive NetworkPolicy Defense):") + "\n")
+		dMark := "[ ]"
+		if h.confirm.QuarDetachLabels {
+			dMark = "[x]"
+		}
+		cMark := "[ ]"
+		if h.confirm.QuarCNINativeDeny {
+			cMark = "[x]"
+		}
+		b.WriteString(styles.Text.Render("  "+dMark+" (d) Detach business labels (backup/restore; bypasses label-based Allow NetworkPolicies)") + "\n")
+		b.WriteString(styles.Text.Render("  "+cMark+" (c) Apply CNI-native explicit Deny (Calico/Cilium CRD)") + "\n")
+		if h.confirm.QuarPreviewWarning != "" {
+			b.WriteString("\n" + styles.Warn.Render("WARN: "+h.confirm.QuarPreviewWarning) + "\n")
+		}
+	}
+	b.WriteString("\n" + styles.PillWarn.Render(confirmHint) + "   " + styles.PillOff.Render("n / Esc: Cancel"))
+	return boxW, b.String()
 }
 
 func (h *Host) handleScaleKey(msg tea.KeyMsg) tea.Cmd {

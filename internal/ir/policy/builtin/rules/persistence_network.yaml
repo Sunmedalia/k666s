@@ -1,0 +1,154 @@
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-PERS-001
+  name: admission-webhook-audit
+  title: High-risk Admission Webhook configuration
+  description: Mutating or Validating Admission Webhook calls an external URL or intercepts Secrets/Pods.
+  category: Persistence
+  severity: HIGH
+  confidence: HIGH
+  mitreLabel: "T1556 Admission Webhook Backdoor"
+  frameworks:
+    mitre: ["T1556"]
+    nsa: ["C-0050"]
+    cis: ["5.2.1"]
+spec:
+  targetKinds: ["MutatingWebhook", "ValidatingWebhook"]
+  match:
+    declarative:
+      builtinCheck: webhook_audit
+  remediation: "Verify webhook certificate and owner; attackers use rogue webhooks to steal Secrets or inject backdoor sidecars."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-PERS-002
+  name: suspicious-active-cronjob
+  title: Suspicious active CronJob
+  description: Active non-system CronJob runs privileged, shares host namespaces, uses raw-IP images, or contains malicious commands.
+  category: Persistence
+  severity: HIGH
+  confidence: HIGH
+  mitreLabel: "T1053.003 Scheduled Task/CronJob"
+  frameworks:
+    mitre: ["T1053.003"]
+    nsa: ["C-0057"]
+spec:
+  targetKinds: ["CronJob"]
+  skipSystemNamespaces: true
+  match:
+    declarative:
+      builtinCheck: cronjob_risk
+  remediation: "Suspend CronJob immediately ('k666s ir suspend' or spec.suspend=true) while preserving manifest for forensics."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-PERS-003
+  name: privileged-host-daemonset
+  title: Non-system privileged/host-access DaemonSet
+  description: Non-system DaemonSet runs across cluster nodes with privileged containers, hostPID, or sensitive hostPath mounts.
+  category: Persistence
+  severity: HIGH
+  confidence: HIGH
+  mitreLabel: "T1610 DaemonSet Persistence"
+  frameworks:
+    mitre: ["T1610"]
+    nsa: ["C-0057"]
+spec:
+  targetKinds: ["DaemonSet"]
+  skipSystemNamespaces: true
+  match:
+    declarative:
+      builtinCheck: daemonset_risk
+  remediation: "Confirm this DaemonSet is an authorized security/infra agent; otherwise remove to stop node-wide persistence."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-NET-001
+  name: service-external-ips
+  title: Service specifies spec.externalIPs
+  description: Service claims externalIPs, which can be abused for cluster traffic interception (CVE-2020-8554).
+  category: Network
+  severity: HIGH
+  confidence: HIGH
+  mitreLabel: "T1557 MitM (CVE-2020-8554 ExternalIPs)"
+  frameworks:
+    mitre: ["T1557"]
+    nsa: ["C-0030"]
+spec:
+  targetKinds: ["Service"]
+  skipSystemNamespaces: true
+  match:
+    declarative:
+      builtinCheck: service_external_ips
+  remediation: "Verify externalIPs ownership; unauthorized externalIPs can hijack cluster traffic."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-NET-002
+  name: service-externally-exposed
+  title: Externally exposed Service
+  description: Non-system Service uses NodePort or LoadBalancer exposure.
+  category: Network
+  severity: LOW
+  confidence: HIGH
+  mitreLabel: "T1190 Exploit Public-Facing App"
+  frameworks:
+    mitre: ["T1190"]
+    nsa: ["C-0030"]
+spec:
+  targetKinds: ["Service"]
+  skipSystemNamespaces: true
+  match:
+    declarative:
+      builtinCheck: service_exposed
+  remediation: "Confirm external exposure is intentional and protected by firewall/NetworkPolicy."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-NET-003
+  name: ingress-no-tls
+  title: Ingress has no TLS configured
+  description: Ingress exposes HTTP endpoints without spec.tls configured.
+  category: Network
+  severity: MEDIUM
+  confidence: HIGH
+  mitreLabel: "T1040 Cleartext Traffic"
+  frameworks:
+    mitre: ["T1040"]
+    nsa: ["C-0030"]
+spec:
+  targetKinds: ["Ingress"]
+  skipSystemNamespaces: true
+  match:
+    declarative:
+      builtinCheck: ingress_no_tls
+  remediation: "Configure TLS certificates or restrict internal Ingress exposure."
+---
+apiVersion: k666s.io/v1alpha1
+kind: SecurityRule
+metadata:
+  id: K6S-NET-004
+  name: exposed-namespace-no-netpol
+  title: Exposed namespace has zero NetworkPolicies
+  description: Namespace has externally exposed Services or Ingresses without any NetworkPolicy boundary.
+  category: Network
+  severity: LOW
+  confidence: HIGH
+  mitreLabel: "T1021 Lateral Movement"
+  frameworks:
+    mitre: ["T1021"]
+    nsa: ["C-0030"]
+    cis: ["5.3.2"]
+spec:
+  targetKinds: ["NamespaceExposure"]
+  skipSystemNamespaces: true
+  match:
+    declarative:
+      builtinCheck: namespace_no_netpol
+  remediation: "Define default-deny ingress/egress NetworkPolicies to contain lateral movement."
