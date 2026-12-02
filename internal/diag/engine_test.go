@@ -201,6 +201,54 @@ func TestAnalyzeRBACRisks(t *testing.T) {
 	}
 }
 
+func TestAnalyzeRBACCustomHighRiskAndImplicitGroups(t *testing.T) {
+	snap := &k8s.ClusterSnapshot{
+		Namespace: "all",
+		ServiceAccounts: []corev1.ServiceAccount{
+			{ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "default"}},
+			{ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "ci-runner"}},
+		},
+		ClusterRoles: []rbacv1.ClusterRole{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "custom-super-role"},
+				Rules: []rbacv1.PolicyRule{
+					{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: []string{"*"}},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "custom-secret-reader"},
+				Rules: []rbacv1.PolicyRule{
+					{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list"}},
+				},
+			},
+		},
+		ClusterRoleBindings: []rbacv1.ClusterRoleBinding{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "custom-super-crb"},
+				RoleRef:    rbacv1.RoleRef{Kind: "ClusterRole", Name: "custom-super-role"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: "prod", Name: "ci-runner"}},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "auth-secrets-crb"},
+				RoleRef:    rbacv1.RoleRef{Kind: "ClusterRole", Name: "custom-secret-reader"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.GroupKind, Name: "system:authenticated"}},
+			},
+		},
+	}
+
+	rep := Analyze(snap)
+	seen := map[string]bool{}
+	for _, f := range rep.Findings {
+		seen[f.Category+":"+f.Name] = true
+	}
+	if !seen["RBAC ClusterAdmin:custom-super-crb"] {
+		t.Fatalf("expected custom wildcard ClusterRole to trigger RBAC ClusterAdmin, got %+v", rep.Findings)
+	}
+	if !seen["RBAC OverPrivileged:auth-secrets-crb"] {
+		t.Fatalf("expected system:authenticated binding to secret reader to trigger RBAC OverPrivileged, got %+v", rep.Findings)
+	}
+}
+
 func TestNoFalsePositivesOnCustomNodeConditionAndRecoveredOldOOM(t *testing.T) {
 	snap := &k8s.ClusterSnapshot{
 		Nodes: []corev1.Node{
