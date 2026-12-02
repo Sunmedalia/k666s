@@ -56,7 +56,7 @@ func (c *Client) FetchIRSnapshot(ctx context.Context, namespace string) (*IRSnap
 		mu.Unlock()
 	}
 
-	wg.Add(7)
+	wg.Add(8)
 	go func() {
 		defer wg.Done()
 		baseSnap, err := c.FetchSnapshot(ctx, namespace)
@@ -68,6 +68,16 @@ func (c *Client) FetchIRSnapshot(ctx context.Context, namespace string) (*IRSnap
 			irSnap.Warnings = append(irSnap.Warnings, baseSnap.Warnings...)
 		}
 		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		if list, err := cs.CoreV1().Namespaces().List(ctx, metav1.ListOptions{}); err == nil {
+			mu.Lock()
+			irSnap.Namespaces = list.Items
+			mu.Unlock()
+		} else {
+			addWarn("namespaces", err)
+		}
 	}()
 	go func() {
 		defer wg.Done()

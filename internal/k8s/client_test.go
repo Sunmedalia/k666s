@@ -565,3 +565,54 @@ func TestServiceAccountDetailNoNPlusOneImplicitGroupsAndAggregatedOrigin(t *test
 		t.Fatalf("IsHighRiskRule must NOT blindly flag wildcard verbs on benign resource 'events'")
 	}
 }
+
+func TestFetchLegacySATokenSecretMetadataAndRemediationGuard(t *testing.T) {
+	var gotAccept, gotFieldSelector string
+	var gotDryRun string
+	cl := newMockK8sClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/secrets":
+			gotAccept = r.Header.Get("Accept")
+			gotFieldSelector = r.URL.Query().Get("fieldSelector")
+			writeK8sJSON(w, http.StatusOK, metav1.PartialObjectMetadataList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "meta.k8s.io/v1", Kind: "PartialObjectMetadataList"},
+				Items: []metav1.PartialObjectMetadata{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Namespace:   "prod",
+							Name:        "legacy-sa-token-abc",
+							Annotations: map[string]string{"kubernetes.io/service-account.name": "legacy-sa"},
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/namespaces/prod/serviceaccounts/legacy-sa":
+			gotDryRun = r.URL.Query().Get("dryRun")
+			writeK8sJSON(w, http.StatusOK, corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "legacy-sa"}})
+		default:
+			writeK8sJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+		}
+	}, false)
+
+	meta, warns := cl.FetchLegacySATokenSecretMetadata(context.Background(), "all")
+	if len(warns) != 0 || len(meta) != 1 || meta[0].ServiceAccountName != "legacy-sa" {
+		t.Fatalf("unexpected SecretMeta: meta=%+v warns=%v", meta, warns)
+	}
+	if !strings.Contains(gotAccept, "PartialObjectMetadataList") || gotFieldSelector != "type=kubernetes.io/service-account-token" {
+		t.Fatalf("expected PartialObjectMetadataList + type fieldSelector, got Accept=%q fieldSelector=%q", gotAccept, gotFieldSelector)
+	}
+
+	// Verify Server-Side Dry-Run query param is passed to API server
+	msg, err := cl.ApplyRBACRemediation(context.Background(), KindServiceAccounts, "prod", "legacy-sa", "application/merge-patch+json", []byte(`{"automountServiceAccountToken":false}`), false, true)
+	if err != nil || !strings.Contains(msg, "Dry-Run OK") || gotDryRun != metav1.DryRunAll {
+		t.Fatalf("expected Dry-Run OK with dryRun=All, got msg=%q err=%v dryRun=%q", msg, err, gotDryRun)
+	}
+
+	// Verify --readonly strictly blocks ApplyRBACRemediation
+	roCl := newMockK8sClient(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected HTTP call in read-only mode: %s %s", r.Method, r.URL.Path)
+	}, true)
+	if _, err := roCl.ApplyRBACRemediation(context.Background(), KindServiceAccounts, "prod", "legacy-sa", "application/merge-patch+json", []byte(`{}`), false, false); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly in read-only mode, got %v", err)
+	}
+}
