@@ -18,7 +18,7 @@ var (
 		DefaultSeverity: SeverityCritical,
 		DefaultWeight:   9,
 		MinProfile:      ProfileTriage,
-		Description:     "Detects Pods unable to be scheduled onto any cluster node.",
+		Description:     "Detects Pods unable to be scheduled, correlating unbound PVCs, exhausted ResourceQuotas, and node taints/capacity.",
 		Remediation:     "Check node CPU/memory capacity, taints/tolerations, nodeSelector, ResourceQuotas, or unbound PVCs.",
 		RequiredRes:     []ResourceKey{ResPods},
 	}
@@ -29,7 +29,7 @@ var (
 		DefaultSeverity: SeverityCritical,
 		DefaultWeight:   9,
 		MinProfile:      ProfileTriage,
-		Description:     "Detects init or main containers stuck in ImagePullBackOff, ErrImagePull, or InvalidImageName.",
+		Description:     "Detects init or main containers stuck in ImagePullBackOff/ErrImagePull/InvalidImageName and validates imagePullSecrets.",
 		Remediation:     "Verify image repository/tag, registry DNS/network access, and imagePullSecrets.",
 		RequiredRes:     []ResourceKey{ResPods},
 	}
@@ -62,8 +62,8 @@ var (
 		DefaultSeverity: SeverityCritical,
 		DefaultWeight:   9,
 		MinProfile:      ProfileTriage,
-		Description:     "Detects CreateContainerConfigError, RunContainerError, or invalid container startup configuration.",
-		Remediation:     "Verify referenced ConfigMaps, Secrets, volume mounts, and container command/entrypoint.",
+		Description:     "Detects CreateContainerConfigError/RunContainerError and pinpoints missing ConfigMaps, Secrets, or keys.",
+		Remediation:     "Create missing ConfigMaps/Secrets/keys or correct Pod envFrom/env/volume references.",
 		RequiredRes:     []ResourceKey{ResPods},
 	}
 	rulePodNotReadyOrRestarts = RuleMeta{
@@ -77,13 +77,24 @@ var (
 		Remediation:     "Review readinessProbe/livenessProbe endpoints, startup latency, resource limits, and logs.",
 		RequiredRes:     []ResourceKey{ResPods},
 	}
+	rulePodMissingConfigRef = RuleMeta{
+		ID:              "K6D-REL-011",
+		Name:            "Pod Missing ConfigMap or Secret Reference",
+		Pillar:          PillarReliability,
+		DefaultSeverity: SeverityWarning,
+		DefaultWeight:   5,
+		MinProfile:      ProfileAudit,
+		Description:     "Statically verifies that non-optional ConfigMap, Secret, and key references in Pod specs exist.",
+		Remediation:     "Create the referenced ConfigMap/Secret/key or mark the reference optional: true.",
+		RequiredRes:     []ResourceKey{ResPods},
+	}
 )
 
 type podAnalyzer struct{}
 
 func (a *podAnalyzer) ID() string { return "pod" }
 func (a *podAnalyzer) Description() string {
-	return "Checks Pod scheduling, container image pulls, OOMKilled, CrashLoopBackOff, config errors, and readiness"
+	return "Checks Pod scheduling, image pull, OOMKilled, CrashLoop, runtime/static config refs, and readiness"
 }
 func (a *podAnalyzer) RequiredResources() []ResourceKey { return []ResourceKey{ResPods} }
 func (a *podAnalyzer) OptionalResources() []ResourceKey {
@@ -98,10 +109,14 @@ func (a *podAnalyzer) Rules() []RuleMeta {
 		rulePodCrashLoop,
 		rulePodConfigError,
 		rulePodNotReadyOrRestarts,
+		rulePodMissingConfigRef,
 	}
 }
 
 func (a *podAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (AnalyzerResult, error) {
+	if ac.Index.Snap == nil {
+		return AnalyzerResult{}, nil
+	}
 	pods := ac.Index.Snap.Pods
 	st := newStatTracker()
 	var out []Finding
@@ -112,6 +127,7 @@ func (a *podAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (AnalyzerR
 	enCrash := ac.IsRuleEnabled(rulePodCrashLoop.ID)
 	enCfg := ac.IsRuleEnabled(rulePodConfigError.ID)
 	enReady := ac.IsRuleEnabled(rulePodNotReadyOrRestarts.ID)
+	enStaticRef := ac.IsRuleEnabled(rulePodMissingConfigRef.ID) && (ac.HasResource(ResConfigMaps) || ac.HasResource(ResSecrets))
 
 	activePods := 0
 	for i := range pods {
@@ -121,7 +137,34 @@ func (a *podAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (AnalyzerR
 		}
 		activePods++
 		events := ac.Index.EventsFor("Pod", p.Namespace, p.Name)
-		out = append(out, inspectPodRuntime(ac, p, events, enSched, enImg, enOOM, enCrash, enCfg, enReady)...)
+		podFindings := inspectPodRuntime(ac, p, events, enSched, enImg, enOOM, enCrash, enCfg, enReady)
+		out = append(out, podFindings...)
+
+		// Static config reference preflight (skip if runtime K6D-AVAIL-007 already fired for this pod)
+		if enStaticRef {
+			hasCfgErr := false
+			for _, pf := range podFindings {
+				if pf.RuleID == rulePodConfigError.ID {
+					hasCfgErr = true
+					break
+				}
+			}
+			if !hasCfgErr {
+				missingDescs, missingRels := findMissingPodRefs(ac, p)
+				if len(missingDescs) > 0 {
+					f := ac.NewFinding(rulePodMissingConfigRef, SeverityWarning, "Missing ConfigRef", k8s.KindPods, p.Namespace, p.Name)
+					f.Title = fmt.Sprintf("Missing %d Config/Secret Ref(s)", len(missingDescs))
+					f.RootCause = fmt.Sprintf("Pod %s/%s references missing non-optional resources: %s", p.Namespace, p.Name, strings.Join(missingDescs, "; "))
+					f.Suggestion = "Create the missing ConfigMap/Secret/keys or mark the reference optional: true"
+					f.TUIHint = "Enter: Pod Details | y: Inspect YAML"
+					f.Labels = p.Labels
+					f.Annotations = p.Annotations
+					f.Evidence = missingDescs
+					f.Related = missingRels
+					out = append(out, f)
+				}
+			}
+		}
 	}
 
 	if activePods > 0 {
@@ -143,6 +186,9 @@ func (a *podAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (AnalyzerR
 		if enReady {
 			st.eval(ac, rulePodNotReadyOrRestarts, k8s.KindPods, activePods)
 		}
+		if enStaticRef {
+			st.eval(ac, rulePodMissingConfigRef, k8s.KindPods, activePods)
+		}
 	}
 
 	return AnalyzerResult{
@@ -162,34 +208,116 @@ func inspectPodRuntime(ac *AnalysisContext, p *corev1.Pod, events []corev1.Event
 		highRestarts = 3
 	}
 
-	// 1. Pending / Scheduling issues
+	// 1. Pending / Scheduling issues with cross-resource drill-down (PVC / Quota / Node Taints)
 	if enSched && p.Status.Phase == corev1.PodPending {
+		var schedCause string
+		var schedReason string
+		unscheduled := false
 		for _, cond := range p.Status.Conditions {
 			if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse {
-				cause := cond.Message
-				if cause == "" {
-					cause = latestWarningMessage(events, "FailedScheduling")
-				}
-				if cause == "" {
-					cause = "Pod has not been scheduled to any node"
-				}
-				f := ac.NewFinding(rulePodScheduling, SeverityCritical, "Pod Scheduling", k8s.KindPods, p.Namespace, p.Name)
-				f.Title = "Pending (FailedScheduling)"
-				f.RootCause = cause
-				f.Suggestion = "Check node CPU/memory capacity, taints/tolerations, nodeSelector, ResourceQuotas, or unbound PVCs"
-				f.TUIHint = "Enter: Pod Events & Relations | J: Jump to Related"
-				f.Labels = p.Labels
-				f.Annotations = p.Annotations
-				if cond.Reason != "" {
-					f.Evidence = append(f.Evidence, fmt.Sprintf("PodScheduled=False (%s)", cond.Reason))
-				}
-				out = append(out, f)
+				unscheduled = true
+				schedCause = cond.Message
+				schedReason = cond.Reason
 				break
 			}
 		}
+		if !unscheduled && p.Spec.NodeName == "" && len(p.Status.ContainerStatuses) == 0 && len(p.Status.InitContainerStatuses) == 0 {
+			grace := ac.Thresholds.PendingPodGracePeriod
+			if grace <= 0 {
+				grace = 2 * time.Minute
+			}
+			if !p.CreationTimestamp.IsZero() && time.Since(p.CreationTimestamp.Time) > grace {
+				unscheduled = true
+				schedCause = latestWarningMessage(events, "FailedScheduling")
+			}
+		}
+		if unscheduled {
+			if schedCause == "" {
+				schedCause = latestWarningMessage(events, "FailedScheduling")
+			}
+			if schedCause == "" {
+				schedCause = "Pod has not been scheduled to any node"
+			}
+			f := ac.NewFinding(rulePodScheduling, SeverityCritical, "Pod Scheduling", k8s.KindPods, p.Namespace, p.Name)
+			f.Title = "Pending (FailedScheduling)"
+			f.Suggestion = "Check node CPU/memory capacity, taints/tolerations, nodeSelector, ResourceQuotas, or unbound PVCs"
+			f.TUIHint = "Enter: Pod Events & Relations | J: Jump to Related"
+			f.Labels = p.Labels
+			f.Annotations = p.Annotations
+			if schedReason != "" {
+				f.Evidence = append(f.Evidence, fmt.Sprintf("PodScheduled=False (%s)", schedReason))
+			}
+
+			// Cross-resource drilldown #1: Unbound PVCs referenced by this Pod
+			var extraCauses []string
+			for _, vol := range p.Spec.Volumes {
+				if vol.PersistentVolumeClaim == nil || vol.PersistentVolumeClaim.ClaimName == "" {
+					continue
+				}
+				pvcName := vol.PersistentVolumeClaim.ClaimName
+				if pvc := ac.Index.PVCsByKey[p.Namespace+"/"+pvcName]; pvc != nil {
+					if pvc.Status.Phase != corev1.ClaimBound {
+						extraCauses = append(extraCauses, fmt.Sprintf("PVC %s is %s", pvc.Name, pvc.Status.Phase))
+						f.Evidence = append(f.Evidence, fmt.Sprintf("Unbound PVC: %s/%s (%s)", pvc.Namespace, pvc.Name, pvc.Status.Phase))
+						f.Related = append(f.Related, k8s.ResourceRef{
+							Relation:  "Unbound PVC",
+							Kind:      k8s.KindPVCs,
+							Namespace: pvc.Namespace,
+							Name:      pvc.Name,
+							Status:    string(pvc.Status.Phase),
+							Health:    k8s.HealthError,
+						})
+					}
+				} else if ac.HasResource(ResPVCs) {
+					extraCauses = append(extraCauses, fmt.Sprintf("Referenced PVC %s not found", pvcName))
+					f.Evidence = append(f.Evidence, fmt.Sprintf("Missing PVC: %s/%s", p.Namespace, pvcName))
+				}
+			}
+
+			// Cross-resource drilldown #2: Exhausted Namespace ResourceQuotas
+			for _, rq := range ac.Index.QuotasByNS[p.Namespace] {
+				for resName, hard := range rq.Status.Hard {
+					used := rq.Status.Used[resName]
+					if hard.MilliValue() > 0 && used.MilliValue() >= hard.MilliValue() {
+						extraCauses = append(extraCauses, fmt.Sprintf("ResourceQuota %s exhausted (%s: %s/%s)", rq.Name, resName, used.String(), hard.String()))
+						f.Evidence = append(f.Evidence, fmt.Sprintf("Exhausted Quota: %s (%s=%s/%s)", rq.Name, resName, used.String(), hard.String()))
+						f.Related = append(f.Related, k8s.ResourceRef{
+							Relation:  "Exhausted Quota",
+							Kind:      k8s.KindResourceQuotas,
+							Namespace: rq.Namespace,
+							Name:      rq.Name,
+							Status:    fmt.Sprintf("%s full", resName),
+							Health:    k8s.HealthError,
+						})
+						break
+					}
+				}
+			}
+
+			if len(extraCauses) > 0 {
+				f.RootCause = schedCause + " | Correlated: " + strings.Join(extraCauses, "; ")
+			} else {
+				f.RootCause = schedCause
+			}
+			out = append(out, f)
+		}
 	}
 
-	// 2. Init containers stuck or failing (inspect all init containers without early return)
+	// Check missing imagePullSecrets once per pod if image pull fails
+	missingPullSecrets := func() []string {
+		if !ac.HasResource(ResSecrets) || len(p.Spec.ImagePullSecrets) == 0 {
+			return nil
+		}
+		var miss []string
+		for _, ips := range p.Spec.ImagePullSecrets {
+			if ips.Name != "" && ac.Index.SecretsByKey[p.Namespace+"/"+ips.Name] == nil {
+				miss = append(miss, ips.Name)
+			}
+		}
+		return miss
+	}
+
+	// 2. Init containers stuck or failing
 	for _, ic := range p.Status.InitContainerStatuses {
 		if enImg && ic.State.Waiting != nil && isImagePullReason(ic.State.Waiting.Reason) {
 			cause := ic.State.Waiting.Message
@@ -205,6 +333,10 @@ func inspectPodRuntime(ac *AnalysisContext, p *corev1.Pod, events []corev1.Event
 			f.Labels = p.Labels
 			f.Annotations = p.Annotations
 			f.Evidence = append(f.Evidence, "Image: "+ic.Image)
+			if miss := missingPullSecrets(); len(miss) > 0 {
+				f.RootCause += fmt.Sprintf(" (missing imagePullSecrets: %s)", strings.Join(miss, ", "))
+				f.Evidence = append(f.Evidence, "Missing imagePullSecrets: "+strings.Join(miss, ", "))
+			}
 			out = append(out, f)
 			continue
 		}
@@ -287,6 +419,10 @@ func inspectPodRuntime(ac *AnalysisContext, p *corev1.Pod, events []corev1.Event
 			f.Labels = p.Labels
 			f.Annotations = p.Annotations
 			f.Evidence = append(f.Evidence, "Image: "+cs.Image)
+			if miss := missingPullSecrets(); len(miss) > 0 {
+				f.RootCause += fmt.Sprintf(" (missing imagePullSecrets: %s)", strings.Join(miss, ", "))
+				f.Evidence = append(f.Evidence, "Missing imagePullSecrets: "+strings.Join(miss, ", "))
+			}
 			out = append(out, f)
 			continue
 		}
@@ -316,7 +452,18 @@ func inspectPodRuntime(ac *AnalysisContext, p *corev1.Pod, events []corev1.Event
 			f := ac.NewFinding(rulePodConfigError, SeverityCritical, "Container Config", k8s.KindPods, p.Namespace, p.Name)
 			f.Container = cs.Name
 			f.Title = fmt.Sprintf("%s (%s)", cs.State.Waiting.Reason, cs.Name)
-			f.RootCause = cs.State.Waiting.Message
+			cause := cs.State.Waiting.Message
+			missingDescs, missingRels := findMissingPodRefs(ac, p)
+			if len(missingDescs) > 0 {
+				if cause != "" {
+					cause += " | Missing: " + strings.Join(missingDescs, "; ")
+				} else {
+					cause = "Missing referenced resources: " + strings.Join(missingDescs, "; ")
+				}
+				f.Evidence = append(f.Evidence, missingDescs...)
+				f.Related = append(f.Related, missingRels...)
+			}
+			f.RootCause = cause
 			f.Suggestion = "Verify referenced ConfigMaps, Secrets, volume mounts, and command arguments"
 			f.TUIHint = "Enter: Pod Details & Relations | y: YAML"
 			f.Labels = p.Labels
@@ -389,10 +536,121 @@ func inspectPodRuntime(ac *AnalysisContext, p *corev1.Pod, events []corev1.Event
 		f.TUIHint = "Enter: Pod Details & Node relation"
 		f.Labels = p.Labels
 		f.Annotations = p.Annotations
+		if p.Spec.NodeName != "" {
+			f.Related = append(f.Related, k8s.ResourceRef{
+				Relation: "Node",
+				Kind:     k8s.KindNodes,
+				Name:     p.Spec.NodeName,
+				Status:   p.Status.Reason,
+				Health:   k8s.HealthWarn,
+			})
+		}
 		out = append(out, f)
 	}
 
 	return out
+}
+
+func findMissingPodRefs(ac *AnalysisContext, p *corev1.Pod) ([]string, []k8s.ResourceRef) {
+	hasCM := ac.HasResource(ResConfigMaps)
+	hasSec := ac.HasResource(ResSecrets)
+	if !hasCM && !hasSec {
+		return nil, nil
+	}
+
+	seen := make(map[string]bool)
+	var descs []string
+	var rels []k8s.ResourceRef
+	addMissing := func(desc string, rel *k8s.ResourceRef) {
+		if seen[desc] {
+			return
+		}
+		seen[desc] = true
+		descs = append(descs, desc)
+		if rel != nil {
+			rels = append(rels, *rel)
+		}
+	}
+
+	checkCM := func(name, key string, optional *bool) {
+		if !hasCM || name == "" || (optional != nil && *optional) {
+			return
+		}
+		cm := ac.Index.ConfigMapsByKey[p.Namespace+"/"+name]
+		if cm == nil {
+			addMissing(fmt.Sprintf("ConfigMap/%s not found", name), nil)
+		} else if key != "" && !cm.Keys[key] {
+			addMissing(fmt.Sprintf("ConfigMap/%s missing key %q", name, key), &k8s.ResourceRef{
+				Relation: "ConfigMap", Kind: k8s.KindConfigMaps, Namespace: p.Namespace, Name: name, Status: "missing key " + key, Health: k8s.HealthError,
+			})
+		}
+	}
+	checkSec := func(name, key string, optional *bool) {
+		if !hasSec || name == "" || (optional != nil && *optional) {
+			return
+		}
+		sec := ac.Index.SecretsByKey[p.Namespace+"/"+name]
+		if sec == nil {
+			addMissing(fmt.Sprintf("Secret/%s not found", name), nil)
+		} else if key != "" && !sec.Keys[key] {
+			addMissing(fmt.Sprintf("Secret/%s missing key %q", name, key), &k8s.ResourceRef{
+				Relation: "Secret", Kind: k8s.KindSecrets, Namespace: p.Namespace, Name: name, Status: "missing key " + key, Health: k8s.HealthError,
+			})
+		}
+	}
+
+	allContainers := make([]corev1.Container, 0, len(p.Spec.InitContainers)+len(p.Spec.Containers))
+	allContainers = append(allContainers, p.Spec.InitContainers...)
+	allContainers = append(allContainers, p.Spec.Containers...)
+
+	for _, c := range allContainers {
+		for _, ef := range c.EnvFrom {
+			if ef.ConfigMapRef != nil {
+				checkCM(ef.ConfigMapRef.Name, "", ef.ConfigMapRef.Optional)
+			}
+			if ef.SecretRef != nil {
+				checkSec(ef.SecretRef.Name, "", ef.SecretRef.Optional)
+			}
+		}
+		for _, env := range c.Env {
+			if env.ValueFrom == nil {
+				continue
+			}
+			if env.ValueFrom.ConfigMapKeyRef != nil {
+				checkCM(env.ValueFrom.ConfigMapKeyRef.Name, env.ValueFrom.ConfigMapKeyRef.Key, env.ValueFrom.ConfigMapKeyRef.Optional)
+			}
+			if env.ValueFrom.SecretKeyRef != nil {
+				checkSec(env.ValueFrom.SecretKeyRef.Name, env.ValueFrom.SecretKeyRef.Key, env.ValueFrom.SecretKeyRef.Optional)
+			}
+		}
+	}
+
+	for _, vol := range p.Spec.Volumes {
+		if vol.ConfigMap != nil {
+			checkCM(vol.ConfigMap.Name, "", vol.ConfigMap.Optional)
+			for _, item := range vol.ConfigMap.Items {
+				checkCM(vol.ConfigMap.Name, item.Key, vol.ConfigMap.Optional)
+			}
+		}
+		if vol.Secret != nil {
+			checkSec(vol.Secret.SecretName, "", vol.Secret.Optional)
+			for _, item := range vol.Secret.Items {
+				checkSec(vol.Secret.SecretName, item.Key, vol.Secret.Optional)
+			}
+		}
+		if vol.Projected != nil {
+			for _, src := range vol.Projected.Sources {
+				if src.ConfigMap != nil {
+					checkCM(src.ConfigMap.Name, "", src.ConfigMap.Optional)
+				}
+				if src.Secret != nil {
+					checkSec(src.Secret.Name, "", src.Secret.Optional)
+				}
+			}
+		}
+	}
+
+	return descs, rels
 }
 
 func containerMemoryLimit(p *corev1.Pod, name string) string {

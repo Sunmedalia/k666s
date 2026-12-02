@@ -100,6 +100,10 @@ func DefaultRegistry() *Registry {
 	reg.Register(&nodeAnalyzer{})
 	reg.Register(&podAnalyzer{})
 	reg.Register(&workloadAnalyzer{})
+	reg.Register(&storageAnalyzer{})
+	reg.Register(&autoscaleAnalyzer{})
+	reg.Register(&disruptionAnalyzer{})
+	reg.Register(&webhookAnalyzer{})
 	reg.Register(&networkAnalyzer{})
 	reg.Register(&rbacAnalyzer{})
 	return reg
@@ -171,8 +175,17 @@ func (e *Engine) effectiveOptions(opts ...Option) RunOptions {
 	return ro
 }
 
-// Run executes all eligible Analyzers concurrently against snap and returns a complete Report.
+// Run executes all eligible Analyzers concurrently against a Tier 1 ClusterSnapshot.
 func (e *Engine) Run(ctx context.Context, snap *k8s.ClusterSnapshot, opts ...Option) *Report {
+	if snap == nil {
+		return e.RunDiag(ctx, nil, opts...)
+	}
+	ro := e.effectiveOptions(opts...)
+	return e.RunDiag(ctx, k8s.NewDiagSnapshotFromBase(snap, ro.Cluster), opts...)
+}
+
+// RunDiag executes all eligible Analyzers concurrently against a full or partial DiagSnapshot.
+func (e *Engine) RunDiag(ctx context.Context, ds *k8s.DiagSnapshot, opts ...Option) *Report {
 	start := time.Now()
 	ro := e.effectiveOptions(opts...)
 
@@ -182,27 +195,37 @@ func (e *Engine) Run(ctx context.Context, snap *k8s.ClusterSnapshot, opts ...Opt
 		Cluster:       ro.Cluster,
 		Profile:       ro.Profile,
 	}
-	if snap == nil {
+	if ds == nil {
 		rep.Scorecard = ComputeScorecard(nil, nil, nil, ro.PillarWeights)
 		return rep
 	}
+	if rep.Cluster == "" && ds.ClusterName != "" {
+		rep.Cluster = ds.ClusterName
+		ro.Cluster = ds.ClusterName
+	}
 
-	rep.ServerVersion = snap.ServerVersion
-	rep.Namespace = snap.Namespace
-	rep.NodeCount = len(snap.Nodes)
-	for i := range snap.Nodes {
-		if st, _ := k8s.NodeStatusSummary(&snap.Nodes[i]); strings.HasPrefix(st, "Ready") {
-			rep.ReadyNodeCount++
+	snap := ds.ClusterSnapshot
+	if snap != nil {
+		rep.ServerVersion = snap.ServerVersion
+		rep.Namespace = snap.Namespace
+		rep.NodeCount = len(snap.Nodes)
+		for i := range snap.Nodes {
+			if st, _ := k8s.NodeStatusSummary(&snap.Nodes[i]); strings.HasPrefix(st, "Ready") {
+				rep.ReadyNodeCount++
+			}
+		}
+		rep.PodCount = len(snap.Pods)
+		rep.DeploymentCount = len(snap.Deployments)
+		rep.ServiceCount = len(snap.Services)
+		if len(snap.Warnings) > 0 {
+			rep.Warnings = append(rep.Warnings, snap.Warnings...)
 		}
 	}
-	rep.PodCount = len(snap.Pods)
-	rep.DeploymentCount = len(snap.Deployments)
-	rep.ServiceCount = len(snap.Services)
-	if len(snap.Warnings) > 0 {
-		rep.Warnings = append(rep.Warnings, snap.Warnings...)
+	if len(ds.DiagWarnings) > 0 {
+		rep.Warnings = append(rep.Warnings, ds.DiagWarnings...)
 	}
 
-	idx := BuildSnapshotIndex(snap)
+	idx := BuildDiagSnapshotIndex(ds)
 	ac := e.buildContext(idx, ro)
 
 	// Record active rules for transparency (--list-rules, SARIF driver, TUI Scorecard).
@@ -294,19 +317,25 @@ func (e *Engine) Run(ctx context.Context, snap *k8s.ClusterSnapshot, opts ...Opt
 		rep.Warnings = append(rep.Warnings, r.res.Warnings...)
 	}
 
-	// Normalize fields & apply severity threshold if requested.
-	var filtered []Finding
+	// Normalize fields before correlation
 	for i := range allFindings {
-		f := allFindings[i]
-		if f.SeverityStr == "" {
-			f.SeverityStr = f.Severity.String()
+		if allFindings[i].SeverityStr == "" {
+			allFindings[i].SeverityStr = allFindings[i].Severity.String()
 		}
-		if f.Cluster == "" {
-			f.Cluster = ro.Cluster
+		if allFindings[i].Cluster == "" {
+			allFindings[i].Cluster = ro.Cluster
 		}
-		if f.Weight <= 0 {
-			f.Weight = ac.EffectiveWeight(f.RuleID, 5)
+		if allFindings[i].Weight <= 0 {
+			allFindings[i].Weight = ac.EffectiveWeight(allFindings[i].RuleID, 5)
 		}
+	}
+
+	// Cross-resource correlation & grouping
+	correlated, groups := correlateFindings(allFindings, idx)
+
+	// Apply optional MinSeverity filter
+	var filtered []Finding
+	for _, f := range correlated {
 		if ro.HasMinSeverity && f.Severity > ro.MinSeverity {
 			continue
 		}
@@ -327,10 +356,11 @@ func (e *Engine) Run(ctx context.Context, snap *k8s.ClusterSnapshot, opts ...Opt
 	}
 
 	rep.Findings = filtered
+	rep.Correlations = groups
 	rep.Stats = mergeStats(allStats)
 	rep.Scorecard = ComputeScorecard(rep.Findings, rep.SuppressedFindings, rep.Stats, ro.PillarWeights)
-	sort.Strings(rep.Warnings)
-	sort.Strings(rep.SkippedRules)
+	rep.Warnings = dedupeStrings(rep.Warnings)
+	rep.SkippedRules = dedupeStrings(rep.SkippedRules)
 	rep.DurationMs = time.Since(start).Milliseconds()
 	return rep
 }
@@ -346,7 +376,7 @@ func (e *Engine) buildContext(idx *SnapshotIndex, ro RunOptions) *AnalysisContex
 		excludeRules:  make(map[string]bool),
 		ruleOverrides: make(map[string]RuleOverride),
 		rulesByID:     make(map[string]RuleMeta),
-		availRes:      defaultTier1Resources(idx.Snap),
+		availRes:      resolveAvailableResources(idx),
 	}
 	if idx != nil && idx.Snap != nil {
 		ac.Namespace = idx.Snap.Namespace
@@ -371,6 +401,111 @@ func (e *Engine) buildContext(idx *SnapshotIndex, ro RunOptions) *AnalysisContex
 		ac.rulesByID[strings.ToUpper(rm.ID)] = rm
 	}
 	return ac
+}
+
+func resolveAvailableResources(idx *SnapshotIndex) map[ResourceKey]bool {
+	if idx == nil {
+		return map[ResourceKey]bool{}
+	}
+	ds := idx.Diag
+	if ds != nil && len(ds.CollectedResources) > 0 {
+		avail := make(map[ResourceKey]bool, len(ds.CollectedResources))
+		for k, state := range ds.CollectedResources {
+			avail[ResourceKey(k)] = state == k8s.CollectionCollected
+		}
+		return avail
+	}
+
+	avail := defaultTier1Resources(idx.Snap)
+	if ds != nil {
+		if ds.Tier2Loaded {
+			for _, rk := range []ResourceKey{
+				ResNamespaces, ResReplicaSets, ResJobs, ResCronJobs,
+				ResIngresses, ResIngressClasses, ResNetworkPolicies, ResEndpointSlices,
+				ResPVCs, ResPVs, ResStorageClasses,
+				ResHPAs, ResPDBs, ResResourceQuotas, ResLimitRanges,
+				ResMutatingWebhooks, ResValidatingWebhooks,
+				ResConfigMaps, ResSecrets,
+			} {
+				avail[rk] = true
+			}
+		} else {
+			// Synthetic unit tests constructing DiagSnapshot directly without Tier2Loaded:
+			// auto-enable any Tier 2 resource slice that was populated.
+			if len(ds.Namespaces) > 0 {
+				avail[ResNamespaces] = true
+			}
+			if len(ds.ReplicaSets) > 0 {
+				avail[ResReplicaSets] = true
+			}
+			if len(ds.Jobs) > 0 {
+				avail[ResJobs] = true
+			}
+			if len(ds.CronJobs) > 0 {
+				avail[ResCronJobs] = true
+			}
+			if len(ds.Ingresses) > 0 {
+				avail[ResIngresses] = true
+			}
+			if len(ds.IngressClasses) > 0 {
+				avail[ResIngressClasses] = true
+			}
+			if len(ds.NetworkPolicies) > 0 {
+				avail[ResNetworkPolicies] = true
+			}
+			if len(ds.EndpointSlices) > 0 {
+				avail[ResEndpointSlices] = true
+			}
+			if len(ds.PVCs) > 0 {
+				avail[ResPVCs] = true
+			}
+			if len(ds.PVs) > 0 {
+				avail[ResPVs] = true
+			}
+			if len(ds.StorageClasses) > 0 {
+				avail[ResStorageClasses] = true
+			}
+			if len(ds.HPAs) > 0 {
+				avail[ResHPAs] = true
+			}
+			if len(ds.PDBs) > 0 {
+				avail[ResPDBs] = true
+			}
+			if len(ds.ResourceQuotas) > 0 {
+				avail[ResResourceQuotas] = true
+			}
+			if len(ds.LimitRanges) > 0 {
+				avail[ResLimitRanges] = true
+			}
+			if len(ds.MutatingWebhooks) > 0 {
+				avail[ResMutatingWebhooks] = true
+			}
+			if len(ds.ValidatingWebhooks) > 0 {
+				avail[ResValidatingWebhooks] = true
+			}
+			if len(ds.ConfigMaps) > 0 {
+				avail[ResConfigMaps] = true
+			}
+			if len(ds.Secrets) > 0 {
+				avail[ResSecrets] = true
+			}
+		}
+	}
+	return avail
+}
+
+func dedupeStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	sort.Strings(in)
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if len(out) == 0 || out[len(out)-1] != s {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func defaultTier1Resources(snap *k8s.ClusterSnapshot) map[ResourceKey]bool {

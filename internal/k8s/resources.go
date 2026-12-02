@@ -489,6 +489,42 @@ func (c *Client) ListResource(ctx context.Context, kind ResourceKind, namespace 
 			return nil, err
 		}
 		return buildClusterRoleBindingList(list.Items), nil
+	case KindHPAs:
+		list, err := cs.AutoscalingV2().HorizontalPodAutoscalers(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildHPAList(list.Items, allNS), nil
+	case KindPDBs:
+		list, err := cs.PolicyV1().PodDisruptionBudgets(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildPDBList(list.Items, allNS), nil
+	case KindResourceQuotas:
+		list, err := cs.CoreV1().ResourceQuotas(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildResourceQuotaList(list.Items, allNS), nil
+	case KindLimitRanges:
+		list, err := cs.CoreV1().LimitRanges(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildLimitRangeList(list.Items, allNS), nil
+	case KindMutatingWebhooks:
+		list, err := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildMutatingWebhookList(list.Items), nil
+	case KindValidatingWebhooks:
+		list, err := cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return buildValidatingWebhookList(list.Items), nil
 	default:
 		return nil, fmt.Errorf("unsupported resource kind: %s", kind)
 	}
@@ -1921,6 +1957,18 @@ func (c *Client) GetDetail(ctx context.Context, kind ResourceKind, namespace, na
 		return c.getRoleBindingDetail(ctx, namespace, name)
 	case KindClusterRoleBindings:
 		return c.getClusterRoleBindingDetail(ctx, name)
+	case KindHPAs:
+		return c.getHPADetail(ctx, namespace, name)
+	case KindPDBs:
+		return c.getPDBDetail(ctx, namespace, name)
+	case KindResourceQuotas:
+		return c.getResourceQuotaDetail(ctx, namespace, name)
+	case KindLimitRanges:
+		return c.getLimitRangeDetail(ctx, namespace, name)
+	case KindMutatingWebhooks:
+		return c.getMutatingWebhookDetail(ctx, name)
+	case KindValidatingWebhooks:
+		return c.getValidatingWebhookDetail(ctx, name)
 	default:
 		return nil, fmt.Errorf("detail view not supported for %s", kind)
 	}
@@ -1971,6 +2019,22 @@ func InvolvedKindToResourceKind(kind string) (ResourceKind, bool) {
 		return KindRoleBindings, true
 	case "ClusterRoleBinding":
 		return KindClusterRoleBindings, true
+	case "HorizontalPodAutoscaler":
+		return KindHPAs, true
+	case "PodDisruptionBudget":
+		return KindPDBs, true
+	case "ResourceQuota":
+		return KindResourceQuotas, true
+	case "LimitRange":
+		return KindLimitRanges, true
+	case "MutatingWebhookConfiguration":
+		return KindMutatingWebhooks, true
+	case "ValidatingWebhookConfiguration":
+		return KindValidatingWebhooks, true
+	case "NetworkPolicy":
+		return KindNetworkPolicies, true
+	case "StorageClass":
+		return KindStorageClasses, true
 	default:
 		return "", false
 	}

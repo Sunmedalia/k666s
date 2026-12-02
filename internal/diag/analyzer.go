@@ -26,6 +26,7 @@ const (
 	ResEndpoints           ResourceKey = "endpoints"
 	ResEndpointSlices      ResourceKey = "endpointslices"
 	ResIngresses           ResourceKey = "ingresses"
+	ResIngressClasses      ResourceKey = "ingressclasses"
 	ResNetworkPolicies     ResourceKey = "networkpolicies"
 	ResPVCs                ResourceKey = "pvcs"
 	ResPVs                 ResourceKey = "pvs"
