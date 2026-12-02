@@ -145,28 +145,34 @@ type compiledKeyword struct {
 }
 
 // IOCQuery defines analyst-supplied indicators of compromise for runtime sweeps.
+// Supports both inline CLI flags and offline YAML/JSON IOC threat intelligence bundles.
 type IOCQuery struct {
-	IPs      []string `json:"ips,omitempty"`
-	Keywords []string `json:"keywords,omitempty"`
-	Ports    []int    `json:"ports,omitempty"`
-	Paths    []string `json:"paths,omitempty"`
+	IPs      []string `json:"ips,omitempty" yaml:"ips,omitempty"`
+	CIDRs    []string `json:"cidrs,omitempty" yaml:"cidrs,omitempty"`
+	Domains  []string `json:"domains,omitempty" yaml:"domains,omitempty"`
+	Keywords []string `json:"keywords,omitempty" yaml:"keywords,omitempty"`
+	Ports    []int    `json:"ports,omitempty" yaml:"ports,omitempty"`
+	Paths    []string `json:"paths,omitempty" yaml:"paths,omitempty"`
+	SHA256s  []string `json:"sha256s,omitempty" yaml:"sha256s,omitempty"`
 
-	compileOnce sync.Once
-	parsedCIDRs []*net.IPNet
-	parsedIPs   []net.IP
-	parsedRegex []compiledKeyword
+	compileOnce   sync.Once
+	parsedCIDRs   []*net.IPNet
+	parsedIPs     []net.IP
+	parsedRegex   []compiledKeyword
+	parsedDomains []string
+	parsedSHA256  map[string]bool
 }
 
-// Compile pre-parses CIDRs, IPs, and optional regexes in an IOCQuery safely once.
+// Compile pre-parses CIDRs, IPs, domains, SHA256s, and optional regexes in an IOCQuery safely once.
 func (q *IOCQuery) Compile() {
 	if q == nil {
 		return
 	}
 	q.compileOnce.Do(func() {
-		for _, raw := range q.IPs {
+		addIPOrCIDR := func(raw string) {
 			raw = strings.TrimSpace(raw)
 			if raw == "" {
-				continue
+				return
 			}
 			if strings.Contains(raw, "/") {
 				if _, cidr, err := net.ParseCIDR(raw); err == nil {
@@ -174,6 +180,18 @@ func (q *IOCQuery) Compile() {
 				}
 			} else if ip := net.ParseIP(raw); ip != nil {
 				q.parsedIPs = append(q.parsedIPs, ip)
+			}
+		}
+		for _, raw := range q.IPs {
+			addIPOrCIDR(raw)
+		}
+		for _, raw := range q.CIDRs {
+			addIPOrCIDR(raw)
+		}
+		for _, dom := range q.Domains {
+			d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(dom), "."))
+			if d != "" {
+				q.parsedDomains = append(q.parsedDomains, d)
 			}
 		}
 		for _, kw := range q.Keywords {
@@ -190,6 +208,15 @@ func (q *IOCQuery) Compile() {
 				q.parsedRegex = append(q.parsedRegex, compiledKeyword{raw: kw, re: re})
 			}
 		}
+		if len(q.SHA256s) > 0 {
+			q.parsedSHA256 = make(map[string]bool, len(q.SHA256s))
+			for _, h := range q.SHA256s {
+				lh := strings.ToLower(strings.TrimSpace(h))
+				if lh != "" {
+					q.parsedSHA256[lh] = true
+				}
+			}
+		}
 	})
 }
 
@@ -198,20 +225,33 @@ func (q *IOCQuery) Empty() bool {
 	if q == nil {
 		return true
 	}
-	return len(q.IPs) == 0 && len(q.Keywords) == 0 && len(q.Ports) == 0 && len(q.Paths) == 0
+	return len(q.IPs) == 0 && len(q.CIDRs) == 0 && len(q.Domains) == 0 &&
+		len(q.Keywords) == 0 && len(q.Ports) == 0 && len(q.Paths) == 0 && len(q.SHA256s) == 0
 }
 
 // ProcEntry holds parsed /proc process metadata from a container or node.
 type ProcEntry struct {
-	PID     string `json:"pid"`
-	PPID    string `json:"ppid"`
-	UID     string `json:"uid"`
-	Exe     string `json:"exe"`
-	Cmdline string `json:"cmdline"`
-	Deleted bool   `json:"deleted"`
+	PID                string   `json:"pid"`
+	PPID               string   `json:"ppid"`
+	UID                string   `json:"uid"`
+	Exe                string   `json:"exe"`
+	Cmdline            string   `json:"cmdline"`
+	Deleted            bool     `json:"deleted"`
+	MemFD              bool     `json:"memfd,omitempty"`
+	CapEff             string   `json:"capEff,omitempty"`
+	CapEffNames        []string `json:"capEffNames,omitempty"`
+	NoNewPrivs         string   `json:"noNewPrivs,omitempty"`
+	Seccomp            string   `json:"seccomp,omitempty"`
+	Cgroup             string   `json:"cgroup,omitempty"`
+	ContainerID        string   `json:"containerID,omitempty"`
+	PodRef             string   `json:"podRef,omitempty"`
+	AncestorChain      string   `json:"ancestorChain,omitempty"`
+	OpenSockets        []string `json:"openSockets,omitempty"`
+	OpenSensitiveFiles []string `json:"openSensitiveFiles,omitempty"`
+	SuspiciousEnv      []string `json:"suspiciousEnv,omitempty"`
 }
 
-// NetConn holds a decoded Linux TCP socket entry from /proc/net/tcp{,6}.
+// NetConn holds a decoded Linux TCP/UDP/RAW socket entry from /proc/net/*.
 type NetConn struct {
 	Proto      string `json:"proto"`
 	LocalIP    string `json:"localIP"`
@@ -220,24 +260,33 @@ type NetConn struct {
 	RemotePort int    `json:"remotePort"`
 	State      string `json:"state"`
 	External   bool   `json:"external"`
+	Inode      string `json:"inode,omitempty"`
+	PID        string `json:"pid,omitempty"`
+	Process    string `json:"process,omitempty"`
+	PodRef     string `json:"podRef,omitempty"`
 }
 
 // RuntimeTargetResult captures the live forensic output for one Pod container or Node.
 type RuntimeTargetResult struct {
-	Cluster     string      `json:"cluster"`
-	TargetType  string      `json:"targetType"` // "Pod" or "Node"
-	Namespace   string      `json:"namespace,omitempty"`
-	Name        string      `json:"name"`
-	Container   string      `json:"container,omitempty"`
-	NodeName    string      `json:"nodeName,omitempty"`
-	Status      string      `json:"status"` // "OK", "Alerts", "Skipped (no /bin/sh)", "Error"
-	Error       string      `json:"error,omitempty"`
-	DurationMs  int64       `json:"durationMs"`
-	Processes   []ProcEntry `json:"processes,omitempty"`
-	Connections []NetConn   `json:"connections,omitempty"`
-	Files       []string    `json:"files,omitempty"`
-	Persistence []string    `json:"persistence,omitempty"`
-	Alerts      []IRFinding `json:"alerts,omitempty"`
+	Cluster           string            `json:"cluster"`
+	TargetType        string            `json:"targetType"` // "Pod" or "Node"
+	Namespace         string            `json:"namespace,omitempty"`
+	Name              string            `json:"name"`
+	Container         string            `json:"container,omitempty"`
+	NodeName          string            `json:"nodeName,omitempty"`
+	CollectionMode    string            `json:"collectionMode,omitempty"` // "exec", "ephemeral", "node-static", "node-ebpf"
+	DegradationReason string            `json:"degradationReason,omitempty"`
+	Status            string            `json:"status"` // "OK", "ALERTS (N)", "Skipped (no /bin/sh)", "Error"
+	Error             string            `json:"error,omitempty"`
+	DurationMs        int64             `json:"durationMs"`
+	Processes         []ProcEntry       `json:"processes,omitempty"`
+	Connections       []NetConn         `json:"connections,omitempty"`
+	Files             []string          `json:"files,omitempty"`
+	FileHashes        map[string]string `json:"fileHashes,omitempty"`
+	Persistence       []string          `json:"persistence,omitempty"`
+	KernelModules     []string          `json:"kernelModules,omitempty"`
+	DNSQueries        []string          `json:"dnsQueries,omitempty"`
+	Alerts            []IRFinding       `json:"alerts,omitempty"`
 }
 
 // TargetLabel returns a readable identifier for display.

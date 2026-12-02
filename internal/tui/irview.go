@@ -683,12 +683,19 @@ func (v *irView) renderLiveHuntTab(w, h int, focused bool) []string {
 		}
 		shownConn := 0
 		for _, c := range sel.Connections {
-			if c.State == "ESTABLISHED" || c.State == "LISTEN" {
+			if c.State == "ESTABLISHED" || c.State == "LISTEN" || c.Proto == "raw" || c.External {
 				tag := ""
 				if c.External {
 					tag = " [EXT]"
 				}
-				lines = append(lines, " "+styleSubTitle.Render("NET:  ")+styleText.Render(padTrunc(fmt.Sprintf("%s %s:%d -> %s:%d [%s]%s", c.Proto, c.LocalIP, c.LocalPort, c.RemoteIP, c.RemotePort, c.State, tag), maxInt(w-8, 20))))
+				owner := ""
+				if c.PID != "" {
+					owner = fmt.Sprintf(" pid=%s(%s)", c.PID, c.Process)
+				}
+				if c.PodRef != "" {
+					owner += " " + c.PodRef
+				}
+				lines = append(lines, " "+styleSubTitle.Render("NET:  ")+styleText.Render(padTrunc(fmt.Sprintf("%s %s:%d -> %s:%d [%s]%s%s", c.Proto, c.LocalIP, c.LocalPort, c.RemoteIP, c.RemotePort, c.State, tag, owner), maxInt(w-8, 20))))
 				shownConn++
 				if shownConn >= 2 {
 					break
@@ -701,11 +708,18 @@ func (v *irView) renderLiveHuntTab(w, h int, focused bool) []string {
 			}
 			delTag := ""
 			st := styleText
-			if p.Deleted {
+			if p.MemFD {
+				delTag = " [MEMFD]"
+				st = styleErr
+			} else if p.Deleted {
 				delTag = " [DELETED]"
 				st = styleErr
 			}
-			lines = append(lines, " "+styleMuted.Render(fmt.Sprintf("PID %-5s ", p.PID))+st.Render(padTrunc(p.Cmdline+delTag, maxInt(w-12, 20))))
+			podTag := ""
+			if p.PodRef != "" {
+				podTag = p.PodRef + " "
+			}
+			lines = append(lines, " "+styleMuted.Render(fmt.Sprintf("PID %-5s ", p.PID))+st.Render(padTrunc(podTag+p.Cmdline+delTag, maxInt(w-12, 20))))
 		}
 	}
 	return lines

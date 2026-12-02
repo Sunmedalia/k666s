@@ -114,9 +114,12 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 		huntProbeImage     string
 		huntProbeNS        string
 		huntIOCIPs         []string
+		huntIOCDomains     []string
 		huntIOCKeywords    []string
 		huntIOCPorts       []int
 		huntIOCPaths       []string
+		huntIOCSHA256s     []string
+		huntIOCFile        string
 		huntConcurrency    int
 		huntTimeout        time.Duration
 		huntFormat         string
@@ -129,6 +132,10 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 			if huntDeepNode && *readOnly {
 				return k8s.ErrReadOnly
 			}
+			cfg, err := ir.LoadIRConfig(irConfigPath)
+			if err != nil {
+				return err
+			}
 			mc, err := buildMC(*readOnly && !huntDeepNode)
 			if err != nil {
 				return err
@@ -136,11 +143,25 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 			defer cancel()
 
-			ioc := &ir.IOCQuery{
+			cliIOC := &ir.IOCQuery{
 				IPs:      huntIOCIPs,
+				Domains:  huntIOCDomains,
 				Keywords: huntIOCKeywords,
 				Ports:    huntIOCPorts,
 				Paths:    huntIOCPaths,
+				SHA256s:  huntIOCSHA256s,
+			}
+			iocPath := huntIOCFile
+			if iocPath == "" {
+				iocPath = cfg.IOCFile
+			}
+			ioc := cliIOC
+			if iocPath != "" {
+				fileIOC, ierr := ir.LoadIOCFile(iocPath)
+				if ierr != nil {
+					return ierr
+				}
+				ioc = ir.MergeIOC(fileIOC, cliIOC)
 			}
 
 			rep := &ir.MultiIRReport{
@@ -161,10 +182,15 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 				if cmd.Flags().Changed("timeout") && huntTimeout > 0 {
 					nodeTimeout = huntTimeout
 				}
+				probeNS := huntProbeNS
+				if !cmd.Flags().Changed("probe-namespace") && cfg.ProbeNamespace != "" {
+					probeNS = cfg.ProbeNamespace
+				}
+				probeImg := cfg.ResolveProbeImage(huntProbeImage, cmd.Flags().Changed("probe-image"))
 				nodeRes := ir.HuntNodesDeep(ctx, mc, ir.NodeHuntOptions{
 					NodeNames:      huntNodes,
-					ProbeNamespace: huntProbeNS,
-					ProbeImage:     huntProbeImage,
+					ProbeNamespace: probeNS,
+					ProbeImage:     probeImg,
 					IOC:            ioc,
 					Concurrency:    nodeConc,
 					PerNodeTimeout: nodeTimeout,
@@ -190,7 +216,7 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 			}
 
 			ir.AttachRuntimeResults(rep, allResults)
-			if huntOut != "" || huntFormat == "json" || huntFormat == "md" {
+			if huntOut != "" || huntFormat == "json" || huntFormat == "md" || huntFormat == "sarif" {
 				return outputIRReport(rep, huntFormat, huntOut)
 			}
 			printRuntimeHuntTable(allResults)
@@ -202,16 +228,19 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 	huntCmd.Flags().BoolVar(&huntSuspiciousOnly, "suspicious-only", false, "Only hunt Pods flagged by control-plane IR scan")
 	huntCmd.Flags().StringSliceVar(&huntNodes, "nodes", nil, "Target Node names for --deep-node probe (default: all nodes)")
 	huntCmd.Flags().BoolVar(&huntDeepNode, "deep-node", false, "Opt-in: launch ephemeral privileged read-only /host probe pods on Nodes (auto-deleted)")
-	huntCmd.Flags().StringVar(&huntProbeImage, "probe-image", "busybox:1.36", "Container image for --deep-node probe (use a node-cached image in air-gapped clusters)")
-	huntCmd.Flags().StringVar(&huntProbeNS, "probe-namespace", "kube-system", "Namespace for ephemeral --deep-node probe pods")
+	huntCmd.Flags().StringVar(&huntProbeImage, "probe-image", ir.DefaultProbeImage, "Container image for --deep-node probe (use a node-cached image in air-gapped clusters)")
+	huntCmd.Flags().StringVar(&huntProbeNS, "probe-namespace", ir.DefaultProbeNamespace, "Namespace for ephemeral --deep-node probe pods")
 	huntCmd.Flags().StringSliceVar(&huntIOCIPs, "ioc-ip", nil, "IOC IP addresses or CIDRs to match in active sockets")
+	huntCmd.Flags().StringSliceVar(&huntIOCDomains, "ioc-domain", nil, "IOC domains to match in command lines, persistence, and DNS")
 	huntCmd.Flags().StringSliceVar(&huntIOCKeywords, "ioc-keyword", nil, "IOC regex/keywords to match in processes and staged files")
-	huntCmd.Flags().IntSliceVar(&huntIOCPorts, "ioc-port", nil, "IOC TCP ports to match")
+	huntCmd.Flags().IntSliceVar(&huntIOCPorts, "ioc-port", nil, "IOC TCP/UDP ports to match")
 	huntCmd.Flags().StringSliceVar(&huntIOCPaths, "ioc-path", nil, "IOC file paths to check inside containers/nodes")
+	huntCmd.Flags().StringSliceVar(&huntIOCSHA256s, "ioc-sha256", nil, "IOC file SHA256 hashes to match against staged files")
+	huntCmd.Flags().StringVar(&huntIOCFile, "ioc-file", "", "Offline YAML/JSON IOC threat intelligence pack file")
 	huntCmd.Flags().IntVar(&huntConcurrency, "concurrency", 12, "Max concurrent Pod exec workers")
 	huntCmd.Flags().DurationVar(&huntTimeout, "timeout", 6*time.Second, "Per-Pod exec timeout")
-	huntCmd.Flags().StringVar(&huntFormat, "format", "table", "Output format: table, json, md")
-	huntCmd.Flags().StringVarP(&huntOut, "output", "o", "", "Write JSON/Markdown report to file path")
+	huntCmd.Flags().StringVar(&huntFormat, "format", "table", "Output format: table, json, md, sarif")
+	huntCmd.Flags().StringVarP(&huntOut, "output", "o", "", "Write JSON/Markdown/SARIF report to file path")
 
 	// 3. k666s ir timeline
 	var (

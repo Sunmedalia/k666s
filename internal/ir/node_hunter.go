@@ -136,13 +136,124 @@ type NodeHuntOptions struct {
 }
 
 type nodeTarget struct {
-	cluster  string
-	client   *k8s.Client
-	nodeName string
+	cluster       string
+	client        *k8s.Client
+	nodeName      string
+	kernelVersion string
+}
+
+// PodContainerInfo identifies the Kubernetes Pod and container owning a containerID.
+type PodContainerInfo struct {
+	Namespace     string
+	PodName       string
+	ContainerName string
+	Image         string
+}
+
+// FormatPodRef formats a human-readable Pod attribution badge for node-level processes/sockets.
+func (p PodContainerInfo) FormatPodRef() string {
+	if p.ContainerName != "" {
+		return fmt.Sprintf("[Pod: %s/%s (%s)]", p.Namespace, p.PodName, p.ContainerName)
+	}
+	return fmt.Sprintf("[Pod: %s/%s]", p.Namespace, p.PodName)
+}
+
+// BuildContainerIDIndex indexes Pod container statuses (full 64-char and 12-char prefix) for
+// client-side node forensic enrichment without granting the node probe any APIServer RBAC.
+func BuildContainerIDIndex(pods []corev1.Pod) map[string]PodContainerInfo {
+	idx := make(map[string]PodContainerInfo)
+	addStatuses := func(ns, podName string, statuses []corev1.ContainerStatus) {
+		for _, st := range statuses {
+			cid := normalizeContainerID(st.ContainerID)
+			if cid == "" {
+				continue
+			}
+			info := PodContainerInfo{
+				Namespace:     ns,
+				PodName:       podName,
+				ContainerName: st.Name,
+				Image:         st.Image,
+			}
+			idx[cid] = info
+			if len(cid) >= 12 {
+				idx[cid[:12]] = info
+			}
+		}
+	}
+	for _, p := range pods {
+		addStatuses(p.Namespace, p.Name, p.Status.ContainerStatuses)
+		addStatuses(p.Namespace, p.Name, p.Status.InitContainerStatuses)
+		addStatuses(p.Namespace, p.Name, p.Status.EphemeralContainerStatuses)
+	}
+	return idx
+}
+
+func normalizeContainerID(raw string) string {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if i := strings.Index(s, "://"); i >= 0 {
+		s = s[i+3:]
+	}
+	return strings.TrimSpace(s)
+}
+
+// EnrichNodeResultWithPods maps every node-level process and socket to its Kubernetes Pod
+// (or "[Host]" when running directly on the host) using client-side Pod metadata.
+func EnrichNodeResultWithPods(res *RuntimeTargetResult, pods []corev1.Pod) {
+	if res == nil {
+		return
+	}
+	cidIdx := BuildContainerIDIndex(pods)
+	for i := range res.Processes {
+		p := &res.Processes[i]
+		cid := normalizeContainerID(p.ContainerID)
+		if cid == "" && p.Cgroup != "" {
+			cid = ExtractContainerIDFromCgroup(p.Cgroup)
+			p.ContainerID = cid
+		}
+		if cid != "" {
+			if info, ok := cidIdx[cid]; ok {
+				p.PodRef = info.FormatPodRef()
+				continue
+			}
+			if len(cid) >= 12 {
+				if info, ok := cidIdx[cid[:12]]; ok {
+					p.PodRef = info.FormatPodRef()
+					continue
+				}
+			}
+			p.PodRef = "[Container:" + cid[:minIntLocal(len(cid), 12)] + "]"
+		} else {
+			p.PodRef = "[Host]"
+		}
+	}
+	CorrelateSocketsToProcs(res.Processes, res.Connections)
+}
+
+func minIntLocal(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func fetchNodePodsForEnrichment(ctx context.Context, cl *k8s.Client, nodeName string) []corev1.Pod {
+	if cl == nil || cl.Clientset() == nil || nodeName == "" {
+		return nil
+	}
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	list, err := cl.Clientset().CoreV1().Pods(metav1.NamespaceAll).List(pctx, metav1.ListOptions{
+		FieldSelector: "spec.nodeName=" + nodeName,
+	})
+	if err != nil || list == nil {
+		return nil
+	}
+	return list.Items
 }
 
 // HuntNodesDeep runs opt-in read-only /host probe pods across target Nodes in parallel,
-// collecting host /proc processes, TCP sockets, static pod manifests, and persistence artifacts.
+// collecting host /proc processes, TCP/UDP/RAW sockets, static pod manifests, systemd/cron/ssh
+// persistence artifacts, kernel modules, and enriching processes with Kubernetes Pod identity.
 func HuntNodesDeep(ctx context.Context, mc *k8s.MultiClient, opts NodeHuntOptions) []RuntimeTargetResult {
 	if mc == nil {
 		return nil
@@ -154,10 +265,10 @@ func HuntNodesDeep(ctx context.Context, mc *k8s.MultiClient, opts NodeHuntOption
 		opts.PerNodeTimeout = 30 * time.Second
 	}
 	if opts.ProbeNamespace == "" {
-		opts.ProbeNamespace = "kube-system"
+		opts.ProbeNamespace = DefaultProbeNamespace
 	}
 	if opts.ProbeImage == "" {
-		opts.ProbeImage = "busybox:1.36"
+		opts.ProbeImage = DefaultProbeImage
 	}
 
 	nodeFilter := make(map[string]bool, len(opts.NodeNames))
@@ -179,7 +290,12 @@ func HuntNodesDeep(ctx context.Context, mc *k8s.MultiClient, opts NodeHuntOption
 				continue
 			}
 			mu.Lock()
-			targets = append(targets, nodeTarget{cluster: cluster, client: cl, nodeName: n.Name})
+			targets = append(targets, nodeTarget{
+				cluster:       cluster,
+				client:        cl,
+				nodeName:      n.Name,
+				kernelVersion: n.Status.NodeInfo.KernelVersion,
+			})
 			mu.Unlock()
 		}
 		return nil
@@ -213,12 +329,13 @@ func HuntNodesDeep(ctx context.Context, mc *k8s.MultiClient, opts NodeHuntOption
 				defer func() { <-sem }()
 			case <-ctx.Done():
 				results[idx] = RuntimeTargetResult{
-					Cluster:    t.cluster,
-					TargetType: "Node",
-					Name:       t.nodeName,
-					NodeName:   t.nodeName,
-					Status:     "Error",
-					Error:      ctx.Err().Error(),
+					Cluster:        t.cluster,
+					TargetType:     "Node",
+					Name:           t.nodeName,
+					NodeName:       t.nodeName,
+					CollectionMode: "node-static",
+					Status:         "Error",
+					Error:          ctx.Err().Error(),
 				}
 				return
 			}
@@ -227,13 +344,17 @@ func HuntNodesDeep(ctx context.Context, mc *k8s.MultiClient, opts NodeHuntOption
 			nctx, cancel := context.WithTimeout(ctx, opts.PerNodeTimeout)
 			defer cancel()
 
+			// Fetch Pods scheduled on this node for client-side metadata enrichment (probe pod has NO SA token!)
+			nodePods := fetchNodePodsForEnrichment(nctx, t.client, t.nodeName)
+
 			stdout, err := t.client.RunNodeProbePod(nctx, t.nodeName, opts.ProbeNamespace, opts.ProbeImage, script)
 			res := RuntimeTargetResult{
-				Cluster:    t.cluster,
-				TargetType: "Node",
-				Name:       t.nodeName,
-				NodeName:   t.nodeName,
-				DurationMs: time.Since(start).Milliseconds(),
+				Cluster:        t.cluster,
+				TargetType:     "Node",
+				Name:           t.nodeName,
+				NodeName:       t.nodeName,
+				CollectionMode: "node-static",
+				DurationMs:     time.Since(start).Milliseconds(),
 			}
 			if err != nil {
 				res.Status = "Error"
@@ -242,11 +363,14 @@ func HuntNodesDeep(ctx context.Context, mc *k8s.MultiClient, opts NodeHuntOption
 				return
 			}
 
-			procs, conns, files, persist := ParseCollectorOutput(stdout)
-			res.Processes = procs
-			res.Connections = conns
-			res.Files = files
-			res.Persistence = persist
+			parsed := ParseCollectorOutputFull(stdout)
+			res.Processes = parsed.Processes
+			res.Connections = parsed.Connections
+			res.Files = parsed.Files
+			res.FileHashes = parsed.FileHashes
+			res.Persistence = parsed.Persistence
+			res.KernelModules = parsed.KernelModules
+			EnrichNodeResultWithPods(&res, nodePods)
 			res.Alerts = EvaluateRuntimeArtifacts(&res, opts.IOC)
 			if len(res.Alerts) > 0 {
 				res.Status = fmt.Sprintf("ALERTS (%d)", len(res.Alerts))
