@@ -766,7 +766,10 @@ func printAccessMatrixTable(mat *rbac.AccessMatrix) {
 	}
 	fmt.Println()
 	for _, r := range mat.Rows {
-		sev := r.MaxSeverity.String()[:4]
+		sev := r.MaxSeverity.String()
+		if len(sev) > 4 {
+			sev = sev[:4]
+		}
 		if r.MaxSeverity == rbac.SeverityCritical {
 			sev = errStyle.Render(sev)
 		} else if r.MaxSeverity == rbac.SeverityHigh {

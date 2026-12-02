@@ -29,6 +29,7 @@ type (
 )
 
 const (
+	SeverityUnset    = rules.SeverityUnset
 	SeverityCritical = rules.SeverityCritical
 	SeverityHigh     = rules.SeverityHigh
 	SeverityMedium   = rules.SeverityMedium

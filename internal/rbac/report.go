@@ -223,7 +223,7 @@ func ScanMultiCluster(ctx context.Context, mc *k8s.MultiClient, namespace string
 		for _, w := range sub.Warnings {
 			merged.Warnings = append(merged.Warnings, "["+cluster+"] "+w)
 		}
-		if merged.Graph == nil {
+		if merged.Graph == nil || cluster < merged.ClusterName {
 			merged.Graph = sub.Graph
 			merged.Index = sub.Index
 			merged.ClusterName = cluster
@@ -262,6 +262,15 @@ func ScanMultiCluster(ctx context.Context, mc *k8s.MultiClient, namespace string
 		default:
 			merged.LowPaths++
 		}
+	}
+	sort.SliceStable(merged.ChokePoints, func(i, j int) bool {
+		if merged.ChokePoints[i].CoveredPaths != merged.ChokePoints[j].CoveredPaths {
+			return merged.ChokePoints[i].CoveredPaths > merged.ChokePoints[j].CoveredPaths
+		}
+		return merged.ChokePoints[i].Node.ID < merged.ChokePoints[j].Node.ID
+	})
+	for i, cp := range merged.ChokePoints {
+		cp.Rank = i + 1
 	}
 	sort.SliceStable(merged.SubjectScores, func(i, j int) bool {
 		return merged.SubjectScores[i].Score > merged.SubjectScores[j].Score

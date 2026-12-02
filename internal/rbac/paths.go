@@ -123,7 +123,7 @@ func FindAttackPaths(g *AttackGraph, opts PathQueryOptions) []*AttackPath {
 			if ap == nil {
 				continue
 			}
-			if opts.MinSeverity != 0 && ap.Severity > opts.MinSeverity {
+			if opts.MinSeverity != SeverityUnset && ap.Severity > opts.MinSeverity {
 				continue
 			}
 			sig := ap.Signature()
@@ -148,7 +148,7 @@ func FindAttackPaths(g *AttackGraph, opts PathQueryOptions) []*AttackPath {
 					if altAP == nil {
 						continue
 					}
-					if opts.MinSeverity != 0 && altAP.Severity > opts.MinSeverity {
+					if opts.MinSeverity != SeverityUnset && altAP.Severity > opts.MinSeverity {
 						continue
 					}
 					altSig := altAP.Signature()

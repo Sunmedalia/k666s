@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sdisc "k8s.io/client-go/discovery"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/yaml"
 	"k666s/internal/k8s"
 )
@@ -109,11 +112,27 @@ var DefaultSensitiveDenyResources = []string{
 
 // DiscoverAPIResources queries the live Kubernetes Discovery API for cluster resources (including CRDs),
 // falling back seamlessly to DefaultK8sAPIResources if offline or discovery fails.
-func DiscoverAPIResources(_ context.Context, client *k8s.Client) ([]APIResourceSpec, bool) {
+func DiscoverAPIResources(ctx context.Context, client *k8s.Client) ([]APIResourceSpec, bool) {
 	if client == nil || client.Clientset() == nil {
 		return DefaultK8sAPIResources, false
 	}
-	_, resLists, err := client.Clientset().Discovery().ServerGroupsAndResources()
+	dc := client.Clientset().Discovery()
+	if rc := client.RestConfig(); rc != nil {
+		discCfg := rest.CopyConfig(rc)
+		timeout := 10 * time.Second
+		if ctx != nil {
+			if dl, ok := ctx.Deadline(); ok {
+				if rem := time.Until(dl); rem > 0 && rem < timeout {
+					timeout = rem
+				}
+			}
+		}
+		discCfg.Timeout = timeout
+		if boundedDC, derr := k8sdisc.NewDiscoveryClientForConfig(discCfg); derr == nil {
+			dc = boundedDC
+		}
+	}
+	_, resLists, err := dc.ServerGroupsAndResources()
 	if len(resLists) == 0 && err != nil {
 		return DefaultK8sAPIResources, false
 	}

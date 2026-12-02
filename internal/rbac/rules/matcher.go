@@ -453,7 +453,7 @@ func ExpandAggregatedClusterRoles(crs []rbacv1.ClusterRole) map[string]*Expanded
 		// Collect matching child ClusterRoles deterministically
 		var childNames []string
 		for _, cand := range crs {
-			if cand.Name == cr.Name || len(cand.Labels) == 0 {
+			if cand.Name == cr.Name {
 				continue
 			}
 			ls := labels.Set(cand.Labels)

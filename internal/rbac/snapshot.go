@@ -56,7 +56,7 @@ func BuildSanitizedSnapshot(in *RBACInput) *SanitizedSnapshot {
 		ClusterRoles:        scrubClusterRoles(in.ClusterRoles),
 		RoleBindings:        scrubRoleBindings(in.RoleBindings),
 		ClusterRoleBindings: scrubClusterRoleBindings(in.ClusterRoleBindings),
-		SecretMeta:          append([]k8s.SecretMetadata(nil), in.SecretMeta...),
+		SecretMeta:          scrubSecretMeta(in.SecretMeta),
 	}
 
 	for _, ns := range in.Namespaces {
@@ -112,9 +112,35 @@ func BuildSanitizedSnapshot(in *RBACInput) *SanitizedSnapshot {
 	for _, np := range in.NetworkPolicies {
 		snap.NetworkPolicies = append(snap.NetworkPolicies, networkingv1.NetworkPolicy{
 			ObjectMeta: metav1.ObjectMeta{Namespace: np.Namespace, Name: np.Name},
+			Spec:       *np.Spec.DeepCopy(),
 		})
 	}
 	return snap
+}
+
+func scrubSecretMeta(in []k8s.SecretMetadata) []k8s.SecretMetadata {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]k8s.SecretMetadata, 0, len(in))
+	for _, sm := range in {
+		safeAnn := map[string]string{}
+		if sa := strings.TrimSpace(sm.ServiceAccountName); sa != "" {
+			safeAnn["kubernetes.io/service-account.name"] = sa
+		} else if sm.Annotations != nil {
+			if sa := strings.TrimSpace(sm.Annotations["kubernetes.io/service-account.name"]); sa != "" {
+				safeAnn["kubernetes.io/service-account.name"] = sa
+			}
+		}
+		out = append(out, k8s.SecretMetadata{
+			Namespace:          sm.Namespace,
+			Name:               sm.Name,
+			Type:               sm.Type,
+			ServiceAccountName: sm.ServiceAccountName,
+			Annotations:        safeAnn,
+		})
+	}
+	return out
 }
 
 func scrubPod(p corev1.Pod) corev1.Pod {
@@ -276,9 +302,21 @@ func SnapshotToInput(snap *SanitizedSnapshot) *RBACInput {
 	}
 }
 
-// CloneInput creates a clean copy of RBACInput via SanitizedSnapshot so What-If overlays never mutate base.
+// CloneInput creates a clean deep copy of RBACInput so What-If overlays never mutate base
+// and never drop workload controllers (StatefulSets, DaemonSets, Jobs, CronJobs, etc.).
 func CloneInput(in *RBACInput) *RBACInput {
-	return SnapshotToInput(BuildSanitizedSnapshot(in))
+	if in == nil {
+		return &RBACInput{}
+	}
+	out := SnapshotToInput(BuildSanitizedSnapshot(in))
+	out.StatefulSets = append(out.StatefulSets, in.StatefulSets...)
+	out.DaemonSets = append(out.DaemonSets, in.DaemonSets...)
+	out.Jobs = append(out.Jobs, in.Jobs...)
+	out.CronJobs = append(out.CronJobs, in.CronJobs...)
+	out.Endpoints = append(out.Endpoints, in.Endpoints...)
+	out.MutatingWebhooks = append(out.MutatingWebhooks, in.MutatingWebhooks...)
+	out.ValidatingWebhooks = append(out.ValidatingWebhooks, in.ValidatingWebhooks...)
+	return out
 }
 
 // LoadManifestsOverlay parses local YAML/JSON manifest file(s) or directories and applies them
@@ -412,7 +450,7 @@ func LoadManifestsOverlay(base *RBACInput, manifestPaths ...string) (*RBACInput,
 					if obj.Namespace == "" {
 						obj.Namespace = "default"
 					}
-					out.Services = append(out.Services, obj)
+					upsertService(&out.Services, obj)
 					applied = append(applied, fmt.Sprintf("Service/%s/%s", obj.Namespace, obj.Name))
 				}
 			case "Ingress":
@@ -421,7 +459,7 @@ func LoadManifestsOverlay(base *RBACInput, manifestPaths ...string) (*RBACInput,
 					if obj.Namespace == "" {
 						obj.Namespace = "default"
 					}
-					out.Ingresses = append(out.Ingresses, obj)
+					upsertIngress(&out.Ingresses, obj)
 					applied = append(applied, fmt.Sprintf("Ingress/%s/%s", obj.Namespace, obj.Name))
 				}
 			case "NetworkPolicy":
@@ -430,7 +468,7 @@ func LoadManifestsOverlay(base *RBACInput, manifestPaths ...string) (*RBACInput,
 					if obj.Namespace == "" {
 						obj.Namespace = "default"
 					}
-					out.NetworkPolicies = append(out.NetworkPolicies, obj)
+					upsertNetworkPolicy(&out.NetworkPolicies, obj)
 					applied = append(applied, fmt.Sprintf("NetworkPolicy/%s/%s", obj.Namespace, obj.Name))
 				}
 			case "Namespace":
@@ -449,20 +487,56 @@ func splitYAMLDocuments(raw []byte) [][]byte {
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
 	var docs [][]byte
 	var cur []string
+	flush := func() {
+		if len(cur) > 0 {
+			docs = append(docs, []byte(strings.Join(cur, "\n")))
+			cur = nil
+		}
+	}
 	for _, ln := range lines {
-		if strings.TrimSpace(ln) == "---" {
-			if len(cur) > 0 {
-				docs = append(docs, []byte(strings.Join(cur, "\n")))
-				cur = nil
-			}
+		// Only recognize column-0 YAML document start/end directives so indented "---" inside block scalars is preserved.
+		if ln == "---" || strings.HasPrefix(ln, "--- ") || strings.HasPrefix(ln, "---\t") {
+			flush()
+			continue
+		}
+		if ln == "..." || strings.HasPrefix(ln, "... ") || strings.HasPrefix(ln, "...\t") {
+			flush()
 			continue
 		}
 		cur = append(cur, ln)
 	}
-	if len(cur) > 0 {
-		docs = append(docs, []byte(strings.Join(cur, "\n")))
-	}
+	flush()
 	return docs
+}
+
+func upsertService(list *[]corev1.Service, obj corev1.Service) {
+	for i := range *list {
+		if (*list)[i].Namespace == obj.Namespace && (*list)[i].Name == obj.Name {
+			(*list)[i] = obj
+			return
+		}
+	}
+	*list = append(*list, obj)
+}
+
+func upsertIngress(list *[]networkingv1.Ingress, obj networkingv1.Ingress) {
+	for i := range *list {
+		if (*list)[i].Namespace == obj.Namespace && (*list)[i].Name == obj.Name {
+			(*list)[i] = obj
+			return
+		}
+	}
+	*list = append(*list, obj)
+}
+
+func upsertNetworkPolicy(list *[]networkingv1.NetworkPolicy, obj networkingv1.NetworkPolicy) {
+	for i := range *list {
+		if (*list)[i].Namespace == obj.Namespace && (*list)[i].Name == obj.Name {
+			(*list)[i] = obj
+			return
+		}
+	}
+	*list = append(*list, obj)
 }
 
 func upsertRole(list *[]rbacv1.Role, obj rbacv1.Role) {

@@ -238,7 +238,8 @@ func diffBindingsAndRoles(base, targ *RBACInput) []PolicyChange {
 			})
 			continue
 		}
-		if rulesFingerprint(bc.Rules) != rulesFingerprint(tc.Rules) {
+		if rulesFingerprint(bc.Rules) != rulesFingerprint(tc.Rules) ||
+			clusterRoleAggregationFingerprint(bc) != clusterRoleAggregationFingerprint(tc) {
 			out = append(out, PolicyChange{
 				Kind: "ClusterRole", Name: name, ChangeType: "MODIFIED",
 				Detail: fmt.Sprintf("rules %d -> %d | risks: [%s] -> [%s]",
@@ -375,6 +376,27 @@ func rulesFingerprint(ruleList []rbacv1.PolicyRule) string {
 		sort.Strings(v)
 		sort.Strings(u)
 		parts = append(parts, strings.Join(g, ",")+"|"+strings.Join(res, ",")+"|"+strings.Join(rn, ",")+"|"+strings.Join(v, ",")+"|"+strings.Join(u, ","))
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ";")
+}
+
+func clusterRoleAggregationFingerprint(cr rbacv1.ClusterRole) string {
+	var parts []string
+	if len(cr.Labels) > 0 {
+		lkeys := make([]string, 0, len(cr.Labels))
+		for k := range cr.Labels {
+			lkeys = append(lkeys, k)
+		}
+		sort.Strings(lkeys)
+		for _, k := range lkeys {
+			parts = append(parts, "L:"+k+"="+cr.Labels[k])
+		}
+	}
+	if cr.AggregationRule != nil {
+		for _, sel := range cr.AggregationRule.ClusterRoleSelectors {
+			parts = append(parts, "A:"+sel.String())
+		}
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, ";")

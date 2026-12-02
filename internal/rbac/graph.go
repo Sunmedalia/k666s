@@ -453,6 +453,7 @@ func (g *AttackGraph) seedWorkloadsAndExposure(in *RBACInput, idx *IndexedRBAC, 
 		podLabels      map[string]string
 	}
 	buckets := make(map[string]*eqBucket)
+	usedBaseIDs := make(map[string]bool)
 	var bucketOrder []string
 
 	for i := range in.Pods {
@@ -490,9 +491,10 @@ func (g *AttackGraph) seedWorkloadsAndExposure(in *RBACInput, idx *IndexedRBAC, 
 			nKind = NodeWorkload
 			if existing, taken := buckets[sigKey]; taken {
 				nodeID = existing.nodeID
-			} else if g.Nodes[baseID] != nil {
+			} else if usedBaseIDs[baseID] || g.Nodes[baseID] != nil {
 				nodeID = baseID + "#" + profHash[:6]
 			}
+			usedBaseIDs[baseID] = true
 		}
 
 		b := buckets[sigKey]

@@ -3,14 +3,22 @@ package rbac
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/yaml"
 	"k666s/internal/k8s"
 )
+
+// shellSingleQuote safely wraps s in POSIX sh single quotes, escaping embedded single quotes
+// so generated kubectl commands and exported shell scripts are immune to command injection.
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
 
 // RemediationPlan describes a minimal-change remediation action for a Choke Point,
 // supporting both GitOps export (kubectl command + tightened YAML) and TUI Server-Side Dry-Run + Patch.
@@ -95,11 +103,22 @@ func synthesizeBindingRemediation(g *AttackGraph, n *GraphNode, cp *ChokePoint, 
 					Name:          rb.Name,
 					ActionType:    "REMOVE_SUBJECT",
 					Impact:        impact,
-					KubectlCmd:    fmt.Sprintf("kubectl -n %s patch rolebinding %s --type=merge -p '%s'", rb.Namespace, rb.Name, string(patchBytes)),
+					KubectlCmd:    fmt.Sprintf("kubectl -n %s patch rolebinding %s --type=merge -p %s", shellSingleQuote(rb.Namespace), shellSingleQuote(rb.Name), shellSingleQuote(string(patchBytes))),
 					SuggestedYAML: string(yBytes),
 					PatchType:     types.MergePatchType,
 					NativePatch:   patchBytes,
 					SafetyNotes:   fmt.Sprintf("Removes subject(s) [%s] from RoleBinding %s/%s while preserving remaining %d subject(s).", strings.Join(removed, ", "), rb.Namespace, rb.Name, len(kept)),
+				}
+			}
+			if len(removed) == 0 {
+				return &RemediationPlan{
+					TargetKind:  k8s.KindRoleBindings,
+					Namespace:   rb.Namespace,
+					Name:        rb.Name,
+					ActionType:  "REVIEW_BINDING",
+					Impact:      impact,
+					KubectlCmd:  fmt.Sprintf("kubectl -n %s get rolebinding %s -o yaml", shellSingleQuote(rb.Namespace), shellSingleQuote(rb.Name)),
+					SafetyNotes: fmt.Sprintf("No individual offending subject matched automatically in RoleBinding %s/%s; review subjects manually before modifying.", rb.Namespace, rb.Name),
 				}
 			}
 			return &RemediationPlan{
@@ -108,7 +127,7 @@ func synthesizeBindingRemediation(g *AttackGraph, n *GraphNode, cp *ChokePoint, 
 				Name:         rb.Name,
 				ActionType:   "DELETE_BINDING",
 				Impact:       impact,
-				KubectlCmd:   fmt.Sprintf("kubectl -n %s delete rolebinding %s", rb.Namespace, rb.Name),
+				KubectlCmd:   fmt.Sprintf("kubectl -n %s delete rolebinding %s", shellSingleQuote(rb.Namespace), shellSingleQuote(rb.Name)),
 				DeleteTarget: true,
 				SafetyNotes:  fmt.Sprintf("Deletes RoleBinding %s/%s (RoleRef %s/%s). Ensure dependent workloads are migrated to a least-privilege Role first.", rb.Namespace, rb.Name, rb.RoleRef.Kind, rb.RoleRef.Name),
 			}
@@ -144,11 +163,21 @@ func synthesizeBindingRemediation(g *AttackGraph, n *GraphNode, cp *ChokePoint, 
 					Name:          crb.Name,
 					ActionType:    "REMOVE_SUBJECT",
 					Impact:        impact,
-					KubectlCmd:    fmt.Sprintf("kubectl patch clusterrolebinding %s --type=merge -p '%s'", crb.Name, string(patchBytes)),
+					KubectlCmd:    fmt.Sprintf("kubectl patch clusterrolebinding %s --type=merge -p %s", shellSingleQuote(crb.Name), shellSingleQuote(string(patchBytes))),
 					SuggestedYAML: string(yBytes),
 					PatchType:     types.MergePatchType,
 					NativePatch:   patchBytes,
 					SafetyNotes:   fmt.Sprintf("Removes subject(s) [%s] from ClusterRoleBinding/%s while preserving %d subject(s).", strings.Join(removed, ", "), crb.Name, len(kept)),
+				}
+			}
+			if len(removed) == 0 {
+				return &RemediationPlan{
+					TargetKind:  k8s.KindClusterRoleBindings,
+					Name:        crb.Name,
+					ActionType:  "REVIEW_BINDING",
+					Impact:      impact,
+					KubectlCmd:  fmt.Sprintf("kubectl get clusterrolebinding %s -o yaml", shellSingleQuote(crb.Name)),
+					SafetyNotes: fmt.Sprintf("No individual offending subject matched automatically in ClusterRoleBinding/%s; review subjects manually before modifying.", crb.Name),
 				}
 			}
 			return &RemediationPlan{
@@ -156,7 +185,7 @@ func synthesizeBindingRemediation(g *AttackGraph, n *GraphNode, cp *ChokePoint, 
 				Name:         crb.Name,
 				ActionType:   "DELETE_BINDING",
 				Impact:       impact,
-				KubectlCmd:   fmt.Sprintf("kubectl delete clusterrolebinding %s", crb.Name),
+				KubectlCmd:   fmt.Sprintf("kubectl delete clusterrolebinding %s", shellSingleQuote(crb.Name)),
 				DeleteTarget: true,
 				SafetyNotes:  fmt.Sprintf("Deletes ClusterRoleBinding/%s granting ClusterRole/%s cluster-wide. Verify no critical controller relies on it.", crb.Name, crb.RoleRef.Name),
 			}
@@ -164,36 +193,93 @@ func synthesizeBindingRemediation(g *AttackGraph, n *GraphNode, cp *ChokePoint, 
 	}
 
 	// Fallback if raw object was not found
-	cmd := fmt.Sprintf("kubectl delete clusterrolebinding %s", n.Name)
+	cmd := fmt.Sprintf("kubectl get clusterrolebinding %s -o yaml", shellSingleQuote(n.Name))
 	if n.ResourceKind == k8s.KindRoleBindings {
-		cmd = fmt.Sprintf("kubectl -n %s delete rolebinding %s", n.Namespace, n.Name)
+		cmd = fmt.Sprintf("kubectl -n %s get rolebinding %s -o yaml", shellSingleQuote(n.Namespace), shellSingleQuote(n.Name))
 	}
 	return &RemediationPlan{
-		TargetKind:   n.ResourceKind,
-		Namespace:    n.Namespace,
-		Name:         n.Name,
-		ActionType:   "DELETE_BINDING",
-		Impact:       impact,
-		KubectlCmd:   cmd,
-		DeleteTarget: true,
-		SafetyNotes:  "Review bound subjects before deleting binding.",
+		TargetKind:  n.ResourceKind,
+		Namespace:   n.Namespace,
+		Name:        n.Name,
+		ActionType:  "REVIEW_BINDING",
+		Impact:      impact,
+		KubectlCmd:  cmd,
+		SafetyNotes: "Raw binding object was not present in snapshot; inspect and modify binding manually.",
 	}
 }
 
+func matchingAggregationLabels(g *AttackGraph, cr *rbacv1.ClusterRole) []string {
+	if g == nil || g.Index == nil || cr == nil || len(cr.Labels) == 0 {
+		return nil
+	}
+	ls := labels.Set(cr.Labels)
+	matchedKeys := make(map[string]bool)
+	for _, exp := range g.Index.ExpandedCRs {
+		if exp == nil || exp.ClusterRole.Name == cr.Name || exp.ClusterRole.AggregationRule == nil {
+			continue
+		}
+		for _, selSpec := range exp.ClusterRole.AggregationRule.ClusterRoleSelectors {
+			sel, err := metav1.LabelSelectorAsSelector(&selSpec)
+			if err != nil || !sel.Matches(ls) {
+				continue
+			}
+			for k := range selSpec.MatchLabels {
+				if _, exists := cr.Labels[k]; exists {
+					matchedKeys[k] = true
+				}
+			}
+			for _, expr := range selSpec.MatchExpressions {
+				if _, exists := cr.Labels[expr.Key]; exists {
+					matchedKeys[expr.Key] = true
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(matchedKeys))
+	for k := range matchedKeys {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func countRoleBindingConsumers(g *AttackGraph, kind k8s.ResourceKind, ns, name string) int {
+	if g == nil || g.Index == nil || g.Index.Input == nil {
+		return 0
+	}
+	count := 0
+	if kind == k8s.KindRoles {
+		for _, rb := range g.Index.Input.RoleBindings {
+			if rb.Namespace == ns && rb.RoleRef.Kind == "Role" && rb.RoleRef.Name == name {
+				count++
+			}
+		}
+	} else if kind == k8s.KindClusterRoles {
+		for _, rb := range g.Index.Input.RoleBindings {
+			if rb.RoleRef.Kind == "ClusterRole" && rb.RoleRef.Name == name {
+				count++
+			}
+		}
+		for _, crb := range g.Index.Input.ClusterRoleBindings {
+			if crb.RoleRef.Kind == "ClusterRole" && crb.RoleRef.Name == name {
+				count++
+			}
+		}
+	}
+	return count
+}
+
 func synthesizeRoleRemediation(g *AttackGraph, n *GraphNode, impact string) *RemediationPlan {
-	// Case 1: Aggregated child ClusterRole -> remove the aggregation label cleanly!
+	// Case 1: Aggregated child ClusterRole -> remove ONLY the exact labels matched by parent AggregationRule selectors!
 	if n.Metadata != nil && n.Metadata["aggregatesInto"] != nil && g.Index != nil {
 		if exp, ok := g.Index.ExpandedCRs[n.Name]; ok {
 			cr := exp.ClusterRole
-			labelPatches := map[string]any{}
-			var removedLabels []string
-			for k := range cr.Labels {
-				if strings.Contains(strings.ToLower(k), "aggregate") {
+			removedLabels := matchingAggregationLabels(g, &cr)
+			if len(removedLabels) > 0 {
+				labelPatches := make(map[string]any, len(removedLabels))
+				for _, k := range removedLabels {
 					labelPatches[k] = nil
-					removedLabels = append(removedLabels, k)
 				}
-			}
-			if len(labelPatches) > 0 {
 				patchBytes, _ := json.Marshal(map[string]any{
 					"metadata": map[string]any{"labels": labelPatches},
 				})
@@ -202,25 +288,43 @@ func synthesizeRoleRemediation(g *AttackGraph, n *GraphNode, impact string) *Rem
 					Name:        cr.Name,
 					ActionType:  "REMOVE_AGGREGATION_LABEL",
 					Impact:      impact,
-					KubectlCmd:  fmt.Sprintf("kubectl patch clusterrole %s --type=merge -p '%s'", cr.Name, string(patchBytes)),
+					KubectlCmd:  fmt.Sprintf("kubectl patch clusterrole %s --type=merge -p %s", shellSingleQuote(cr.Name), shellSingleQuote(string(patchBytes))),
 					PatchType:   types.MergePatchType,
 					NativePatch: patchBytes,
-					SafetyNotes: fmt.Sprintf("Removes aggregation label(s) [%s] from ClusterRole/%s so its risky rules stop injecting into parent aggregated ClusterRoles.", strings.Join(removedLabels, ", "), cr.Name),
+					SafetyNotes: fmt.Sprintf("Removes aggregation selector label(s) [%s] from ClusterRole/%s so its risky rules stop injecting into parent aggregated ClusterRoles.", strings.Join(removedLabels, ", "), cr.Name),
 				}
 			}
 		}
 	}
 
 	// Case 2: Tighten Role / ClusterRole by stripping dangerous rules (RBAC-001..RBAC-014)
+	// Safety invariant: NEVER emit a live in-place NativePatch that wipes rules to empty []
+	// or mutates a shared / controller-managed aggregated Role in-place. Emit a new split
+	// Role YAML (<name>-least-priv) for GitOps migration when live in-place mutation is unsafe.
 	if n.ResourceKind == k8s.KindRoles && g.Index != nil {
 		if r, ok := g.Index.Roles[n.Namespace+"/"+n.Name]; ok {
 			safeRules, stripped := StripHighRiskRules(r.Rules, false)
+			consumers := countRoleBindingConsumers(g, k8s.KindRoles, r.Namespace, r.Name)
 			rCopy := r.DeepCopy()
 			rCopy.ManagedFields = nil
 			rCopy.ResourceVersion = ""
 			rCopy.UID = ""
 			rCopy.Rules = safeRules
 			rCopy.TypeMeta = metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "Role"}
+			if len(safeRules) == 0 || consumers > 1 {
+				rCopy.Name = r.Name + "-least-priv"
+				yBytes, _ := yaml.Marshal(rCopy)
+				return &RemediationPlan{
+					TargetKind:    k8s.KindRoles,
+					Namespace:     r.Namespace,
+					Name:          r.Name,
+					ActionType:    "SPLIT_ROLE_LEAST_PRIV",
+					Impact:        impact,
+					KubectlCmd:    fmt.Sprintf("k666s rbac gen --tighten %s", shellSingleQuote("Role/"+r.Namespace+"/"+r.Name)),
+					SuggestedYAML: string(yBytes),
+					SafetyNotes:   fmt.Sprintf("In-place patch skipped for safety (%d safe rule(s) remaining, %d binding consumer(s)). Apply the generated %s YAML and rebind workloads incrementally.", len(safeRules), consumers, rCopy.Name),
+				}
+			}
 			yBytes, _ := yaml.Marshal(rCopy)
 			patchBytes, _ := json.Marshal(map[string]any{"rules": safeRules})
 			return &RemediationPlan{
@@ -229,11 +333,11 @@ func synthesizeRoleRemediation(g *AttackGraph, n *GraphNode, impact string) *Rem
 				Name:          r.Name,
 				ActionType:    "SPLIT_ROLE_LEAST_PRIV",
 				Impact:        impact,
-				KubectlCmd:    fmt.Sprintf("kubectl -n %s patch role %s --type=merge -p '%s'", r.Namespace, r.Name, string(patchBytes)),
+				KubectlCmd:    fmt.Sprintf("kubectl -n %s patch role %s --type=merge -p %s", shellSingleQuote(r.Namespace), shellSingleQuote(r.Name), shellSingleQuote(string(patchBytes))),
 				SuggestedYAML: string(yBytes),
 				PatchType:     types.MergePatchType,
 				NativePatch:   patchBytes,
-				SafetyNotes:   fmt.Sprintf("Stripped %d high-risk rule(s) from Role %s/%s (kept %d safe rule(s)). Validate with Dry-Run before applying.", stripped, r.Namespace, r.Name, len(safeRules)),
+				SafetyNotes:   fmt.Sprintf("Stripped %d high-risk rule(s) from dedicated Role %s/%s (kept %d safe rule(s)). Validate with Dry-Run before applying.", stripped, r.Namespace, r.Name, len(safeRules)),
 			}
 		}
 	}
@@ -242,12 +346,31 @@ func synthesizeRoleRemediation(g *AttackGraph, n *GraphNode, impact string) *Rem
 		if exp, ok := g.Index.ExpandedCRs[n.Name]; ok {
 			cr := exp.ClusterRole
 			safeRules, stripped := StripHighRiskRules(cr.Rules, true)
+			consumers := countRoleBindingConsumers(g, k8s.KindClusterRoles, "", cr.Name)
 			crCopy := cr.DeepCopy()
 			crCopy.ManagedFields = nil
 			crCopy.ResourceVersion = ""
 			crCopy.UID = ""
+			crCopy.AggregationRule = nil
 			crCopy.Rules = safeRules
 			crCopy.TypeMeta = metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRole"}
+			if cr.AggregationRule != nil || len(safeRules) == 0 || consumers > 1 {
+				crCopy.Name = cr.Name + "-least-priv"
+				yBytes, _ := yaml.Marshal(crCopy)
+				reason := fmt.Sprintf("%d safe rule(s) remaining, %d binding consumer(s)", len(safeRules), consumers)
+				if cr.AggregationRule != nil {
+					reason = "controller-managed aggregated ClusterRole (direct rules patches are overwritten by kube-controller-manager)"
+				}
+				return &RemediationPlan{
+					TargetKind:    k8s.KindClusterRoles,
+					Name:          cr.Name,
+					ActionType:    "SPLIT_ROLE_LEAST_PRIV",
+					Impact:        impact,
+					KubectlCmd:    fmt.Sprintf("k666s rbac gen --tighten %s", shellSingleQuote("ClusterRole/"+cr.Name)),
+					SuggestedYAML: string(yBytes),
+					SafetyNotes:   fmt.Sprintf("In-place patch skipped for safety (%s). Apply generated %s YAML or remove contributing aggregation labels.", reason, crCopy.Name),
+				}
+			}
 			yBytes, _ := yaml.Marshal(crCopy)
 			patchBytes, _ := json.Marshal(map[string]any{"rules": safeRules})
 			return &RemediationPlan{
@@ -255,11 +378,11 @@ func synthesizeRoleRemediation(g *AttackGraph, n *GraphNode, impact string) *Rem
 				Name:          cr.Name,
 				ActionType:    "SPLIT_ROLE_LEAST_PRIV",
 				Impact:        impact,
-				KubectlCmd:    fmt.Sprintf("kubectl patch clusterrole %s --type=merge -p '%s'", cr.Name, string(patchBytes)),
+				KubectlCmd:    fmt.Sprintf("kubectl patch clusterrole %s --type=merge -p %s", shellSingleQuote(cr.Name), shellSingleQuote(string(patchBytes))),
 				SuggestedYAML: string(yBytes),
 				PatchType:     types.MergePatchType,
 				NativePatch:   patchBytes,
-				SafetyNotes:   fmt.Sprintf("Stripped %d high-risk rule(s) from ClusterRole/%s (kept %d safe rule(s)). Review consumers before applying.", stripped, cr.Name, len(safeRules)),
+				SafetyNotes:   fmt.Sprintf("Stripped %d high-risk rule(s) from dedicated ClusterRole/%s (kept %d safe rule(s)). Validate with Dry-Run before applying.", stripped, cr.Name, len(safeRules)),
 			}
 		}
 	}
@@ -270,7 +393,7 @@ func synthesizeRoleRemediation(g *AttackGraph, n *GraphNode, impact string) *Rem
 		Name:        n.Name,
 		ActionType:  "SPLIT_ROLE_LEAST_PRIV",
 		Impact:      impact,
-		KubectlCmd:  fmt.Sprintf("k666s rbac gen --tighten %s/%s", n.ResourceKind, n.Name),
+		KubectlCmd:  fmt.Sprintf("k666s rbac gen --tighten %s", shellSingleQuote(string(n.ResourceKind)+"/"+n.Name)),
 		SafetyNotes: "Review and scope down dangerous verbs/resources.",
 	}
 }
@@ -283,7 +406,7 @@ func synthesizeSARemediation(n *GraphNode, impact string) *RemediationPlan {
 		Name:          n.Name,
 		ActionType:    "PATCH_AUTOMOUNT_FALSE",
 		Impact:        impact,
-		KubectlCmd:    fmt.Sprintf("kubectl -n %s patch serviceaccount %s --type=merge -p '%s'", n.Namespace, n.Name, string(patchBytes)),
+		KubectlCmd:    fmt.Sprintf("kubectl -n %s patch serviceaccount %s --type=merge -p %s", shellSingleQuote(n.Namespace), shellSingleQuote(n.Name), shellSingleQuote(string(patchBytes))),
 		SuggestedYAML: fmt.Sprintf("apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: %s\n  namespace: %s\nautomountServiceAccountToken: false\n", n.Name, n.Namespace),
 		PatchType:     types.MergePatchType,
 		NativePatch:   patchBytes,
@@ -305,7 +428,7 @@ func synthesizeWorkloadRemediation(n *GraphNode, impact string) *RemediationPlan
 			Name:        n.Name,
 			ActionType:  "HARDEN_POD_SECURITY",
 			Impact:      impact,
-			KubectlCmd:  fmt.Sprintf("kubectl label namespace %s pod-security.kubernetes.io/enforce=restricted --overwrite", n.Namespace),
+			KubectlCmd:  fmt.Sprintf("kubectl label namespace %s pod-security.kubernetes.io/enforce=restricted --overwrite", shellSingleQuote(n.Namespace)),
 			SafetyNotes: fmt.Sprintf("Remove privileged, hostPID, dangerous capabilities, and sensitive hostPath mounts from %s %s/%s and enforce PodSecurity Admission Restricted on namespace %s.", n.ResourceKind.DisplayName(), n.Namespace, n.Name, n.Namespace),
 		}
 	}
@@ -319,7 +442,7 @@ func synthesizeWorkloadRemediation(n *GraphNode, impact string) *RemediationPlan
 			Name:        n.Name,
 			ActionType:  "PATCH_AUTOMOUNT_FALSE",
 			Impact:      impact,
-			KubectlCmd:  fmt.Sprintf("kubectl -n %s patch serviceaccount default --type=merge -p '{\"automountServiceAccountToken\":false}'", n.Namespace),
+			KubectlCmd:  fmt.Sprintf("kubectl -n %s patch serviceaccount default --type=merge -p %s", shellSingleQuote(n.Namespace), shellSingleQuote(`{"automountServiceAccountToken":false}`)),
 			SafetyNotes: fmt.Sprintf("Standalone Pod %s/%s spec.automountServiceAccountToken is immutable; recreate Pod with automountServiceAccountToken: false and a dedicated minimal SA.", n.Namespace, n.Name),
 		}
 	}
@@ -329,7 +452,7 @@ func synthesizeWorkloadRemediation(n *GraphNode, impact string) *RemediationPlan
 		Name:        n.Name,
 		ActionType:  "PATCH_AUTOMOUNT_FALSE",
 		Impact:      impact,
-		KubectlCmd:  fmt.Sprintf("kubectl -n %s patch %s %s --type=merge -p '%s'", n.Namespace, resType, n.Name, string(patchBytes)),
+		KubectlCmd:  fmt.Sprintf("kubectl -n %s patch %s %s --type=merge -p %s", shellSingleQuote(n.Namespace), shellSingleQuote(resType), shellSingleQuote(n.Name), shellSingleQuote(string(patchBytes))),
 		PatchType:   types.MergePatchType,
 		NativePatch: patchBytes,
 		SafetyNotes: fmt.Sprintf("Sets spec.template.spec.automountServiceAccountToken=false on %s %s/%s (triggers rolling restart). Confirm application does not talk to kube-apiserver.", n.ResourceKind.DisplayName(), n.Namespace, n.Name),

@@ -27,15 +27,59 @@ func (g *AttackGraph) wireEscalationPrimitives(
 		}
 	}
 
-	// Precompute legacy SA token Secrets from optional --inspect-secret-meta
-	legacyTokenSAsByNS := make(map[string][]string)
+	// Precompute legacy SA token Secrets from optional --inspect-secret-meta (keeping SecretName for RBAC-009 resourceNames checks)
+	type legacyTokenEntry struct {
+		saID       string
+		secretName string
+	}
+	legacyTokenSAsByNS := make(map[string][]legacyTokenEntry)
+	seenLegacy := make(map[string]bool)
 	for _, sm := range in.SecretMeta {
 		if sm.ServiceAccountName != "" {
 			saID := fmt.Sprintf("sa:%s/%s", sm.Namespace, sm.ServiceAccountName)
-			if g.Nodes[saID] != nil {
-				legacyTokenSAsByNS[sm.Namespace] = appendUniqueStr(legacyTokenSAsByNS[sm.Namespace], saID)
+			k := sm.Namespace + "|" + saID + "|" + sm.Name
+			if g.Nodes[saID] != nil && !seenLegacy[k] {
+				seenLegacy[k] = true
+				legacyTokenSAsByNS[sm.Namespace] = append(legacyTokenSAsByNS[sm.Namespace], legacyTokenEntry{
+					saID:       saID,
+					secretName: sm.Name,
+				})
 			}
 		}
+	}
+	// Flatten helper passed to addSecretReadBranches
+	matchLegacyTokens := func(scopeNS string, restrictedNames []string) []struct {
+		ns   string
+		saID string
+	} {
+		var res []struct {
+			ns   string
+			saID string
+		}
+		seen := make(map[string]bool)
+		collect := func(ns string) {
+			for _, e := range legacyTokenSAsByNS[ns] {
+				if len(restrictedNames) > 0 && !sliceHasStr(restrictedNames, e.secretName) {
+					continue
+				}
+				key := ns + "|" + e.saID
+				if !seen[key] {
+					seen[key] = true
+					res = append(res, struct {
+						ns   string
+						saID string
+					}{ns: ns, saID: e.saID})
+				}
+			}
+		}
+		if scopeNS == "*" {
+			for ns := range legacyTokenSAsByNS {
+				collect(ns)
+			}
+		} else {
+			collect(scopeNS)
+		}
+		return res
 	}
 
 	// Precompute which SAs are "interesting targets" (have bindings, cloud IAM, or high privilege)
@@ -207,13 +251,13 @@ func (g *AttackGraph) wireEscalationPrimitives(
 			}
 		}
 
-		if fullCSR {
+		if clusterScoped && fullCSR {
 			g.addEdge(&GraphEdge{
 				From:     inst.nodeID,
 				To:       SinkClusterAdmin,
 				Kind:     EdgeCSRApprove,
 				RuleID:   "RBAC-011",
-				ScopeNS:  inst.scopeNS,
+				ScopeNS:  "*",
 				Weight:   2,
 				Severity: SeverityCritical,
 				MITRE:    "T1649 Steal or Forge Authentication Certificates",
@@ -275,104 +319,183 @@ func (g *AttackGraph) wireEscalationPrimitives(
 								Evidence: ev + " -> serviceaccounts/token in ns " + inst.scopeNS,
 							})
 						}
-						g.addSecretReadBranches(inst, ev, nil, legacyTokenSAsByNS)
+						g.addSecretReadBranches(inst, ev, nil, matchLegacyTokens(inst.scopeNS, nil))
 					}
 
 				case "RBAC-002": // Impersonation
-					if len(h.RestrictedNames) == 0 || sliceHasStr(h.RestrictedNames, "system:masters") {
+					impGroups := RuleMatches(r, RuleQuery{Verb: "impersonate", APIGroup: "", Resource: "groups"})
+					impUsers := RuleMatches(r, RuleQuery{Verb: "impersonate", APIGroup: "", Resource: "users"})
+					impSAs := RuleMatches(r, RuleQuery{Verb: "impersonate", APIGroup: "", Resource: "serviceaccounts"})
+
+					// Cluster-scoped impersonation of system:masters group or unrestricted users/groups reaches cluster-admin.
+					if clusterScoped && ((impGroups.Matched && (len(impGroups.RestrictedNames) == 0 || sliceHasStr(impGroups.RestrictedNames, "system:masters"))) ||
+						(impUsers.Matched && (len(impUsers.RestrictedNames) == 0 || sliceHasStr(impUsers.RestrictedNames, "system:admin") || sliceHasStr(impUsers.RestrictedNames, "system:masters")))) {
 						g.addEdge(&GraphEdge{
 							From:     inst.nodeID,
 							To:       SinkClusterAdmin,
 							Kind:     EdgeImpersonate,
 							RuleID:   "RBAC-002",
-							ScopeNS:  inst.scopeNS,
+							ScopeNS:  "*",
 							Weight:   1,
 							Severity: SeverityCritical,
 							MITRE:    h.MITRE,
 							Evidence: ev + " (can impersonate system:masters)",
 						})
 					} else {
-						// Connect only to named target subjects
-						for _, rn := range h.RestrictedNames {
-							for _, candidateID := range []string{
-								"user:" + rn,
-								"group:" + rn,
-								fmt.Sprintf("sa:%s/%s", inst.scopeNS, rn),
-							} {
-								if g.Nodes[candidateID] != nil {
+						// Connect to matching target principals in scope
+						if clusterScoped && impUsers.Matched {
+							for _, rn := range impUsers.RestrictedNames {
+								if id := "user:" + rn; g.Nodes[id] != nil {
 									g.addEdge(&GraphEdge{
 										From:     inst.nodeID,
-										To:       candidateID,
+										To:       id,
 										Kind:     EdgeImpersonate,
 										RuleID:   "RBAC-002",
-										ScopeNS:  inst.scopeNS,
+										ScopeNS:  "*",
 										Weight:   1,
 										Severity: SeverityHigh,
 										MITRE:    h.MITRE,
-										Evidence: fmt.Sprintf("%s (resourceNames=%v)", ev, h.RestrictedNames),
+										Evidence: fmt.Sprintf("%s (impersonate user %s)", ev, rn),
 									})
 								}
 							}
 						}
-					}
-
-				case "RBAC-003": // bind verb
-					if len(h.RestrictedNames) == 0 || sliceHasStr(h.RestrictedNames, "cluster-admin") {
-						g.addEdge(&GraphEdge{
-							From:     inst.nodeID,
-							To:       SinkClusterAdmin,
-							Kind:     EdgeRBACBind,
-							RuleID:   "RBAC-003",
-							ScopeNS:  inst.scopeNS,
-							Weight:   1,
-							Severity: SeverityCritical,
-							MITRE:    h.MITRE,
-							Evidence: ev + " (bypasses K8s RBAC escalation prevention)",
-						})
-					} else {
-						for _, rn := range h.RestrictedNames {
-							targetRoleID := fmt.Sprintf("role:*/ClusterRole/%s", rn)
-							if g.Nodes[targetRoleID] == nil && inst.scopeNS != "*" {
-								targetRoleID = fmt.Sprintf("role:%s/Role/%s", inst.scopeNS, rn)
+						if clusterScoped && impGroups.Matched {
+							for _, rn := range impGroups.RestrictedNames {
+								if id := "group:" + rn; g.Nodes[id] != nil {
+									g.addEdge(&GraphEdge{
+										From:     inst.nodeID,
+										To:       id,
+										Kind:     EdgeImpersonate,
+										RuleID:   "RBAC-002",
+										ScopeNS:  "*",
+										Weight:   1,
+										Severity: SeverityHigh,
+										MITRE:    h.MITRE,
+										Evidence: fmt.Sprintf("%s (impersonate group %s)", ev, rn),
+									})
+								}
 							}
-							if g.Nodes[targetRoleID] != nil {
+						}
+						if impSAs.Matched {
+							for _, saID := range targetSAsInScope(inst.scopeNS, impSAs.RestrictedNames) {
 								g.addEdge(&GraphEdge{
 									From:     inst.nodeID,
-									To:       targetRoleID,
-									Kind:     EdgeRBACBind,
-									RuleID:   "RBAC-003",
+									To:       saID,
+									Kind:     EdgeImpersonate,
+									RuleID:   "RBAC-002",
 									ScopeNS:  inst.scopeNS,
 									Weight:   1,
 									Severity: SeverityHigh,
 									MITRE:    h.MITRE,
-									Evidence: fmt.Sprintf("%s (bind target %s)", ev, rn),
+									Evidence: fmt.Sprintf("%s (impersonate %s)", ev, saID),
 								})
 							}
 						}
 					}
 
-				case "RBAC-004": // escalate verb
-					if clusterScoped {
+				case "RBAC-003": // bind verb
+					bindCR := RuleMatches(r, RuleQuery{Verb: "bind", APIGroup: "rbac.authorization.k8s.io", Resource: "clusterroles"})
+					bindR := RuleMatches(r, RuleQuery{Verb: "bind", APIGroup: "rbac.authorization.k8s.io", Resource: "roles"})
+					if clusterScoped && bindCR.Matched && (len(bindCR.RestrictedNames) == 0 || sliceHasStr(bindCR.RestrictedNames, "cluster-admin")) {
 						g.addEdge(&GraphEdge{
 							From:     inst.nodeID,
 							To:       SinkClusterAdmin,
-							Kind:     EdgeRBACEscalate,
-							RuleID:   "RBAC-004",
+							Kind:     EdgeRBACBind,
+							RuleID:   "RBAC-003",
 							ScopeNS:  "*",
 							Weight:   1,
 							Severity: SeverityCritical,
 							MITRE:    h.MITRE,
-							Evidence: ev + " (can inject */* rules into existing ClusterRoles)",
+							Evidence: ev + " (bypasses K8s RBAC escalation prevention on ClusterRoles)",
 						})
 					} else {
+						if clusterScoped && bindCR.Matched {
+							for _, rn := range bindCR.RestrictedNames {
+								targetRoleID := fmt.Sprintf("role:*/ClusterRole/%s", rn)
+								if g.Nodes[targetRoleID] != nil {
+									g.addEdge(&GraphEdge{
+										From:     inst.nodeID,
+										To:       targetRoleID,
+										Kind:     EdgeRBACBind,
+										RuleID:   "RBAC-003",
+										ScopeNS:  "*",
+										Weight:   1,
+										Severity: SeverityHigh,
+										MITRE:    h.MITRE,
+										Evidence: fmt.Sprintf("%s (bind target ClusterRole/%s)", ev, rn),
+									})
+								}
+							}
+						}
+						if bindR.Matched && !clusterScoped {
+							if len(bindR.RestrictedNames) == 0 {
+								g.addPodCreateBranches(inst, ev+" (bind Role in ns)", psaRestricted, targetSAsInScope(inst.scopeNS, nil))
+								g.addSecretReadBranches(inst, ev+" (bind Role in ns)", nil, matchLegacyTokens(inst.scopeNS, nil))
+							} else {
+								for _, rn := range bindR.RestrictedNames {
+									targetRoleID := fmt.Sprintf("role:%s/Role/%s", inst.scopeNS, rn)
+									if g.Nodes[targetRoleID] != nil {
+										g.addEdge(&GraphEdge{
+											From:     inst.nodeID,
+											To:       targetRoleID,
+											Kind:     EdgeRBACBind,
+											RuleID:   "RBAC-003",
+											ScopeNS:  inst.scopeNS,
+											Weight:   1,
+											Severity: SeverityHigh,
+											MITRE:    h.MITRE,
+											Evidence: fmt.Sprintf("%s (bind target Role/%s)", ev, rn),
+										})
+									}
+								}
+							}
+						}
+					}
+
+				case "RBAC-004": // escalate verb
+					escCR := RuleMatches(r, RuleQuery{Verb: "escalate", APIGroup: "rbac.authorization.k8s.io", Resource: "clusterroles"})
+					if clusterScoped && escCR.Matched {
+						if len(escCR.RestrictedNames) == 0 || sliceHasStr(escCR.RestrictedNames, "cluster-admin") {
+							g.addEdge(&GraphEdge{
+								From:     inst.nodeID,
+								To:       SinkClusterAdmin,
+								Kind:     EdgeRBACEscalate,
+								RuleID:   "RBAC-004",
+								ScopeNS:  "*",
+								Weight:   1,
+								Severity: SeverityCritical,
+								MITRE:    h.MITRE,
+								Evidence: ev + " (can inject */* rules into existing ClusterRoles)",
+							})
+						} else {
+							for _, rn := range escCR.RestrictedNames {
+								targetRoleID := fmt.Sprintf("role:*/ClusterRole/%s", rn)
+								if g.Nodes[targetRoleID] != nil {
+									g.addEdge(&GraphEdge{
+										From:     inst.nodeID,
+										To:       targetRoleID,
+										Kind:     EdgeRBACEscalate,
+										RuleID:   "RBAC-004",
+										ScopeNS:  "*",
+										Weight:   1,
+										Severity: SeverityHigh,
+										MITRE:    h.MITRE,
+										Evidence: fmt.Sprintf("%s (escalate ClusterRole/%s)", ev, rn),
+									})
+								}
+							}
+						}
+					} else if !clusterScoped {
 						g.addPodCreateBranches(inst, ev+" (escalate Role in ns)", psaRestricted, targetSAsInScope(inst.scopeNS, nil))
-						g.addSecretReadBranches(inst, ev+" (escalate Role in ns)", nil, legacyTokenSAsByNS)
+						g.addSecretReadBranches(inst, ev+" (escalate Role in ns)", nil, matchLegacyTokens(inst.scopeNS, nil))
 					}
 
 				case "RBAC-005": // Binding mutation
-					if clusterScoped && RuleMatches(r, RuleQuery{Verb: "create", APIGroup: "rbac.authorization.k8s.io", Resource: "clusterrolebindings"}).Matched ||
+					canMutateCRB := RuleMatches(r, RuleQuery{Verb: "create", APIGroup: "rbac.authorization.k8s.io", Resource: "clusterrolebindings"}).Matched ||
 						RuleMatches(r, RuleQuery{Verb: "patch", APIGroup: "rbac.authorization.k8s.io", Resource: "clusterrolebindings"}).Matched ||
-						RuleMatches(r, RuleQuery{Verb: "update", APIGroup: "rbac.authorization.k8s.io", Resource: "clusterrolebindings"}).Matched {
+						RuleMatches(r, RuleQuery{Verb: "update", APIGroup: "rbac.authorization.k8s.io", Resource: "clusterrolebindings"}).Matched
+					if clusterScoped && canMutateCRB && (len(h.RestrictedNames) == 0 || sliceHasStr(h.RestrictedNames, "cluster-admin")) {
 						w := 3
 						note := " (requires bind or existing high-priv grant to reach cluster-admin)"
 						if hasBindVerb {
@@ -452,7 +575,7 @@ func (g *AttackGraph) wireEscalationPrimitives(
 					}
 
 				case "RBAC-009": // Secrets read
-					g.addSecretReadBranches(inst, ev, h.RestrictedNames, legacyTokenSAsByNS)
+					g.addSecretReadBranches(inst, ev, h.RestrictedNames, matchLegacyTokens(inst.scopeNS, h.RestrictedNames))
 
 				case "RBAC-010": // serviceaccounts/token minting
 					for _, saID := range targetSAsInScope(inst.scopeNS, h.RestrictedNames) {
@@ -484,8 +607,18 @@ func (g *AttackGraph) wireEscalationPrimitives(
 						})
 					}
 
-				case "RBAC-013": // nodes/proxy & pods/proxy
-					if strings.Contains(h.Evidence, "nodes/proxy") && clusterScoped {
+				case "RBAC-013": // nodes/proxy & pods/proxy (evaluate both independently so ["nodes/proxy","pods/proxy"] or "*/proxy" wires all applicable edges)
+					hasNodesProxy := false
+					hasPodsProxy := false
+					for _, verb := range []string{"create", "get", "update", "patch"} {
+						if !hasNodesProxy && RuleMatches(r, RuleQuery{Verb: verb, APIGroup: "", Resource: "nodes", Subresource: "proxy"}).Matched {
+							hasNodesProxy = true
+						}
+						if !hasPodsProxy && RuleMatches(r, RuleQuery{Verb: verb, APIGroup: "", Resource: "pods", Subresource: "proxy"}).Matched {
+							hasPodsProxy = true
+						}
+					}
+					if hasNodesProxy && clusterScoped {
 						g.addEdge(&GraphEdge{
 							From:     inst.nodeID,
 							To:       SinkNodeEscape,
@@ -513,7 +646,8 @@ func (g *AttackGraph) wireEscalationPrimitives(
 								})
 							}
 						}
-					} else if strings.Contains(h.Evidence, "pods/proxy") {
+					}
+					if hasPodsProxy {
 						for _, w := range targetWorkloadsInScope(inst.scopeNS, h.RestrictedNames) {
 							g.addEdge(&GraphEdge{
 								From:     inst.nodeID,
@@ -590,39 +724,24 @@ func (g *AttackGraph) addPodCreateBranches(inst *scopedRoleInstance, ev string, 
 	})
 }
 
-func (g *AttackGraph) addSecretReadBranches(inst *scopedRoleInstance, ev string, restrictedNames []string, legacyTokenSAsByNS map[string][]string) {
-	// If --inspect-secret-meta revealed legacy kubernetes.io/service-account-token Secrets in scope,
-	// add direct lateral movement edges to those specific SAs!
-	if inst.scopeNS == "*" {
-		for ns, saIDs := range legacyTokenSAsByNS {
-			for _, saID := range saIDs {
-				g.addEdge(&GraphEdge{
-					From:     inst.nodeID,
-					To:       saID,
-					Kind:     EdgeSecretRead,
-					RuleID:   "RBAC-009",
-					ScopeNS:  ns,
-					Weight:   1,
-					Severity: SeverityCritical,
-					MITRE:    "T1552.007 Container API Secrets",
-					Evidence: fmt.Sprintf("%s -> read legacy SA token Secret for %s", ev, saID),
-				})
-			}
-		}
-	} else {
-		for _, saID := range legacyTokenSAsByNS[inst.scopeNS] {
-			g.addEdge(&GraphEdge{
-				From:     inst.nodeID,
-				To:       saID,
-				Kind:     EdgeSecretRead,
-				RuleID:   "RBAC-009",
-				ScopeNS:  inst.scopeNS,
-				Weight:   1,
-				Severity: SeverityCritical,
-				MITRE:    "T1552.007 Container API Secrets",
-				Evidence: fmt.Sprintf("%s -> read legacy SA token Secret for %s", ev, saID),
-			})
-		}
+func (g *AttackGraph) addSecretReadBranches(inst *scopedRoleInstance, ev string, restrictedNames []string, matchedLegacy []struct {
+	ns   string
+	saID string
+}) {
+	// If --inspect-secret-meta revealed legacy kubernetes.io/service-account-token Secrets matching
+	// scope and resourceNames, add direct lateral movement edges to those specific SAs.
+	for _, entry := range matchedLegacy {
+		g.addEdge(&GraphEdge{
+			From:     inst.nodeID,
+			To:       entry.saID,
+			Kind:     EdgeSecretRead,
+			RuleID:   "RBAC-009",
+			ScopeNS:  entry.ns,
+			Weight:   1,
+			Severity: SeverityCritical,
+			MITRE:    "T1552.007 Container API Secrets",
+			Evidence: fmt.Sprintf("%s -> read legacy SA token Secret for %s", ev, entry.saID),
+		})
 	}
 
 	// Static RBAC inference to sink:credential-theft (default path without requiring Secrets API listing)

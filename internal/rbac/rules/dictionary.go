@@ -10,7 +10,8 @@ import (
 type Severity int
 
 const (
-	SeverityCritical Severity = iota
+	SeverityUnset Severity = iota
+	SeverityCritical
 	SeverityHigh
 	SeverityMedium
 	SeverityLow
@@ -395,7 +396,12 @@ func ClassifyPolicyRule(rule rbacv1.PolicyRule, clusterScoped bool) []RiskMatch 
 		{"", "replicationcontrollers", 30},
 	}
 	for _, wt := range workloadTargets {
-		for _, verb := range []string{"create", "update", "patch"} {
+		verbs := []string{"create", "update", "patch"}
+		if wt.group == "" && wt.res == "pods" {
+			// Pod.Spec (serviceAccountName, securityContext, volumes) is immutable on update/patch.
+			verbs = []string{"create"}
+		}
+		for _, verb := range verbs {
 			if m := RuleMatches(rule, RuleQuery{Verb: verb, APIGroup: wt.group, Resource: wt.res}); m.Matched {
 				grpLabel := wt.group
 				if grpLabel == "" {
@@ -480,7 +486,8 @@ func ClassifyPolicyRule(rule rbacv1.PolicyRule, clusterScoped bool) []RiskMatch 
 		}
 	}
 
-	// RBAC-013: nodes/proxy & pods/proxy
+	// RBAC-013: nodes/proxy & pods/proxy (skip cluster-scoped nodes/proxy when evaluating namespaced bindings
+	// so wildcard "*/proxy" rules still match pods/proxy instead of breaking early on nodes/proxy).
 	for _, target := range []struct {
 		res string
 		sev Severity
@@ -489,6 +496,9 @@ func ClassifyPolicyRule(rule rbacv1.PolicyRule, clusterScoped bool) []RiskMatch 
 		{"nodes", SeverityCritical, 1},
 		{"pods", SeverityHigh, 2},
 	} {
+		if target.res == "nodes" && !clusterScoped {
+			continue
+		}
 		for _, verb := range []string{"create", "get", "update", "patch"} {
 			if m := RuleMatches(rule, RuleQuery{Verb: verb, APIGroup: "", Resource: target.res, Subresource: "proxy"}); m.Matched {
 				sev := target.sev
