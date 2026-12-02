@@ -13,17 +13,20 @@ import (
 
 // RunOptions configures a single diagnostic Engine run.
 type RunOptions struct {
-	Cluster        string
-	Profile        Profile
-	Pillars        []Pillar
-	IncludeRules   []string
-	ExcludeRules   []string
-	RuleOverrides  map[string]RuleOverride
-	Thresholds     Thresholds
-	PillarWeights  map[Pillar]int
-	MinSeverity    Severity
-	HasMinSeverity bool
-	ShowSuppressed bool
+	Cluster         string
+	Profile         Profile
+	Pillars         []Pillar
+	IncludeRules    []string
+	ExcludeRules    []string
+	RuleOverrides   map[string]RuleOverride
+	Thresholds      Thresholds
+	PillarWeights   map[Pillar]int
+	MinSeverity     Severity
+	HasMinSeverity  bool
+	ShowSuppressed  bool
+	Config          *DiagConfig
+	SessionExcludes []ExcludeRule
+	Now             time.Time
 }
 
 // Option mutates RunOptions when constructing or invoking an Engine.
@@ -94,6 +97,18 @@ func WithShowSuppressed(show bool) Option {
 	return func(o *RunOptions) { o.ShowSuppressed = show }
 }
 
+func WithConfig(cfg *DiagConfig) Option {
+	return func(o *RunOptions) { o.Config = cfg }
+}
+
+func WithSessionExcludes(excludes []ExcludeRule) Option {
+	return func(o *RunOptions) { o.SessionExcludes = append([]ExcludeRule(nil), excludes...) }
+}
+
+func WithNow(now time.Time) Option {
+	return func(o *RunOptions) { o.Now = now }
+}
+
 // DefaultRegistry returns a Registry pre-populated with all built-in k666s Analyzers.
 func DefaultRegistry() *Registry {
 	reg := NewRegistry()
@@ -104,7 +119,10 @@ func DefaultRegistry() *Registry {
 	reg.Register(&autoscaleAnalyzer{})
 	reg.Register(&disruptionAnalyzer{})
 	reg.Register(&webhookAnalyzer{})
+	reg.Register(&efficiencyAnalyzer{})
+	reg.Register(&quotaAnalyzer{})
 	reg.Register(&networkAnalyzer{})
+	reg.Register(&securityAnalyzer{})
 	reg.Register(&rbacAnalyzer{})
 	return reg
 }
@@ -330,8 +348,19 @@ func (e *Engine) RunDiag(ctx context.Context, ds *k8s.DiagSnapshot, opts ...Opti
 		}
 	}
 
-	// Cross-resource correlation & grouping
-	correlated, groups := correlateFindings(allFindings, idx)
+	// Apply Spinach YAML exclusions, session mutes, and resource annotation exemptions.
+	now := ro.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	suppressor := NewSuppressor(ro.Config, ro.SessionExcludes, now)
+	activeFindings, suppressedFindings, suppWarnings := suppressor.Filter(allFindings)
+	if len(suppWarnings) > 0 {
+		rep.Warnings = append(rep.Warnings, suppWarnings...)
+	}
+
+	// Cross-resource correlation & grouping on active unsuppressed findings.
+	correlated, groups := correlateFindings(activeFindings, idx)
 
 	// Apply optional MinSeverity filter
 	var filtered []Finding
@@ -343,6 +372,7 @@ func (e *Engine) RunDiag(ctx context.Context, ds *k8s.DiagSnapshot, opts ...Opti
 	}
 
 	sortFindings(filtered)
+	sortFindings(suppressedFindings)
 
 	for _, f := range filtered {
 		switch f.Severity {
@@ -356,6 +386,8 @@ func (e *Engine) RunDiag(ctx context.Context, ds *k8s.DiagSnapshot, opts ...Opti
 	}
 
 	rep.Findings = filtered
+	rep.SuppressedFindings = suppressedFindings
+	rep.SuppressedCount = len(suppressedFindings)
 	rep.Correlations = groups
 	rep.Stats = mergeStats(allStats)
 	rep.Scorecard = ComputeScorecard(rep.Findings, rep.SuppressedFindings, rep.Stats, ro.PillarWeights)

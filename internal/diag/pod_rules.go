@@ -88,6 +88,50 @@ var (
 		Remediation:     "Create the referenced ConfigMap/Secret/key or mark the reference optional: true.",
 		RequiredRes:     []ResourceKey{ResPods},
 	}
+	ruleMissingReadinessProbe = RuleMeta{
+		ID:              "K6D-REL-001",
+		Name:            "Missing Container ReadinessProbe",
+		Pillar:          PillarReliability,
+		DefaultSeverity: SeverityWarning,
+		DefaultWeight:   4,
+		MinProfile:      ProfileAudit,
+		Description:     "Detects non-system workload containers without a readinessProbe (risk of sending traffic to unready replicas during rollouts).",
+		Remediation:     "Add an HTTP/TCP/gRPC/exec readinessProbe reflecting true request-serving readiness.",
+		RequiredRes:     nil,
+	}
+	ruleMissingOrIdenticalLiveness = RuleMeta{
+		ID:              "K6D-REL-002",
+		Name:            "Missing LivenessProbe or Identical Liveness/Readiness",
+		Pillar:          PillarReliability,
+		DefaultSeverity: SeverityWarning,
+		DefaultWeight:   3,
+		MinProfile:      ProfileAudit,
+		Description:     "Detects containers missing a livenessProbe, or configuring identical livenessProbe and readinessProbe without startupProbe protection.",
+		Remediation:     "Configure a dedicated livenessProbe (and startupProbe for slow-starting apps) distinct from downstream dependency checks.",
+		RequiredRes:     nil,
+	}
+	ruleProbePortMismatch = RuleMeta{
+		ID:              "K6D-REL-003",
+		Name:            "Probe Target Port Not Declared on Container",
+		Pillar:          PillarReliability,
+		DefaultSeverity: SeverityWarning,
+		DefaultWeight:   5,
+		MinProfile:      ProfileAudit,
+		Description:     "Detects readiness/liveness/startup probes referencing a named port not declared in container ports or conflicting with declared ports.",
+		Remediation:     "Declare the matching containerPort/name in spec.containers[].ports or fix the probe port.",
+		RequiredRes:     nil,
+	}
+	ruleNakedPod = RuleMeta{
+		ID:              "K6D-REL-009",
+		Name:            "Naked Pod Without Controller",
+		Pillar:          PillarReliability,
+		DefaultSeverity: SeverityWarning,
+		DefaultWeight:   4,
+		MinProfile:      ProfileAudit,
+		Description:     "Detects non-system Pods without controller OwnerReferences (excluding static mirror pods and IR probes) that will not self-heal on eviction.",
+		Remediation:     "Manage the workload with a Deployment, StatefulSet, DaemonSet, or Job instead of a standalone Pod.",
+		RequiredRes:     []ResourceKey{ResPods},
+	}
 )
 
 type podAnalyzer struct{}
@@ -110,6 +154,10 @@ func (a *podAnalyzer) Rules() []RuleMeta {
 		rulePodConfigError,
 		rulePodNotReadyOrRestarts,
 		rulePodMissingConfigRef,
+		ruleMissingReadinessProbe,
+		ruleMissingOrIdenticalLiveness,
+		ruleProbePortMismatch,
+		ruleNakedPod,
 	}
 }
 
@@ -128,8 +176,13 @@ func (a *podAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (AnalyzerR
 	enCfg := ac.IsRuleEnabled(rulePodConfigError.ID)
 	enReady := ac.IsRuleEnabled(rulePodNotReadyOrRestarts.ID)
 	enStaticRef := ac.IsRuleEnabled(rulePodMissingConfigRef.ID) && (ac.HasResource(ResConfigMaps) || ac.HasResource(ResSecrets))
+	enReadiness := ac.IsRuleEnabled(ruleMissingReadinessProbe.ID)
+	enLiveness := ac.IsRuleEnabled(ruleMissingOrIdenticalLiveness.ID)
+	enProbePort := ac.IsRuleEnabled(ruleProbePortMismatch.ID)
+	enNaked := ac.IsRuleEnabled(ruleNakedPod.ID)
 
 	activePods := 0
+	nakedEval := 0
 	for i := range pods {
 		p := &pods[i]
 		if p.Status.Phase == corev1.PodSucceeded {
@@ -139,6 +192,22 @@ func (a *podAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (AnalyzerR
 		events := ac.Index.EventsFor("Pod", p.Namespace, p.Name)
 		podFindings := inspectPodRuntime(ac, p, events, enSched, enImg, enOOM, enCrash, enCfg, enReady)
 		out = append(out, podFindings...)
+
+		// K6D-REL-009: Naked Pod detection
+		if enNaked && !k8s.IsSystemNamespace(p.Namespace) && p.Status.Phase != corev1.PodFailed && p.Labels[k8s.LabelIRProbe] != "true" {
+			nakedEval++
+			_, isMirror := p.Annotations["kubernetes.io/config.mirror"]
+			if len(p.OwnerReferences) == 0 && !isMirror {
+				f := ac.NewFinding(ruleNakedPod, SeverityWarning, "Naked Pod", k8s.KindPods, p.Namespace, p.Name)
+				f.Title = "Standalone Pod Without Controller"
+				f.RootCause = fmt.Sprintf("Pod %s/%s has no controller OwnerReferences and will not be recreated if evicted or its node fails", p.Namespace, p.Name)
+				f.Suggestion = "Manage this Pod with a Deployment, StatefulSet, DaemonSet, or Job for automatic recovery"
+				f.TUIHint = "Enter: Pod Details | y: Export YAML"
+				f.Labels = p.Labels
+				f.Annotations = p.Annotations
+				out = append(out, f)
+			}
+		}
 
 		// Static config reference preflight (skip if runtime K6D-AVAIL-007 already fired for this pod)
 		if enStaticRef {
@@ -188,6 +257,74 @@ func (a *podAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (AnalyzerR
 		}
 		if enStaticRef {
 			st.eval(ac, rulePodMissingConfigRef, k8s.KindPods, activePods)
+		}
+	}
+	if enNaked && nakedEval > 0 {
+		st.eval(ac, ruleNakedPod, k8s.KindPods, nakedEval)
+	}
+
+	// Controller-deduplicated Probe baselines (K6D-REL-001, K6D-REL-002, K6D-REL-003)
+	if enReadiness || enLiveness || enProbePort {
+		subjects := collectAuditSubjects(ac, false)
+		for _, sub := range subjects {
+			if sub.Spec == nil {
+				continue
+			}
+			for _, c := range sub.Spec.Containers {
+				if enReadiness {
+					st.eval(ac, ruleMissingReadinessProbe, sub.Kind, 1)
+					if c.ReadinessProbe == nil {
+						f := ac.NewFinding(ruleMissingReadinessProbe, SeverityWarning, "Missing Probe", sub.Kind, sub.Namespace, sub.Name)
+						f.Container = c.Name
+						f.Title = fmt.Sprintf("Missing readinessProbe (%s)", c.Name)
+						f.RootCause = fmt.Sprintf("Container %s in %s %s/%s has no readinessProbe; rolling updates may route traffic before startup finishes", c.Name, sub.Kind.DisplayName(), sub.Namespace, sub.Name)
+						f.Suggestion = "Define a readinessProbe checking application readiness"
+						f.TUIHint = "y: Inspect/Edit YAML"
+						f.Labels = sub.Labels
+						f.Annotations = sub.Annotations
+						out = append(out, f)
+					}
+				}
+				if enLiveness {
+					st.eval(ac, ruleMissingOrIdenticalLiveness, sub.Kind, 1)
+					if c.LivenessProbe == nil {
+						f := ac.NewFinding(ruleMissingOrIdenticalLiveness, SeverityWarning, "Missing Probe", sub.Kind, sub.Namespace, sub.Name)
+						f.Container = c.Name
+						f.Title = fmt.Sprintf("Missing livenessProbe (%s)", c.Name)
+						f.RootCause = fmt.Sprintf("Container %s in %s %s/%s has no livenessProbe; hung/deadlocked processes will not auto-restart", c.Name, sub.Kind.DisplayName(), sub.Namespace, sub.Name)
+						f.Suggestion = "Add a lightweight livenessProbe (and startupProbe if initialization is slow)"
+						f.TUIHint = "y: Inspect/Edit YAML"
+						f.Labels = sub.Labels
+						f.Annotations = sub.Annotations
+						out = append(out, f)
+					} else if c.ReadinessProbe != nil && c.StartupProbe == nil && probesIdentical(c.LivenessProbe, c.ReadinessProbe) {
+						f := ac.NewFinding(ruleMissingOrIdenticalLiveness, SeverityWarning, "Identical Probes", sub.Kind, sub.Namespace, sub.Name)
+						f.Container = c.Name
+						f.Title = fmt.Sprintf("Identical liveness & readinessProbe without startupProbe (%s)", c.Name)
+						f.RootCause = fmt.Sprintf("Container %s uses identical livenessProbe and readinessProbe without startupProbe protection, risking restart loops on slow startup or transient downstream outages", c.Name)
+						f.Suggestion = "Separate livenessProbe from external dependency checks or add a startupProbe"
+						f.TUIHint = "y: Inspect Probe Config"
+						f.Labels = sub.Labels
+						f.Annotations = sub.Annotations
+						out = append(out, f)
+					}
+				}
+				if enProbePort {
+					st.eval(ac, ruleProbePortMismatch, sub.Kind, 1)
+					if badPorts := checkContainerProbePorts(&c); len(badPorts) > 0 {
+						f := ac.NewFinding(ruleProbePortMismatch, SeverityWarning, "Probe PortMismatch", sub.Kind, sub.Namespace, sub.Name)
+						f.Container = c.Name
+						f.Title = fmt.Sprintf("Probe Port Mismatch (%s)", c.Name)
+						f.RootCause = fmt.Sprintf("Container %s has probe port configuration errors: %s", c.Name, strings.Join(badPorts, "; "))
+						f.Suggestion = "Ensure named probe ports exist in container.ports and numeric probe ports match declared containerPorts"
+						f.TUIHint = "y: Inspect Ports & Probes"
+						f.Labels = sub.Labels
+						f.Annotations = sub.Annotations
+						f.Evidence = badPorts
+						out = append(out, f)
+					}
+				}
+			}
 		}
 	}
 
@@ -667,4 +804,73 @@ func containerMemoryLimit(p *corev1.Pod, name string) string {
 
 func isImagePullReason(reason string) bool {
 	return reason == "ImagePullBackOff" || reason == "ErrImagePull" || reason == "InvalidImageName"
+}
+
+func probesIdentical(a, b *corev1.Probe) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.HTTPGet != nil && b.HTTPGet != nil {
+		return a.HTTPGet.Path == b.HTTPGet.Path &&
+			a.HTTPGet.Port.String() == b.HTTPGet.Port.String() &&
+			a.HTTPGet.Scheme == b.HTTPGet.Scheme
+	}
+	if a.TCPSocket != nil && b.TCPSocket != nil {
+		return a.TCPSocket.Port.String() == b.TCPSocket.Port.String()
+	}
+	if a.Exec != nil && b.Exec != nil {
+		return strings.Join(a.Exec.Command, "\x00") == strings.Join(b.Exec.Command, "\x00")
+	}
+	if a.GRPC != nil && b.GRPC != nil {
+		sA, sB := "", ""
+		if a.GRPC.Service != nil {
+			sA = *a.GRPC.Service
+		}
+		if b.GRPC.Service != nil {
+			sB = *b.GRPC.Service
+		}
+		return a.GRPC.Port == b.GRPC.Port && sA == sB
+	}
+	return false
+}
+
+func checkContainerProbePorts(c *corev1.Container) []string {
+	named := make(map[string]bool, len(c.Ports))
+	nums := make(map[int32]bool, len(c.Ports))
+	for _, p := range c.Ports {
+		if p.Name != "" {
+			named[p.Name] = true
+		}
+		if p.ContainerPort > 0 {
+			nums[p.ContainerPort] = true
+		}
+	}
+	var issues []string
+	check := func(label string, probe *corev1.Probe) {
+		if probe == nil {
+			return
+		}
+		checkIntStr := func(portVal string, intVal int32, isStr bool) {
+			if isStr && portVal != "" {
+				if !named[portVal] {
+					issues = append(issues, fmt.Sprintf("%s references undefined named port %q", label, portVal))
+				}
+			} else if !isStr && intVal > 0 && len(nums) > 0 && !nums[intVal] {
+				issues = append(issues, fmt.Sprintf("%s targets port %d which is not in container.ports", label, intVal))
+			}
+		}
+		if probe.HTTPGet != nil {
+			checkIntStr(probe.HTTPGet.Port.StrVal, probe.HTTPGet.Port.IntVal, probe.HTTPGet.Port.StrVal != "")
+		}
+		if probe.TCPSocket != nil {
+			checkIntStr(probe.TCPSocket.Port.StrVal, probe.TCPSocket.Port.IntVal, probe.TCPSocket.Port.StrVal != "")
+		}
+		if probe.GRPC != nil && probe.GRPC.Port > 0 && len(nums) > 0 && !nums[probe.GRPC.Port] {
+			issues = append(issues, fmt.Sprintf("%s targets gRPC port %d which is not in container.ports", label, probe.GRPC.Port))
+		}
+	}
+	check("readinessProbe", c.ReadinessProbe)
+	check("livenessProbe", c.LivenessProbe)
+	check("startupProbe", c.StartupProbe)
+	return issues
 }

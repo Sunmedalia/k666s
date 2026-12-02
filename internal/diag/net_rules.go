@@ -37,6 +37,39 @@ var (
 		Remediation:     "Inspect failed Job Pod logs and events, check activeDeadlineSeconds/backoffLimit, and review CronJob concurrencyPolicy.",
 		RequiredRes:     nil,
 	}
+	ruleSingleReplicaWorkload = RuleMeta{
+		ID:              "K6D-REL-004",
+		Name:            "Single-Replica Workload (SPOF)",
+		Pillar:          PillarReliability,
+		DefaultSeverity: SeverityWarning,
+		DefaultWeight:   4,
+		MinProfile:      ProfileAudit,
+		Description:     "Detects non-system Deployments or StatefulSets running with replicas == 1, creating single-node outage risk during maintenance.",
+		Remediation:     "Scale production workloads to >= 2 replicas for high availability across node restarts.",
+		RequiredRes:     nil,
+	}
+	ruleMissingAntiAffinity = RuleMeta{
+		ID:              "K6D-REL-007",
+		Name:            "Multi-Replica Workload Missing Spread/Anti-Affinity",
+		Pillar:          PillarReliability,
+		DefaultSeverity: SeverityInfo,
+		DefaultWeight:   2,
+		MinProfile:      ProfileStrict,
+		Description:     "Detects multi-replica Deployments or StatefulSets without podAntiAffinity or topologySpreadConstraints.",
+		Remediation:     "Add topologySpreadConstraints or podAntiAffinity to distribute replicas across nodes and availability zones.",
+		RequiredRes:     nil,
+	}
+	ruleDeploymentStrategyRisk = RuleMeta{
+		ID:              "K6D-REL-008",
+		Name:            "Risky Deployment Rollout Strategy",
+		Pillar:          PillarReliability,
+		DefaultSeverity: SeverityWarning,
+		DefaultWeight:   3,
+		MinProfile:      ProfileAudit,
+		Description:     "Detects Deployments using Recreate strategy (downtime on rollout) or RollingUpdate with maxUnavailable=0 and maxSurge=0.",
+		Remediation:     "Use RollingUpdate with non-zero maxSurge or maxUnavailable unless exclusive single-instance rollout is strictly required.",
+		RequiredRes:     []ResourceKey{ResDeployments},
+	}
 	ruleServiceNoEndpoints = RuleMeta{
 		ID:              "K6D-NET-001",
 		Name:            "Service Has No Ready Endpoints",
@@ -127,7 +160,13 @@ func (a *workloadAnalyzer) OptionalResources() []ResourceKey {
 	return []ResourceKey{ResDeployments, ResStatefulSets, ResDaemonSets, ResReplicaSets, ResPods, ResPVCs, ResJobs, ResCronJobs, ResEvents}
 }
 func (a *workloadAnalyzer) Rules() []RuleMeta {
-	return []RuleMeta{ruleWorkloadDegraded, ruleJobOrCronJobFailed}
+	return []RuleMeta{
+		ruleWorkloadDegraded,
+		ruleJobOrCronJobFailed,
+		ruleSingleReplicaWorkload,
+		ruleMissingAntiAffinity,
+		ruleDeploymentStrategyRisk,
+	}
 }
 
 func (a *workloadAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (AnalyzerResult, error) {
@@ -138,6 +177,9 @@ func (a *workloadAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Anal
 
 	enDegraded := ac.IsRuleEnabled(ruleWorkloadDegraded.ID)
 	enJob := ac.IsRuleEnabled(ruleJobOrCronJobFailed.ID)
+	enSingle := ac.IsRuleEnabled(ruleSingleReplicaWorkload.ID)
+	enSpread := ac.IsRuleEnabled(ruleMissingAntiAffinity.ID)
+	enStrategy := ac.IsRuleEnabled(ruleDeploymentStrategyRisk.ID)
 
 	if enDegraded && snap != nil {
 		if ac.HasResource(ResDeployments) {
@@ -239,6 +281,116 @@ func (a *workloadAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Anal
 					out = append(out, f)
 				}
 			}
+		}
+	}
+
+	// K6D-REL-004, K6D-REL-007, K6D-REL-008: Reliability baselines on Deployments & StatefulSets
+	if (enSingle || enSpread || enStrategy) && snap != nil {
+		if ac.HasResource(ResDeployments) {
+			singleEval, spreadEval, stratEval := 0, 0, 0
+			for i := range snap.Deployments {
+				d := &snap.Deployments[i]
+				if k8s.IsSystemNamespace(d.Namespace) {
+					continue
+				}
+				desired := int32(1)
+				if d.Spec.Replicas != nil {
+					desired = *d.Spec.Replicas
+				}
+				if enSingle && desired > 0 {
+					singleEval++
+					if desired == 1 {
+						f := ac.NewFinding(ruleSingleReplicaWorkload, SeverityWarning, "Single Replica", k8s.KindDeployments, d.Namespace, d.Name)
+						f.Title = "Single-Replica Deployment (replicas=1)"
+						f.RootCause = fmt.Sprintf("Deployment %s/%s runs only 1 replica; node drain or crash causes service downtime", d.Namespace, d.Name)
+						f.Suggestion = "Scale replicas to >= 2 for high availability unless the workload is strictly non-HA"
+						f.TUIHint = "s in Deployments view: Scale | Enter: Details"
+						f.Labels = d.Labels
+						f.Annotations = mergeStringMaps(d.Annotations, d.Spec.Template.Annotations)
+						out = append(out, f)
+					}
+				}
+				if enSpread && desired >= 2 {
+					spreadEval++
+					if !hasSpreadOrAntiAffinity(&d.Spec.Template.Spec) {
+						f := ac.NewFinding(ruleMissingAntiAffinity, SeverityInfo, "No PodSpread", k8s.KindDeployments, d.Namespace, d.Name)
+						f.Title = fmt.Sprintf("No Anti-Affinity/Spread (%d replicas)", desired)
+						f.RootCause = fmt.Sprintf("Deployment %s/%s has %d replicas without podAntiAffinity or topologySpreadConstraints", d.Namespace, d.Name, desired)
+						f.Suggestion = "Add topologySpreadConstraints or preferredDuringSchedulingIgnoredDuringExecution podAntiAffinity"
+						f.TUIHint = "y: Inspect Deployment YAML"
+						f.Labels = d.Labels
+						f.Annotations = mergeStringMaps(d.Annotations, d.Spec.Template.Annotations)
+						out = append(out, f)
+					}
+				}
+				if enStrategy {
+					stratEval++
+					if d.Spec.Strategy.Type == appsv1.RecreateDeploymentStrategyType {
+						f := ac.NewFinding(ruleDeploymentStrategyRisk, SeverityWarning, "Rollout Strategy", k8s.KindDeployments, d.Namespace, d.Name)
+						f.Title = "Deployment Uses Recreate Strategy"
+						f.RootCause = fmt.Sprintf("Deployment %s/%s uses strategy.type=Recreate, terminating all pods before starting new ones during updates", d.Namespace, d.Name)
+						f.Suggestion = "Use RollingUpdate strategy for zero-downtime deployments when workload supports concurrent versions"
+						f.TUIHint = "y: Inspect Strategy YAML"
+						f.Labels = d.Labels
+						f.Annotations = mergeStringMaps(d.Annotations, d.Spec.Template.Annotations)
+						out = append(out, f)
+					} else if ru := d.Spec.Strategy.RollingUpdate; ru != nil && isZeroIntOrStr(ru.MaxUnavailable) && isZeroIntOrStr(ru.MaxSurge) {
+						f := ac.NewFinding(ruleDeploymentStrategyRisk, SeverityWarning, "Rollout Strategy", k8s.KindDeployments, d.Namespace, d.Name)
+						f.Title = "RollingUpdate maxUnavailable=0 && maxSurge=0"
+						f.RootCause = fmt.Sprintf("Deployment %s/%s RollingUpdate has both maxUnavailable=0 and maxSurge=0, which blocks rollouts", d.Namespace, d.Name)
+						f.Suggestion = "Set maxSurge >= 1 (e.g. 25%) or maxUnavailable >= 1 so rolling updates can progress"
+						f.TUIHint = "y: Edit Strategy YAML"
+						f.Labels = d.Labels
+						f.Annotations = mergeStringMaps(d.Annotations, d.Spec.Template.Annotations)
+						out = append(out, f)
+					}
+				}
+			}
+			st.eval(ac, ruleSingleReplicaWorkload, k8s.KindDeployments, singleEval)
+			st.eval(ac, ruleMissingAntiAffinity, k8s.KindDeployments, spreadEval)
+			st.eval(ac, ruleDeploymentStrategyRisk, k8s.KindDeployments, stratEval)
+		}
+
+		if ac.HasResource(ResStatefulSets) {
+			singleEval, spreadEval := 0, 0
+			for i := range snap.StatefulSets {
+				s := &snap.StatefulSets[i]
+				if k8s.IsSystemNamespace(s.Namespace) {
+					continue
+				}
+				desired := int32(1)
+				if s.Spec.Replicas != nil {
+					desired = *s.Spec.Replicas
+				}
+				if enSingle && desired > 0 {
+					singleEval++
+					if desired == 1 {
+						f := ac.NewFinding(ruleSingleReplicaWorkload, SeverityWarning, "Single Replica", k8s.KindStatefulSets, s.Namespace, s.Name)
+						f.Title = "Single-Replica StatefulSet (replicas=1)"
+						f.RootCause = fmt.Sprintf("StatefulSet %s/%s runs only 1 replica; node maintenance or failure interrupts service", s.Namespace, s.Name)
+						f.Suggestion = "Scale StatefulSet to >= 2 replicas if the stateful service supports clustered replication"
+						f.TUIHint = "Enter: StatefulSet Details"
+						f.Labels = s.Labels
+						f.Annotations = mergeStringMaps(s.Annotations, s.Spec.Template.Annotations)
+						out = append(out, f)
+					}
+				}
+				if enSpread && desired >= 2 {
+					spreadEval++
+					if !hasSpreadOrAntiAffinity(&s.Spec.Template.Spec) {
+						f := ac.NewFinding(ruleMissingAntiAffinity, SeverityInfo, "No PodSpread", k8s.KindStatefulSets, s.Namespace, s.Name)
+						f.Title = fmt.Sprintf("No Anti-Affinity/Spread (%d replicas)", desired)
+						f.RootCause = fmt.Sprintf("StatefulSet %s/%s has %d replicas without podAntiAffinity or topologySpreadConstraints", s.Namespace, s.Name, desired)
+						f.Suggestion = "Configure podAntiAffinity or topologySpreadConstraints to avoid colocating stateful replicas on one node"
+						f.TUIHint = "y: Inspect StatefulSet YAML"
+						f.Labels = s.Labels
+						f.Annotations = mergeStringMaps(s.Annotations, s.Spec.Template.Annotations)
+						out = append(out, f)
+					}
+				}
+			}
+			st.eval(ac, ruleSingleReplicaWorkload, k8s.KindStatefulSets, singleEval)
+			st.eval(ac, ruleMissingAntiAffinity, k8s.KindStatefulSets, spreadEval)
 		}
 	}
 
@@ -347,6 +499,33 @@ func (a *workloadAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Anal
 		Findings: out,
 		Stats:    st.finalize(out),
 	}, nil
+}
+
+func hasSpreadOrAntiAffinity(spec *corev1.PodSpec) bool {
+	if spec == nil {
+		return false
+	}
+	if len(spec.TopologySpreadConstraints) > 0 {
+		return true
+	}
+	if spec.Affinity != nil && spec.Affinity.PodAntiAffinity != nil {
+		pa := spec.Affinity.PodAntiAffinity
+		if len(pa.RequiredDuringSchedulingIgnoredDuringExecution) > 0 || len(pa.PreferredDuringSchedulingIgnoredDuringExecution) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isZeroIntOrStr(v *intstr.IntOrString) bool {
+	if v == nil {
+		return false
+	}
+	if v.Type == intstr.Int {
+		return v.IntVal == 0
+	}
+	s := strings.TrimSpace(v.StrVal)
+	return s == "0" || s == "0%"
 }
 
 func attachUnhealthyPods(f *Finding, pods []*corev1.Pod) {
