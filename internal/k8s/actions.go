@@ -202,7 +202,8 @@ func (c *Client) ApplyYAML(ctx context.Context, kind ResourceKind, namespace, na
 	return nil
 }
 
-func resourceKindToGVR(kind ResourceKind) (schema.GroupVersionResource, bool, bool) {
+// ResourceKindToGVR maps a built-in ResourceKind to its GroupVersionResource and namespaced flag.
+func ResourceKindToGVR(kind ResourceKind) (schema.GroupVersionResource, bool, bool) {
 	switch kind {
 	case KindPods:
 		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}, true, true
@@ -220,6 +221,8 @@ func resourceKindToGVR(kind ResourceKind) (schema.GroupVersionResource, bool, bo
 		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "services"}, true, true
 	case KindIngresses:
 		return schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"}, true, true
+	case KindEndpoints:
+		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "endpoints"}, true, true
 	case KindNetworkPolicies:
 		return schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}, true, true
 	case KindConfigMaps:
@@ -236,6 +239,8 @@ func resourceKindToGVR(kind ResourceKind) (schema.GroupVersionResource, bool, bo
 		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "nodes"}, false, true
 	case KindNamespaces:
 		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "namespaces"}, false, true
+	case KindEvents:
+		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "events"}, true, true
 	case KindServiceAccounts:
 		return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "serviceaccounts"}, true, true
 	case KindRoles:
@@ -249,4 +254,11 @@ func resourceKindToGVR(kind ResourceKind) (schema.GroupVersionResource, bool, bo
 	default:
 		return schema.GroupVersionResource{}, false, false
 	}
+}
+
+func resourceKindToGVR(kind ResourceKind) (schema.GroupVersionResource, bool, bool) {
+	if kind == KindEvents || kind == KindEndpoints {
+		return schema.GroupVersionResource{}, false, false
+	}
+	return ResourceKindToGVR(kind)
 }

@@ -23,6 +23,7 @@ func main() {
 		ctxName    string
 		namespace  string
 		readOnly   bool
+		noWatch    bool
 		refresh    time.Duration
 	)
 
@@ -31,11 +32,16 @@ func main() {
 		Short: "Fast, clean Go TUI for Kubernetes management, RBAC, and troubleshooting",
 		Long:  "k666s is a single-binary Kubernetes terminal UI for cluster management, diagnostics, log viewing, YAML/Secret inspection, and SA/RBAC administration.",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			k8s.SilenceKlog()
 			client, err := k8s.NewClient(kubeconfig, ctxName, readOnly)
 			if err != nil {
 				return err
 			}
-			app := tui.NewApp(client, namespace, refresh)
+			defer client.Close()
+			app := tui.NewAppWithOptions(client, namespace, refresh, tui.AppOptions{
+				NoWatch: noWatch,
+			})
+			defer app.Close()
 			p := tea.NewProgram(app, tea.WithAltScreen())
 			if _, err := p.Run(); err != nil {
 				return fmt.Errorf("TUI runtime error: %w", err)
@@ -48,7 +54,8 @@ func main() {
 	rootCmd.PersistentFlags().StringVar(&ctxName, "context", "", "Kubernetes context name override")
 	rootCmd.PersistentFlags().StringVarP(&namespace, "namespace", "n", "all", "Initial namespace (default: all)")
 	rootCmd.PersistentFlags().BoolVar(&readOnly, "readonly", false, "Start in read-only mode (blocks all mutating operations)")
-	rootCmd.PersistentFlags().DurationVar(&refresh, "refresh", 4*time.Second, "Background auto-refresh interval")
+	rootCmd.PersistentFlags().BoolVar(&noWatch, "no-watch", false, "Disable Informer/Watch cache and fall back to periodic polling")
+	rootCmd.PersistentFlags().DurationVar(&refresh, "refresh", 4*time.Second, "Background auto-refresh interval (used with --no-watch)")
 
 	doctorCmd := &cobra.Command{
 		Use:   "doctor",

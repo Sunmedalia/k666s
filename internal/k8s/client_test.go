@@ -24,6 +24,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/klog/v2"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -413,5 +414,15 @@ func TestListResourcesAndRBACHelpers(t *testing.T) {
 	}
 	if len(list.Items) != 1 || list.Items[0].Status != "cluster-admin (!)" || list.Items[0].Health != HealthWarn {
 		t.Fatalf("unexpected SA row: %+v", list.Items)
+	}
+}
+
+func TestSilenceKlogCapturesInMemoryRingBuffer(t *testing.T) {
+	SilenceKlog()
+	klog.Errorf("reflector-403-test-marker")
+	klog.Flush()
+	lines := RecentKlogLines(20)
+	if !strings.Contains(strings.Join(lines, "\n"), "reflector-403-test-marker") {
+		t.Fatalf("expected silenced klog ring buffer to capture marker, got %v", lines)
 	}
 }

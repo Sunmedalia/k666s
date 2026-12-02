@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"k666s/internal/diag"
 	"k666s/internal/k8s"
+	"k666s/internal/k8s/store"
 	"k666s/internal/tui/appctx"
 	"k666s/internal/tui/components"
 	"k666s/internal/tui/focus"
@@ -22,6 +23,11 @@ import (
 	"k666s/internal/tui/task"
 )
 
+// AppOptions configures optional runtime behaviors on App.
+type AppOptions struct {
+	NoWatch bool
+}
+
 // App is the modular RootModel shell orchestrating layout, routing, focus, tasks, and sub-models.
 type App struct {
 	ctx             *appctx.Context
@@ -30,6 +36,8 @@ type App struct {
 	tasks           *task.Manager
 	keys            keys.Global
 	refreshInterval time.Duration
+	noWatch         bool
+	watchCh         <-chan store.WatchBatch
 	activeKind      k8s.ResourceKind
 
 	sidebar  *components.Sidebar
@@ -48,8 +56,13 @@ type App struct {
 	toastUntil time.Time
 }
 
-// NewApp constructs the modular root TUI model.
+// NewApp constructs the modular root TUI model with default options.
 func NewApp(client *k8s.Client, namespace string, refresh time.Duration) *App {
+	return NewAppWithOptions(client, namespace, refresh, AppOptions{})
+}
+
+// NewAppWithOptions constructs the modular root TUI model with explicit runtime options.
+func NewAppWithOptions(client *k8s.Client, namespace string, refresh time.Duration, opts AppOptions) *App {
 	if namespace == "" {
 		namespace = "all"
 	}
@@ -57,6 +70,10 @@ func NewApp(client *k8s.Client, namespace string, refresh time.Duration) *App {
 		refresh = 4 * time.Second
 	}
 	tasks := task.NewManager()
+	dataMode := "POLL"
+	if client != nil && !opts.NoWatch && client.DynamicClient() != nil {
+		dataMode = "LIVE"
+	}
 	ctx := &appctx.Context{
 		Client:    client,
 		Namespace: namespace,
@@ -65,7 +82,7 @@ func NewApp(client *k8s.Client, namespace string, refresh time.Duration) *App {
 		Width:     120,
 		Height:    36,
 		Tasks:     tasks,
-		DataMode:  "POLL",
+		DataMode:  dataMode,
 	}
 	tablePage := pages.NewTablePage(ctx, k8s.KindPods)
 	app := &App{
@@ -75,6 +92,7 @@ func NewApp(client *k8s.Client, namespace string, refresh time.Duration) *App {
 		tasks:           tasks,
 		keys:            keys.DefaultGlobal(),
 		refreshInterval: refresh,
+		noWatch:         opts.NoWatch,
 		activeKind:      k8s.KindPods,
 		sidebar:         components.NewSidebar(ctx),
 		quick:           components.NewQuickPane(ctx),
@@ -88,6 +106,11 @@ func NewApp(client *k8s.Client, namespace string, refresh time.Duration) *App {
 		yaml:            pages.NewYAMLPage(ctx, true),
 	}
 	return app
+}
+
+// Close releases all background Informers, log streams, and in-flight tasks cleanly.
+func (a *App) Close() {
+	a.cleanup()
 }
 
 // Accessors for clean inspection and testing.
@@ -106,12 +129,25 @@ func (a *App) QuickPane() *components.QuickPane { return a.quick }
 func (a *App) Sidebar() *components.Sidebar   { return a.sidebar }
 func (a *App) ModalHost() *modals.Host        { return a.modal }
 
-// Init kicks off initial cluster snapshot, namespace list, and refresh ticker.
+// Init kicks off initial cluster data sync (Informer/Watch by default, or polling with --no-watch).
 func (a *App) Init() tea.Cmd {
 	if a.ctx.Client == nil {
 		return nil
 	}
 	a.ctx.Loading = true
+	if !a.noWatch && a.ctx.Client.DynamicClient() != nil {
+		if a.ctx.Store == nil {
+			a.ctx.Store = store.NewClusterStore(a.ctx.Client)
+		}
+		cmds := []tea.Cmd{
+			a.startWatchScopeCmd(),
+			a.fetchNamespacesCmd(),
+		}
+		if !isSnapshotBackedKind(a.activeKind) {
+			cmds = append(cmds, a.fetchListCmd(a.activeKind))
+		}
+		return batchCmds(cmds)
+	}
 	cmds := []tea.Cmd{
 		a.fetchSnapshotCmd(),
 		a.fetchNamespacesCmd(),
@@ -241,11 +277,23 @@ func (a *App) handleRootGlobalKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 		}
 		return true, nil
 	case key.Matches(msg, a.keys.Refresh):
-		a.ctx.Loading = true
 		if a.activeKind == k8s.KindIR {
+			a.ctx.Loading = true
 			a.setToast("Rescanning IR security posture...", false)
+			if a.ctx.Store != nil {
+				return true, tea.Batch(a.fetchIRScanCmd(), a.refreshFromStoreCmd())
+			}
 			return true, tea.Batch(a.fetchIRScanCmd(), a.fetchSnapshotCmd())
 		}
+		if a.ctx.Store != nil {
+			a.setToast("Refreshed from live informer cache", false)
+			cmds := []tea.Cmd{a.refreshFromStoreCmd(), a.fetchNamespacesCmd()}
+			if !isSnapshotBackedKind(a.activeKind) {
+				cmds = append(cmds, a.fetchListCmd(a.activeKind))
+			}
+			return true, batchCmds(cmds)
+		}
+		a.ctx.Loading = true
 		a.setToast("Refreshing cluster data...", false)
 		return true, tea.Batch(a.fetchSnapshotCmd(), a.fetchListCmd(a.activeKind), a.fetchNamespacesCmd())
 	}
@@ -338,11 +386,17 @@ func (a *App) setToast(msg string, isErr bool) {
 func (a *App) cleanup() {
 	a.logs.Stop()
 	a.tasks.CancelAll()
+	if a.ctx.Store != nil {
+		a.ctx.Store.Shutdown()
+	}
 }
 
 func (a *App) popSubPage() tea.Cmd {
 	if _, cmd := a.router.Pop(a.ctx); cmd != nil {
 		return cmd
+	}
+	if a.ctx.Store != nil {
+		return nil
 	}
 	if a.isRootView() && a.ctx.Client != nil && time.Since(a.ctx.LastRefresh) >= a.refreshInterval && a.activeKind != k8s.KindIR {
 		if isSnapshotBackedKind(a.activeKind) || a.activeKind == k8s.KindOverview || a.activeKind == k8s.KindHealth {
@@ -384,11 +438,22 @@ func (a *App) switchKind(kind k8s.ResourceKind) tea.Cmd {
 	a.syncPageSizes()
 
 	if kind == k8s.KindOverview || kind == k8s.KindHealth {
+		if a.ctx.Store != nil {
+			return a.refreshFromStoreCmd()
+		}
 		return a.fetchSnapshotCmd()
 	}
 	if kind == k8s.KindIR {
 		a.ctx.Loading = true
 		return a.fetchIRScanCmd()
+	}
+	if a.ctx.Store != nil && isSnapshotBackedKind(kind) {
+		snap := a.ctx.Store.SnapshotFromCache(a.ctx.Namespace)
+		a.ctx.Snapshot = snap
+		if list, ok := k8s.BuildListFromSnapshot(snap, kind, a.ctx.Namespace); ok {
+			a.table.SetData(list)
+			return nil
+		}
 	}
 	if list, ok := k8s.BuildListFromSnapshot(a.ctx.Snapshot, kind, a.ctx.Namespace); ok {
 		a.table.SetData(list)

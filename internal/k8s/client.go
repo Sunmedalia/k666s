@@ -8,6 +8,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -233,6 +234,21 @@ func (c *Client) DynamicClient() dynamic.Interface {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.dynamicClient
+}
+
+// DiscoveryClient returns the Kubernetes discovery client from the typed clientset.
+func (c *Client) DiscoveryClient() discovery.DiscoveryInterface {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.clientset == nil {
+		return nil
+	}
+	return c.clientset.Discovery()
+}
+
+// Close releases any idle client resources. Safe to call multiple times.
+func (c *Client) Close() {
+	// Reserved for future transport/cache lifecycle hooks; currently no-op for shared http.Transport.
 }
 
 // ListNamespaceNames lists all namespaces sorted alphabetically.

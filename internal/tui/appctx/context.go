@@ -6,6 +6,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"k666s/internal/diag"
 	"k666s/internal/k8s"
+	"k666s/internal/k8s/store"
 	"k666s/internal/tui/task"
 )
 
@@ -13,6 +14,7 @@ import (
 // injected across RootModel, Pages, Components, and Modals.
 type Context struct {
 	Client      *k8s.Client
+	Store       store.ClusterStore
 	Namespace   string
 	ReadOnly    bool
 	ScopeGen    uint64

@@ -6,11 +6,22 @@ import (
 	"k666s/internal/diag"
 	"k666s/internal/ir"
 	"k666s/internal/k8s"
+	"k666s/internal/k8s/store"
 )
 
 // ---- Inbound Async Results ----
 
 type TickMsg time.Time
+
+type WatchBatchMsg struct {
+	Batch  store.WatchBatch
+	Closed bool
+}
+
+type DiagAnalyzedMsg struct {
+	Seq    uint64
+	Report *diag.Report
+}
 
 type SnapshotLoadedMsg struct {
 	Seq    uint64

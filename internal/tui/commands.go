@@ -11,10 +11,12 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k666s/internal/diag"
 	"k666s/internal/format"
 	"k666s/internal/ir"
 	"k666s/internal/k8s"
+	"k666s/internal/k8s/store"
 	"k666s/internal/tui/appctx"
 	"k666s/internal/tui/focus"
 	"k666s/internal/tui/pages"
@@ -35,6 +37,9 @@ func isSnapshotBackedKind(kind k8s.ResourceKind) bool {
 func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
 	case appctx.TickMsg:
+		if a.ctx.Store != nil {
+			return nil
+		}
 		cmds := []tea.Cmd{a.tickCmd()}
 		if a.isRootView() && !a.modal.IsOpen() && !a.table.CapturingInput() {
 			if a.activeKind != k8s.KindIR {
@@ -45,6 +50,55 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			}
 		}
 		return tea.Batch(cmds...)
+
+	case appctx.WatchBatchMsg:
+		if msg.Closed || a.ctx.StaleScope(msg.Batch.Generation) {
+			return nil
+		}
+		a.ctx.Loading = false
+		if msg.Batch.DataMode != "" {
+			a.ctx.DataMode = msg.Batch.DataMode
+		}
+		a.ctx.Warnings = msg.Batch.Warnings
+		if !msg.Batch.SyncedAt.IsZero() {
+			a.ctx.LastRefresh = msg.Batch.SyncedAt
+		}
+		var cmds []tea.Cmd
+		if a.ctx.Store != nil {
+			snap := a.ctx.Store.SnapshotFromCache(a.ctx.Namespace)
+			a.ctx.Snapshot = snap
+			if a.isRootView() && isSnapshotBackedKind(a.activeKind) {
+				activeGVR, _, okGVR := k8s.ResourceKindToGVR(a.activeKind)
+				_, dirty := msg.Batch.DirtyGVRs[activeGVR]
+				// Also refresh Services when Endpoints change and ServiceAccounts when bindings change.
+				if !dirty && a.activeKind == k8s.KindServices {
+					_, dirty = msg.Batch.DirtyGVRs[k8sGVR("", "v1", "endpoints")]
+				}
+				if !dirty && a.activeKind == k8s.KindServiceAccounts {
+					_, dirtyRB := msg.Batch.DirtyGVRs[k8sGVR("rbac.authorization.k8s.io", "v1", "rolebindings")]
+					_, dirtyCRB := msg.Batch.DirtyGVRs[k8sGVR("rbac.authorization.k8s.io", "v1", "clusterrolebindings")]
+					dirty = dirtyRB || dirtyCRB
+				}
+				if !okGVR || dirty || a.table.List() == nil {
+					if list, ok := k8s.BuildListFromSnapshot(snap, a.activeKind, a.ctx.Namespace); ok {
+						a.table.SetData(list)
+					}
+				}
+			}
+			cmds = append(cmds, a.scheduleDebouncedDiagCmd(snap, a.ctx.ScopeGen))
+		}
+		if a.watchCh != nil {
+			cmds = append(cmds, waitWatchBatchCmd(msg.Batch.Generation, a.watchCh))
+		}
+		return batchCmds(cmds)
+
+	case appctx.DiagAnalyzedMsg:
+		if a.ctx.StaleScope(msg.Seq) {
+			return nil
+		}
+		a.ctx.Report = msg.Report
+		a.health.SetReport(msg.Report)
+		return nil
 
 	case appctx.SnapshotLoadedMsg:
 		if a.ctx.StaleScope(msg.Seq) {
@@ -100,6 +154,10 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		a.tasks.CancelAll()
+		if a.ctx.Store != nil {
+			a.ctx.Store.Shutdown()
+			a.watchCh = nil
+		}
 		a.ctx.BumpScope()
 		a.ctx.Snapshot = nil
 		a.ctx.Report = nil
@@ -113,11 +171,23 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 				a.ctx.Namespace = "all"
 			}
 			a.setToast("Switched context -> "+msg.ContextName, false)
+			if a.ctx.Store != nil {
+				return batchCmds([]tea.Cmd{a.startWatchScopeCmd(), a.jumpToRelation(msg.JumpRef), a.fetchNamespacesCmd()})
+			}
 			return tea.Batch(a.jumpToRelation(msg.JumpRef), a.fetchSnapshotCmd(), a.fetchNamespacesCmd())
 		}
 		a.ctx.Namespace = "all"
 		a.setToast("Switched context -> "+msg.ContextName, false)
 		a.ctx.Loading = true
+		if a.ctx.Store != nil {
+			cmds := []tea.Cmd{a.startWatchScopeCmd(), a.fetchNamespacesCmd()}
+			if a.activeKind == k8s.KindIR {
+				cmds = append(cmds, a.fetchIRScanCmd())
+			} else if !isSnapshotBackedKind(a.activeKind) {
+				cmds = append(cmds, a.fetchListCmd(a.activeKind))
+			}
+			return batchCmds(cmds)
+		}
 		if a.activeKind == k8s.KindIR {
 			return tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd(), a.fetchNamespacesCmd())
 		}
@@ -215,7 +285,16 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		}
 		a.setToast(msg.Msg, false)
 		if a.activeKind == k8s.KindIR {
+			if a.ctx.Store != nil {
+				return tea.Batch(a.refreshFromStoreCmd(), a.fetchIRScanCmd())
+			}
 			return tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd())
+		}
+		if a.ctx.Store != nil {
+			if isSnapshotBackedKind(a.activeKind) {
+				return nil // Informer Watch event will push the mutation automatically
+			}
+			return a.fetchListCmd(a.activeKind)
 		}
 		return tea.Batch(a.fetchSnapshotCmd(), a.fetchListCmd(a.activeKind))
 
@@ -519,8 +598,18 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		a.tasks.CancelAll()
 		a.ctx.BumpScope()
 		a.ctx.Namespace = msg.Namespace
-		a.ctx.Snapshot = nil
 		a.setToast("Switched namespace -> "+msg.Namespace, false)
+		if a.ctx.Store != nil {
+			cmds := []tea.Cmd{a.startWatchScopeCmd()}
+			if a.activeKind == k8s.KindIR {
+				cmds = append(cmds, a.fetchIRScanCmd())
+			} else if !isSnapshotBackedKind(a.activeKind) {
+				a.table.ClearList()
+				cmds = append(cmds, a.fetchListCmd(a.activeKind))
+			}
+			return batchCmds(cmds)
+		}
+		a.ctx.Snapshot = nil
 		a.ctx.Loading = true
 		if a.activeKind == k8s.KindIR {
 			return tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd())
@@ -549,6 +638,73 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 }
 
 // ---- Async Task Commands ----
+
+func k8sGVR(group, version, resource string) schema.GroupVersionResource {
+	return schema.GroupVersionResource{Group: group, Version: version, Resource: resource}
+}
+
+func (a *App) startWatchScopeCmd() tea.Cmd {
+	if a.ctx.Store == nil {
+		return nil
+	}
+	ch, err := a.ctx.Store.StartScope(context.Background(), a.ctx.ScopeGen, a.ctx.Namespace)
+	if err != nil {
+		a.ctx.DataMode = "POLL"
+		a.setToast("Watch init failed; using polling: "+err.Error(), true)
+		return tea.Batch(a.fetchSnapshotCmd(), a.tickCmd())
+	}
+	a.watchCh = ch
+	a.ctx.DataMode = "LIVE"
+	return waitWatchBatchCmd(a.ctx.ScopeGen, ch)
+}
+
+func waitWatchBatchCmd(gen uint64, ch <-chan store.WatchBatch) tea.Cmd {
+	return func() tea.Msg {
+		batch, ok := <-ch
+		if !ok {
+			return appctx.WatchBatchMsg{Batch: store.WatchBatch{Generation: gen}, Closed: true}
+		}
+		return appctx.WatchBatchMsg{Batch: batch}
+	}
+}
+
+// scheduleDebouncedDiagCmd runs diag.Analyze asynchronously after a 500ms debounce window
+// so bursty Informer watch batches never block the main UI render loop.
+func (a *App) scheduleDebouncedDiagCmd(snap *k8s.ClusterSnapshot, seq uint64) tea.Cmd {
+	if snap == nil {
+		return nil
+	}
+	return a.tasks.Run("diag-analyze", 10*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		timer := time.NewTimer(500 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-timer.C:
+		}
+		rep := diag.Analyze(snap)
+		return appctx.DiagAnalyzedMsg{Seq: seq, Report: rep}
+	})
+}
+
+func (a *App) refreshFromStoreCmd() tea.Cmd {
+	if a.ctx.Store == nil {
+		return nil
+	}
+	snap := a.ctx.Store.SnapshotFromCache(a.ctx.Namespace)
+	a.ctx.Snapshot = snap
+	a.ctx.Warnings = a.ctx.Store.Warnings()
+	a.ctx.LastRefresh = time.Now()
+	if a.isRootView() && isSnapshotBackedKind(a.activeKind) {
+		if list, ok := k8s.BuildListFromSnapshot(snap, a.activeKind, a.ctx.Namespace); ok {
+			a.table.SetData(list)
+		}
+	}
+	seq := a.ctx.ScopeGen
+	return a.tasks.Run("diag-analyze", 10*time.Second, func(_ context.Context, _ uint64) tea.Msg {
+		return appctx.DiagAnalyzedMsg{Seq: seq, Report: diag.Analyze(snap)}
+	})
+}
 
 func (a *App) tickCmd() tea.Cmd {
 	return tea.Tick(a.refreshInterval, func(t time.Time) tea.Msg {
