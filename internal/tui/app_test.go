@@ -8,9 +8,11 @@ import (
 	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k666s/internal/diag"
 	"k666s/internal/ir"
 	"k666s/internal/k8s"
+	"k666s/internal/k8s/discovery"
 	"k666s/internal/tui/appctx"
 	"k666s/internal/tui/components"
 	"k666s/internal/tui/focus"
@@ -929,5 +931,85 @@ func TestRouterMultiLevelDrillDownAndStaleQuickInspectDrop(t *testing.T) {
 		if len(out) == 0 {
 			t.Fatalf("expected non-empty output for size %dx%d", sz[0], sz[1])
 		}
+	}
+}
+
+func TestCommandPaletteCRDNavigationAndReadOnlyGuard(t *testing.T) {
+	app := NewApp(nil, "all", 4*time.Second)
+	app.Context().ReadOnly = true
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// Register a mock Certificate CRD into discovery registry and refresh sidebar
+	certGVR := schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
+	if reg, ok := app.Context().Registry.(*discovery.ClusterRegistry); ok {
+		reg.RegisterManual(&discovery.ResourceMeta{
+			GVR:        certGVR,
+			Kind:       "Certificate",
+			Plural:     "certificates",
+			Singular:   "certificate",
+			ShortNames: []string{"cert"},
+			Namespaced: true,
+			IsCRD:      true,
+			PrinterColumns: []discovery.PrinterColumn{
+				{Name: "Ready", Type: "string", JSONPath: ".status.ready"},
+				{Name: "Secret", Type: "string", JSONPath: ".spec.secretName"},
+			},
+		})
+	}
+	app.Update(appctx.DiscoveryLoadedMsg{Seq: app.Context().ScopeGen})
+
+	// Open ':' Command Palette, type "cert", press Enter -> navigates to Certificate CRD table
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{':'}})
+	if !app.Palette().IsOpen() || app.Focus().Top() != focus.AreaPalette {
+		t.Fatalf("expected Command Palette open with AreaPalette focus")
+	}
+	pv := app.View()
+	assertNoCJK(t, pv)
+	if !strings.Contains(pv, "Command Palette") {
+		t.Fatalf("expected Command Palette rendered")
+	}
+	for _, r := range "cert" {
+		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.Palette().IsOpen() || app.ActiveMeta() == nil || app.ActiveMeta().GVR != certGVR {
+		t.Fatalf("expected :cert to navigate to Certificate CRD, activeMeta=%+v", app.ActiveMeta())
+	}
+
+	// Deliver CRD list items and verify Ctrl+D is blocked in --readonly mode
+	app.Update(appctx.ListLoadedMsg{
+		Kind: "certificates",
+		List: &k8s.ResourceList{
+			Kind:  "certificates",
+			GVR:   certGVR,
+			IsCRD: true,
+			Columns: []k8s.TableColumn{
+				{Title: "NAMESPACE", Weight: 14, Min: 10},
+				{Title: "NAME", Weight: 28, Min: 16},
+				{Title: "READY", Weight: 10, Min: 6},
+			},
+			Items: []k8s.ResourceItem{
+				{Kind: "certificates", GVR: certGVR, Namespaced: true, IsCRD: true, Namespace: "prod", Name: "web-tls", Cells: []string{"prod", "web-tls", "True"}},
+			},
+		},
+	})
+	crdView := app.View()
+	assertNoCJK(t, crdView)
+	if !strings.Contains(crdView, "Certificate (cert-manager.io/v1)") || !strings.Contains(crdView, "web-tls") || !strings.Contains(crdView, "CUSTOM RESOURCES") {
+		t.Fatalf("CRD table or Sidebar CUSTOM RESOURCES missing expected strings")
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+	if app.ModalHost().Kind() != modals.KindNone {
+		t.Fatalf("expected Ctrl+D on CRD to be blocked in --readonly mode")
+	}
+
+	// Verify ':ns prod' switches namespace cleanly
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{':'}})
+	for _, r := range "ns prod" {
+		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.Context().Namespace != "prod" {
+		t.Fatalf("expected ':ns prod' to switch namespace to prod, got %q", app.Context().Namespace)
 	}
 }

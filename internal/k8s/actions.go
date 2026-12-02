@@ -154,6 +154,26 @@ func (c *Client) SetNodeUnschedulable(ctx context.Context, nodeName string, unsc
 	return err
 }
 
+// DeleteDynamic deletes any Kubernetes resource (including arbitrary CRDs) via dynamicClient.
+func (c *Client) DeleteDynamic(ctx context.Context, gvr schema.GroupVersionResource, namespaced bool, namespace, name string, force bool) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
+	dyn := c.DynamicClient()
+	if dyn == nil {
+		return fmt.Errorf("dynamic client unavailable")
+	}
+	opts := metav1.DeleteOptions{}
+	if force {
+		zero := int64(0)
+		opts.GracePeriodSeconds = &zero
+	}
+	if namespaced {
+		return dyn.Resource(gvr).Namespace(namespace).Delete(ctx, name, opts)
+	}
+	return dyn.Resource(gvr).Delete(ctx, name, opts)
+}
+
 // ApplyYAML updates an edited YAML manifest back into the cluster using the dynamic client.
 func (c *Client) ApplyYAML(ctx context.Context, kind ResourceKind, namespace, name string, yamlText string) error {
 	if c.readOnly {
@@ -163,7 +183,18 @@ func (c *Client) ApplyYAML(ctx context.Context, kind ResourceKind, namespace, na
 	if !ok {
 		return fmt.Errorf("YAML edit is not supported for %s", kind)
 	}
+	return c.ApplyYAMLDynamic(ctx, gvr, namespaced, namespace, name, yamlText)
+}
 
+// ApplyYAMLDynamic updates an edited YAML manifest for any GVR (built-in or CRD).
+func (c *Client) ApplyYAMLDynamic(ctx context.Context, gvr schema.GroupVersionResource, namespaced bool, namespace, name, yamlText string) error {
+	if c.readOnly {
+		return ErrReadOnly
+	}
+	dyn := c.DynamicClient()
+	if dyn == nil {
+		return fmt.Errorf("dynamic client unavailable")
+	}
 	jsonBytes, err := yaml.YAMLToJSON([]byte(yamlText))
 	if err != nil {
 		return fmt.Errorf("YAML parse error: %w", err)
@@ -175,7 +206,6 @@ func (c *Client) ApplyYAML(ctx context.Context, kind ResourceKind, namespace, na
 	// Strip status so API server doesn't reject status mutations
 	delete(obj.Object, "status")
 
-	dyn := c.DynamicClient()
 	var resClient interface {
 		Get(context.Context, string, metav1.GetOptions, ...string) (*unstructured.Unstructured, error)
 		Update(context.Context, *unstructured.Unstructured, metav1.UpdateOptions, ...string) (*unstructured.Unstructured, error)

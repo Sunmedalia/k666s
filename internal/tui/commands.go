@@ -11,14 +11,19 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k666s/internal/diag"
 	"k666s/internal/format"
 	"k666s/internal/ir"
 	"k666s/internal/k8s"
+	"k666s/internal/k8s/discovery"
+	"k666s/internal/k8s/render"
 	"k666s/internal/k8s/store"
 	"k666s/internal/tui/appctx"
 	"k666s/internal/tui/focus"
+	"k666s/internal/tui/modals"
 	"k666s/internal/tui/pages"
 )
 
@@ -67,7 +72,14 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		if a.ctx.Store != nil {
 			snap := a.ctx.Store.SnapshotFromCache(a.ctx.Namespace)
 			a.ctx.Snapshot = snap
-			if a.isRootView() && isSnapshotBackedKind(a.activeKind) {
+			if a.isRootView() && a.activeMeta != nil {
+				if _, dirty := msg.Batch.DirtyGVRs[a.activeMeta.GVR]; dirty || a.table.List() == nil {
+					if objs, _, err := a.ctx.Store.ListUnstructured(a.activeMeta.GVR, a.ctx.Namespace); err == nil {
+						allNS := a.ctx.Namespace == "" || a.ctx.Namespace == "all"
+						a.table.SetData(a.projector.Project(a.activeMeta, objs, allNS, render.ProjectContext{}))
+					}
+				}
+			} else if a.isRootView() && isSnapshotBackedKind(a.activeKind) {
 				activeGVR, _, okGVR := k8s.ResourceKindToGVR(a.activeKind)
 				_, dirty := msg.Batch.DirtyGVRs[activeGVR]
 				// Also refresh Services when Endpoints change and ServiceAccounts when bindings change.
@@ -91,6 +103,15 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			cmds = append(cmds, waitWatchBatchCmd(msg.Batch.Generation, a.watchCh))
 		}
 		return batchCmds(cmds)
+
+	case appctx.DiscoveryLoadedMsg:
+		if a.ctx.StaleScope(msg.Seq) || msg.Err != nil {
+			return nil
+		}
+		if a.ctx.Registry != nil {
+			a.sidebar.SetCRDs(a.ctx.Registry.CRDs())
+		}
+		return nil
 
 	case appctx.DiagAnalyzedMsg:
 		if a.ctx.StaleScope(msg.Seq) {
@@ -158,6 +179,11 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			a.ctx.Store.Shutdown()
 			a.watchCh = nil
 		}
+		if a.ctx.Registry != nil {
+			a.ctx.Registry.Invalidate()
+			a.sidebar.SetCRDs(nil)
+		}
+		a.activeMeta = nil
 		a.ctx.BumpScope()
 		a.ctx.Snapshot = nil
 		a.ctx.Report = nil
@@ -180,7 +206,7 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		a.setToast("Switched context -> "+msg.ContextName, false)
 		a.ctx.Loading = true
 		if a.ctx.Store != nil {
-			cmds := []tea.Cmd{a.startWatchScopeCmd(), a.fetchNamespacesCmd()}
+			cmds := []tea.Cmd{a.startWatchScopeCmd(), a.fetchNamespacesCmd(), a.refreshDiscoveryCmd()}
 			if a.activeKind == k8s.KindIR {
 				cmds = append(cmds, a.fetchIRScanCmd())
 			} else if !isSnapshotBackedKind(a.activeKind) {
@@ -189,9 +215,9 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			return batchCmds(cmds)
 		}
 		if a.activeKind == k8s.KindIR {
-			return tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd(), a.fetchNamespacesCmd())
+			return tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd(), a.fetchNamespacesCmd(), a.refreshDiscoveryCmd())
 		}
-		cmds := []tea.Cmd{a.fetchSnapshotCmd(), a.fetchNamespacesCmd()}
+		cmds := []tea.Cmd{a.fetchSnapshotCmd(), a.fetchNamespacesCmd(), a.refreshDiscoveryCmd()}
 		if !isSnapshotBackedKind(a.activeKind) {
 			cmds = append(cmds, a.fetchListCmd(a.activeKind))
 		}
@@ -224,6 +250,7 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		}
 		if msg.ToYAML {
 			a.yaml.SetObject(msg.Detail.Kind, msg.Detail.Namespace, msg.Detail.Name, msg.Detail.RawObject)
+			a.yaml.SetResourceMeta(msg.Detail.GVR, msg.Detail.Namespaced, msg.Detail.IsCRD)
 			a.yaml.Resize(a.ctx.Width, a.ctx.Height-3)
 			return a.router.Push(a.yaml, a.ctx)
 		}
@@ -368,8 +395,14 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		return a.tasks.Run("apply-yaml", 12*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
-			if err := a.ctx.Client.ApplyYAML(ctx, msg.Kind, msg.Namespace, msg.Name, edited); err != nil {
-				return appctx.ActionResultMsg{Err: err}
+			var aerr error
+			if msg.GVR.Resource != "" && (msg.IsCRD || !isBuiltinEditKind(msg.Kind)) {
+				aerr = a.ctx.Client.ApplyYAMLDynamic(ctx, msg.GVR, msg.Namespaced, msg.Namespace, msg.Name, edited)
+			} else {
+				aerr = a.ctx.Client.ApplyYAML(ctx, msg.Kind, msg.Namespace, msg.Name, edited)
+			}
+			if aerr != nil {
+				return appctx.ActionResultMsg{Err: aerr}
 			}
 			return appctx.ActionResultMsg{Msg: fmt.Sprintf("Updated %s/%s", msg.Kind, msg.Name)}
 		})
@@ -397,6 +430,38 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 	case appctx.NavigateKindMsg:
 		return a.switchKind(msg.Kind)
 
+	case appctx.NavigateResourceMsg:
+		return a.switchResourceMeta(msg.Meta)
+
+	case appctx.ClosePaletteMsg:
+		a.focus.Remove(focus.AreaPalette)
+		return nil
+
+	case appctx.OpenNamespacePickerMsg:
+		opts := append([]string{"all"}, a.ctx.Namespaces...)
+		a.modal.OpenSelect(modals.KindSelectNamespace, "Switch Namespace", opts, a.ctx.Namespace)
+		a.focus.Push(focus.AreaModal)
+		return nil
+
+	case appctx.OpenContextPickerMsg:
+		if a.ctx.Client != nil {
+			a.modal.OpenSelect(modals.KindSelectContext, "Switch Kubernetes Context", a.ctx.Client.Contexts(), a.ctx.Client.CurrentContext())
+			a.focus.Push(focus.AreaModal)
+		}
+		return nil
+
+	case appctx.SwitchSkinMsg:
+		a.setToast("Skin switching available via built-in skins (Phase 5): "+msg.SkinName, false)
+		return nil
+
+	case appctx.OpenSelectorLogsMsg:
+		a.setToast("Selector log query queued: "+msg.Query, false)
+		return nil
+
+	case appctx.QuitAppMsg:
+		a.cleanup()
+		return tea.Quit
+
 	case appctx.PopPageMsg:
 		return a.popSubPage()
 
@@ -422,16 +487,17 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 			return a.router.Push(a.detail, a.ctx)
 		}
 		a.ctx.Loading = true
-		return a.fetchDetailOptsCmd(msg.Kind, msg.Namespace, msg.Name, false, false)
+		return a.fetchDetailTargetCmd(msg.Kind, msg.GVR, msg.Namespaced, msg.IsCRD, msg.Namespace, msg.Name, false, false)
 
 	case appctx.OpenYAMLMsg:
 		if msg.RawObj != nil {
 			a.yaml.SetObject(msg.Kind, msg.Namespace, msg.Name, msg.RawObj)
+			a.yaml.SetResourceMeta(msg.GVR, msg.Namespaced, msg.IsCRD)
 			a.yaml.Resize(a.ctx.Width, a.ctx.Height-3)
 			return a.router.Push(a.yaml, a.ctx)
 		}
 		a.ctx.Loading = true
-		return a.fetchDetailOptsCmd(msg.Kind, msg.Namespace, msg.Name, true, false)
+		return a.fetchDetailTargetCmd(msg.Kind, msg.GVR, msg.Namespaced, msg.IsCRD, msg.Namespace, msg.Name, true, false)
 
 	case appctx.OpenLogsMsg:
 		return a.fetchContainersForClusterCmd(msg.Cluster, msg.Kind, msg.Namespace, msg.Name, false)
@@ -592,7 +658,7 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		})
 
 	case appctx.LaunchEditorMsg:
-		return a.launchEditorCmd(msg.Kind, msg.Namespace, msg.Name, msg.YAMLContent, msg.FallbackObj)
+		return a.launchEditorCmd(msg.Kind, msg.GVR, msg.Namespaced, msg.IsCRD, msg.Namespace, msg.Name, msg.YAMLContent, msg.FallbackObj)
 
 	case appctx.SwitchNamespaceMsg:
 		a.tasks.CancelAll()
@@ -751,6 +817,51 @@ func (a *App) fetchNamespacesCmd() tea.Cmd {
 	})
 }
 
+func (a *App) refreshDiscoveryCmd() tea.Cmd {
+	if a.ctx.Client == nil || a.ctx.Registry == nil {
+		return nil
+	}
+	seq := a.ctx.ScopeGen
+	reg := a.ctx.Registry
+	return a.tasks.Run("discovery", 10*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		err := reg.Refresh(ctx)
+		return appctx.DiscoveryLoadedMsg{Seq: seq, Err: err}
+	})
+}
+
+func (a *App) fetchDynamicListCmd(meta *discovery.ResourceMeta) tea.Cmd {
+	if a.ctx.Client == nil || a.ctx.Client.DynamicClient() == nil || meta == nil {
+		return nil
+	}
+	ns := k8s.NormalizeNamespace(a.ctx.Namespace)
+	allNS := ns == metav1.NamespaceAll
+	seq := a.ctx.ScopeGen
+	return a.tasks.Run("list", 10*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
+		dyn := a.ctx.Client.DynamicClient()
+		var uList *unstructured.UnstructuredList
+		var err error
+		if meta.Namespaced && !allNS {
+			uList, err = dyn.Resource(meta.GVR).Namespace(ns).List(ctx, metav1.ListOptions{})
+		} else {
+			uList, err = dyn.Resource(meta.GVR).List(ctx, metav1.ListOptions{})
+		}
+		if err != nil {
+			return appctx.ListLoadedMsg{Seq: seq, Kind: k8s.ResourceKind(meta.Plural), Err: err}
+		}
+		ptrs := make([]*unstructured.Unstructured, len(uList.Items))
+		for i := range uList.Items {
+			ptrs[i] = &uList.Items[i]
+		}
+		rl := a.projector.Project(meta, ptrs, allNS, render.ProjectContext{})
+		return appctx.ListLoadedMsg{Seq: seq, Kind: rl.Kind, List: rl}
+	})
+}
+
+func isBuiltinEditKind(kind k8s.ResourceKind) bool {
+	_, _, ok := k8s.ResourceKindToGVR(kind)
+	return ok
+}
+
 func (a *App) switchContextCmd(ctxName string, jumpRef *k8s.ResourceRef) tea.Cmd {
 	if a.ctx.Client == nil {
 		return nil
@@ -762,6 +873,10 @@ func (a *App) switchContextCmd(ctxName string, jumpRef *k8s.ResourceRef) tea.Cmd
 }
 
 func (a *App) fetchDetailOptsCmd(kind k8s.ResourceKind, ns, name string, toYAML, quickInspect bool) tea.Cmd {
+	return a.fetchDetailTargetCmd(kind, schema.GroupVersionResource{}, ns != "", false, ns, name, toYAML, quickInspect)
+}
+
+func (a *App) fetchDetailTargetCmd(kind k8s.ResourceKind, gvr schema.GroupVersionResource, namespaced, isCRD bool, ns, name string, toYAML, quickInspect bool) tea.Cmd {
 	if a.ctx.Client == nil {
 		return nil
 	}
@@ -769,7 +884,29 @@ func (a *App) fetchDetailOptsCmd(kind k8s.ResourceKind, ns, name string, toYAML,
 	if quickInspect {
 		taskKey = "quick-inspect"
 	}
+	var meta *discovery.ResourceMeta
+	if a.activeMeta != nil && (gvr == a.activeMeta.GVR || isCRD) {
+		meta = a.activeMeta
+	} else if gvr.Resource != "" && a.ctx.Registry != nil {
+		if m, ok := a.ctx.Registry.ByGVR(gvr); ok {
+			meta = m
+		}
+	}
+	if meta == nil && gvr.Resource != "" && (isCRD || !isBuiltinEditKind(kind)) {
+		meta = &discovery.ResourceMeta{
+			GVR:        gvr,
+			Plural:     gvr.Resource,
+			Kind:       string(kind),
+			Namespaced: namespaced,
+			IsCRD:      true,
+		}
+	}
 	return a.tasks.Run(taskKey, 10*time.Second, func(ctx context.Context, reqID uint64) tea.Msg {
+		if meta != nil && meta.BuiltinKind == "" {
+			builder := render.NewGenericDetailBuilder(a.ctx.Client, a.ctx.Store)
+			d, err := builder.Build(ctx, meta, ns, name)
+			return appctx.DetailLoadedMsg{ReqID: reqID, Detail: d, ToYAML: toYAML, QuickInspect: quickInspect, Err: err}
+		}
 		d, err := a.ctx.Client.GetDetail(ctx, kind, ns, name)
 		return appctx.DetailLoadedMsg{ReqID: reqID, Detail: d, ToYAML: toYAML, QuickInspect: quickInspect, Err: err}
 	})
@@ -797,7 +934,7 @@ func (a *App) toggleQuickPane() tea.Cmd {
 		return nil
 	}
 	a.quick.OpenFor(sel.Kind, sel.Namespace, sel.Name)
-	return a.fetchDetailOptsCmd(sel.Kind, sel.Namespace, sel.Name, false, true)
+	return a.fetchDetailTargetCmd(sel.Kind, sel.GVR, sel.Namespaced, sel.IsCRD, sel.Namespace, sel.Name, false, true)
 }
 
 func (a *App) syncQuickPaneCmd() tea.Cmd {
@@ -817,7 +954,7 @@ func (a *App) syncQuickPaneCmd() tea.Cmd {
 		return nil
 	}
 	a.quick.OpenFor(sel.Kind, sel.Namespace, sel.Name)
-	return a.fetchDetailOptsCmd(sel.Kind, sel.Namespace, sel.Name, false, true)
+	return a.fetchDetailTargetCmd(sel.Kind, sel.GVR, sel.Namespaced, sel.IsCRD, sel.Namespace, sel.Name, false, true)
 }
 
 func (a *App) fetchContainersForClusterCmd(cluster string, kind k8s.ResourceKind, ns, name string, forExec bool) tea.Cmd {
@@ -980,8 +1117,14 @@ func (a *App) executeConfirmedAction(act appctx.ConfirmAction) tea.Cmd {
 	return a.tasks.Run("action", 12*time.Second, func(ctx context.Context, _ uint64) tea.Msg {
 		switch act.ActionType {
 		case "delete":
-			if err := a.ctx.Client.Delete(ctx, act.Kind, act.Namespace, act.Name, false); err != nil {
-				return appctx.ActionResultMsg{Err: err}
+			var derr error
+			if act.GVR.Resource != "" && (act.IsCRD || !isBuiltinEditKind(act.Kind)) {
+				derr = a.ctx.Client.DeleteDynamic(ctx, act.GVR, act.Namespaced, act.Namespace, act.Name, false)
+			} else {
+				derr = a.ctx.Client.Delete(ctx, act.Kind, act.Namespace, act.Name, false)
+			}
+			if derr != nil {
+				return appctx.ActionResultMsg{Err: derr}
 			}
 			return appctx.ActionResultMsg{Msg: fmt.Sprintf("Deleted %s %s", act.Kind, act.Name)}
 		case "restart":
@@ -1056,7 +1199,7 @@ func (a *App) launchExecCmd(ns, podName, container string) tea.Cmd {
 	})
 }
 
-func (a *App) launchEditorCmd(kind k8s.ResourceKind, ns, name, yamlContent string, fallbackObj any) tea.Cmd {
+func (a *App) launchEditorCmd(kind k8s.ResourceKind, gvr schema.GroupVersionResource, namespaced, isCRD bool, ns, name, yamlContent string, fallbackObj any) tea.Cmd {
 	editorParts := parseEditorCommand(os.Getenv("EDITOR"))
 	if yamlContent == "" && fallbackObj != nil {
 		yamlContent, _ = format.RenderObjectYAML(fallbackObj, true)
@@ -1070,12 +1213,15 @@ func (a *App) launchEditorCmd(kind k8s.ResourceKind, ns, name, yamlContent strin
 	c := exec.Command(editorParts[0], args...)
 	return tea.ExecProcess(c, func(err error) tea.Msg {
 		return appctx.EditorFinishedMsg{
-			Kind:      kind,
-			Namespace: ns,
-			Name:      name,
-			TempFile:  tmpPath,
-			OrigYAML:  orig,
-			Err:       err,
+			Kind:       kind,
+			GVR:        gvr,
+			Namespaced: namespaced,
+			IsCRD:      isCRD,
+			Namespace:  ns,
+			Name:       name,
+			TempFile:   tmpPath,
+			OrigYAML:   orig,
+			Err:        err,
 		}
 	})
 }

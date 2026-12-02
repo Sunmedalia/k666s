@@ -114,6 +114,7 @@ func (dp *DetailPage) SetDetail(d *k8s.ResourceDetail, allFindings []diag.Findin
 			}
 		}
 		dp.yaml.SetObject(d.Kind, d.Namespace, d.Name, d.RawObject)
+		dp.yaml.SetResourceMeta(d.GVR, d.Namespaced, d.IsCRD)
 	}
 
 	dp.tabs = []detailTabDef{{kind: TabSummary, label: "Summary"}}

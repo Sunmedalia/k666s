@@ -11,6 +11,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"k666s/internal/diag"
 	"k666s/internal/k8s"
+	"k666s/internal/k8s/discovery"
+	"k666s/internal/k8s/render"
 	"k666s/internal/k8s/store"
 	"k666s/internal/tui/appctx"
 	"k666s/internal/tui/components"
@@ -39,9 +41,12 @@ type App struct {
 	noWatch         bool
 	watchCh         <-chan store.WatchBatch
 	activeKind      k8s.ResourceKind
+	activeMeta      *discovery.ResourceMeta
+	projector       *render.CompositeProjector
 
 	sidebar  *components.Sidebar
 	quick    *components.QuickPane
+	palette  *components.CommandPalette
 	modal    *modals.Host
 	table    *pages.TablePage
 	overview *pages.OverviewPage
@@ -76,6 +81,7 @@ func NewAppWithOptions(client *k8s.Client, namespace string, refresh time.Durati
 	}
 	ctx := &appctx.Context{
 		Client:    client,
+		Registry:  discovery.NewRegistry(client),
 		Namespace: namespace,
 		ReadOnly:  client != nil && client.ReadOnly(),
 		ScopeGen:  1,
@@ -94,8 +100,10 @@ func NewAppWithOptions(client *k8s.Client, namespace string, refresh time.Durati
 		refreshInterval: refresh,
 		noWatch:         opts.NoWatch,
 		activeKind:      k8s.KindPods,
+		projector:       render.NewCompositeProjector(),
 		sidebar:         components.NewSidebar(ctx),
 		quick:           components.NewQuickPane(ctx),
+		palette:         components.NewCommandPalette(ctx),
 		modal:           modals.NewHost(ctx),
 		table:           tablePage,
 		overview:        pages.NewOverviewPage(ctx),
@@ -125,9 +133,11 @@ func (a *App) IRPage() *pages.IRPage          { return a.ir }
 func (a *App) DetailPage() *pages.DetailPage  { return a.detail }
 func (a *App) LogPage() *pages.LogPage        { return a.logs }
 func (a *App) YAMLPage() *pages.YAMLPage      { return a.yaml }
-func (a *App) QuickPane() *components.QuickPane { return a.quick }
-func (a *App) Sidebar() *components.Sidebar   { return a.sidebar }
-func (a *App) ModalHost() *modals.Host        { return a.modal }
+func (a *App) QuickPane() *components.QuickPane     { return a.quick }
+func (a *App) Sidebar() *components.Sidebar         { return a.sidebar }
+func (a *App) Palette() *components.CommandPalette  { return a.palette }
+func (a *App) ModalHost() *modals.Host              { return a.modal }
+func (a *App) ActiveMeta() *discovery.ResourceMeta  { return a.activeMeta }
 
 // Init kicks off initial cluster data sync (Informer/Watch by default, or polling with --no-watch).
 func (a *App) Init() tea.Cmd {
@@ -142,6 +152,7 @@ func (a *App) Init() tea.Cmd {
 		cmds := []tea.Cmd{
 			a.startWatchScopeCmd(),
 			a.fetchNamespacesCmd(),
+			a.refreshDiscoveryCmd(),
 		}
 		if !isSnapshotBackedKind(a.activeKind) {
 			cmds = append(cmds, a.fetchListCmd(a.activeKind))
@@ -151,6 +162,7 @@ func (a *App) Init() tea.Cmd {
 	cmds := []tea.Cmd{
 		a.fetchSnapshotCmd(),
 		a.fetchNamespacesCmd(),
+		a.refreshDiscoveryCmd(),
 		a.tickCmd(),
 	}
 	if !isSnapshotBackedKind(a.activeKind) {
@@ -167,6 +179,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.ctx.Width = msg.Width
 		a.ctx.Height = msg.Height
 		a.modal.SetSize(msg.Width, msg.Height)
+		a.palette.SetSize(msg.Width, msg.Height)
 		a.syncPageSizes()
 		return a, nil
 	case tea.KeyMsg:
@@ -194,15 +207,26 @@ func (a *App) handleKey(msg tea.KeyMsg) tea.Cmd {
 		_, cmd := a.modal.Update(msg)
 		return cmd
 	}
+	// Layer 1.5: Command Palette (:) strictly captures all keys above pages.
+	if a.palette.IsOpen() || a.focus.Top() == focus.AreaPalette {
+		_, cmd := a.palette.Update(msg)
+		return cmd
+	}
 	// Layer 2: Active page inline text/sort input captures keys before global hotkeys.
 	cur := a.router.Current()
 	if cur != nil && cur.CapturingInput() {
 		return a.router.UpdateCurrent(msg)
 	}
-	// Layer 3: Universal shortcuts (?, q).
+	// Layer 3: Universal shortcuts (?, :, q).
 	if key.Matches(msg, a.keys.Help) {
 		a.modal.OpenHelp()
 		a.focus.Push(focus.AreaModal)
+		return nil
+	}
+	if key.Matches(msg, a.keys.CommandPalette) && a.isRootView() {
+		a.palette.SetSize(a.ctx.Width, a.ctx.Height)
+		a.palette.Open()
+		a.focus.Push(focus.AreaPalette)
 		return nil
 	}
 	if key.Matches(msg, a.keys.Quit) {
@@ -422,10 +446,11 @@ func (a *App) rootPageForKind(kind k8s.ResourceKind) router.Page {
 }
 
 func (a *App) switchKind(kind k8s.ResourceKind) tea.Cmd {
-	if a.activeKind == kind && a.isRootView() && a.table.List() != nil && kind != k8s.KindOverview && kind != k8s.KindHealth {
+	if a.activeKind == kind && a.activeMeta == nil && a.isRootView() && a.table.List() != nil && kind != k8s.KindOverview && kind != k8s.KindHealth {
 		return nil
 	}
 	a.activeKind = kind
+	a.activeMeta = nil
 	a.sidebar.SelectKind(kind)
 	a.quick.Close()
 	a.tasks.Cancel("quick-inspect")
@@ -464,6 +489,45 @@ func (a *App) switchKind(kind k8s.ResourceKind) tea.Cmd {
 	return a.fetchListCmd(kind)
 }
 
+func (a *App) switchResourceMeta(meta *discovery.ResourceMeta) tea.Cmd {
+	if meta == nil {
+		return nil
+	}
+	if meta.BuiltinKind != "" {
+		return a.switchKind(meta.BuiltinKind)
+	}
+	a.activeKind = k8s.ResourceKind(meta.Plural)
+	a.activeMeta = meta
+	a.sidebar.SelectKind(a.activeKind)
+	a.quick.Close()
+	a.tasks.Cancel("quick-inspect")
+	if a.focus.Base() == focus.AreaQuick {
+		a.focus.SetBase(focus.AreaMain)
+	}
+	a.table.SetKind(a.activeKind)
+	title := meta.DisplayName()
+	if meta.GVR.Group != "" {
+		title = fmt.Sprintf("%s (%s/%s)", title, meta.GVR.Group, meta.GVR.Version)
+	}
+	a.table.SetTitleOverride(title)
+	a.table.ResetState()
+	a.router.Reset(a.table, a.ctx)
+	a.syncPageSizes()
+
+	// Prefer live SharedInformer cache when ClusterStore is active; otherwise fetch dynamically.
+	if a.ctx.Store != nil {
+		_ = a.ctx.Store.EnsureGVR(meta.GVR, meta.Namespaced)
+		if objs, _, err := a.ctx.Store.ListUnstructured(meta.GVR, a.ctx.Namespace); err == nil && len(objs) > 0 {
+			allNS := a.ctx.Namespace == "" || a.ctx.Namespace == "all"
+			a.table.SetData(a.projector.Project(meta, objs, allNS, render.ProjectContext{}))
+			return nil
+		}
+	}
+	a.table.ClearList()
+	a.ctx.Loading = true
+	return a.fetchDynamicListCmd(meta)
+}
+
 func (a *App) jumpToRelation(rel *k8s.ResourceRef) tea.Cmd {
 	if rel == nil {
 		return nil
@@ -499,6 +563,10 @@ func (a *App) View() string {
 	if a.modal.IsOpen() {
 		a.modal.SetSize(a.ctx.Width, a.ctx.Height)
 		return a.modal.View()
+	}
+	if a.palette.IsOpen() {
+		a.palette.SetSize(a.ctx.Width, a.ctx.Height)
+		return a.palette.View()
 	}
 
 	breadcrumb := ""

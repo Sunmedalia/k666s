@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"k666s/internal/k8s"
+	"k666s/internal/k8s/discovery"
 	"k666s/internal/tui/appctx"
 	"k666s/internal/tui/styles"
 )
@@ -16,6 +17,7 @@ type NavEntry struct {
 	IsHeader bool
 	Title    string
 	Kind     k8s.ResourceKind
+	Meta     *discovery.ResourceMeta
 	Hotkey   string
 }
 
@@ -156,6 +158,41 @@ func (s *Sidebar) Move(delta int) k8s.ResourceKind {
 	return s.CurrentKind()
 }
 
+// SetCRDs appends a dynamic CUSTOM RESOURCES (CRDs) section at the bottom of the sidebar.
+func (s *Sidebar) SetCRDs(crds []*discovery.ResourceMeta) {
+	if len(crds) == 0 {
+		s.SetDynamicEntries("", nil)
+		return
+	}
+	dyn := make([]NavEntry, 0, len(crds))
+	for _, m := range crds {
+		title := m.Kind
+		if title == "" {
+			title = m.Plural
+		}
+		dyn = append(dyn, NavEntry{
+			Title: title,
+			Kind:  k8s.ResourceKind(m.Plural),
+			Meta:  m,
+		})
+	}
+	s.SetDynamicEntries("CUSTOM RESOURCES", dyn)
+}
+
+func (s *Sidebar) currentEntry() NavEntry {
+	if s.cursor >= 0 && s.cursor < len(s.entries) && !s.entries[s.cursor].IsHeader {
+		return s.entries[s.cursor]
+	}
+	return NavEntry{Kind: k8s.KindPods}
+}
+
+func (s *Sidebar) emitEntryNav(e NavEntry) tea.Cmd {
+	if e.Meta != nil {
+		return appctx.EmitCmd(s.ctx, appctx.NavigateResourceMsg{Meta: e.Meta})
+	}
+	return appctx.EmitCmd(s.ctx, appctx.NavigateKindMsg{Kind: e.Kind})
+}
+
 // Update handles keyboard navigation when Sidebar is focused.
 func (s *Sidebar) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	km, ok := msg.(tea.KeyMsg)
@@ -164,16 +201,15 @@ func (s *Sidebar) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	switch km.String() {
 	case "up", "k":
-		kind := s.Move(-1)
-		return s, appctx.EmitCmd(s.ctx, appctx.NavigateKindMsg{Kind: kind})
+		s.Move(-1)
+		return s, s.emitEntryNav(s.currentEntry())
 	case "down", "j":
-		kind := s.Move(1)
-		return s, appctx.EmitCmd(s.ctx, appctx.NavigateKindMsg{Kind: kind})
+		s.Move(1)
+		return s, s.emitEntryNav(s.currentEntry())
 	case "enter", "right", "l":
-		kind := s.CurrentKind()
 		return s, tea.Batch(
 			appctx.EmitCmd(s.ctx, appctx.FocusMainMsg{}),
-			appctx.EmitCmd(s.ctx, appctx.NavigateKindMsg{Kind: kind}),
+			s.emitEntryNav(s.currentEntry()),
 		)
 	}
 	return s, nil

@@ -21,6 +21,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -347,6 +348,13 @@ func TestReadOnlyBlocksMutatingOperations(t *testing.T) {
 	}
 	if _, err := cl.RunNodeProbePod(ctx, "node1", "kube-system", "busybox:1.36", []string{"/bin/sh", "-c", "id"}); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("expected ErrReadOnly on RunNodeProbePod, got %v", err)
+	}
+	crdGVR := schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
+	if err := cl.DeleteDynamic(ctx, crdGVR, true, "prod", "web-tls", false); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly on DeleteDynamic, got %v", err)
+	}
+	if err := cl.ApplyYAMLDynamic(ctx, crdGVR, true, "prod", "web-tls", "apiVersion: cert-manager.io/v1\nkind: Certificate\n"); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly on ApplyYAMLDynamic, got %v", err)
 	}
 }
 

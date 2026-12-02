@@ -91,6 +91,7 @@ const FullHelpText = `GLOBAL NAVIGATION (VIM hjkl = Left / Down / Up / Right)
   1 ~ 9, 0        Quick jump:
                   1 Overview | 2 Health | 0 IR Hunt | 3 Pods | 4 Deploy | 5 Svc | 6 CM | 7 Nodes | 8 Events | 9 SA
   n / c / r       Switch Namespace / Switch Context / Refresh now
+  :               Command Palette (fuzzy jump to Pods, CRDs, :ns, :ctx, :logs, :skin)
   ? / q / Ctrl+C  Help / Back or Quit
 
 INCIDENT RESPONSE & INTRUSION HUNT (0 IR HUNT)

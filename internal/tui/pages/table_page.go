@@ -397,6 +397,7 @@ func (tp *TablePage) HelpBindings(readOnly bool) []key.Binding {
 	h = append(h,
 		keys.Hint("/", "Filter"),
 		keys.Hint("!", "Abnormal"),
+		keys.Hint(":", "Cmd"),
 		keys.Hint("?", "Help"),
 	)
 	return h
@@ -470,11 +471,25 @@ func (tp *TablePage) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return tp, appctx.EmitCmd(tp.ctx, appctx.ToggleQuickPaneMsg{})
 	case "enter", "d":
 		if sel := tp.Selected(); sel != nil {
-			return tp, appctx.EmitCmd(tp.ctx, appctx.OpenDetailMsg{Kind: sel.Kind, Namespace: sel.Namespace, Name: sel.Name})
+			return tp, appctx.EmitCmd(tp.ctx, appctx.OpenDetailMsg{
+				Kind:       sel.Kind,
+				GVR:        sel.GVR,
+				Namespaced: sel.Namespaced,
+				IsCRD:      sel.IsCRD,
+				Namespace:  sel.Namespace,
+				Name:       sel.Name,
+			})
 		}
 	case "y":
 		if sel := tp.Selected(); sel != nil {
-			return tp, appctx.EmitCmd(tp.ctx, appctx.OpenYAMLMsg{Kind: sel.Kind, Namespace: sel.Namespace, Name: sel.Name})
+			return tp, appctx.EmitCmd(tp.ctx, appctx.OpenYAMLMsg{
+				Kind:       sel.Kind,
+				GVR:        sel.GVR,
+				Namespaced: sel.Namespaced,
+				IsCRD:      sel.IsCRD,
+				Namespace:  sel.Namespace,
+				Name:       sel.Name,
+			})
 		}
 	case "l", "L":
 		if sel := tp.Selected(); sel != nil {
@@ -608,6 +623,9 @@ func (tp *TablePage) promptDeleteSelected() tea.Cmd {
 		Action: appctx.ConfirmAction{
 			ActionType: "delete",
 			Kind:       sel.Kind,
+			GVR:        sel.GVR,
+			Namespaced: sel.Namespaced,
+			IsCRD:      sel.IsCRD,
 			Namespace:  sel.Namespace,
 			Name:       sel.Name,
 			Message:    fmt.Sprintf("Permanently delete %s [%s]? This action cannot be undone.", sel.Kind.DisplayName(), target),

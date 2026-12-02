@@ -3,15 +3,22 @@ package appctx
 import (
 	"time"
 
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k666s/internal/diag"
 	"k666s/internal/ir"
 	"k666s/internal/k8s"
+	"k666s/internal/k8s/discovery"
 	"k666s/internal/k8s/store"
 )
 
 // ---- Inbound Async Results ----
 
 type TickMsg time.Time
+
+type DiscoveryLoadedMsg struct {
+	Seq uint64
+	Err error
+}
 
 type WatchBatchMsg struct {
 	Batch  store.WatchBatch
@@ -86,12 +93,15 @@ type ActionResultMsg struct {
 }
 
 type EditorFinishedMsg struct {
-	Kind      k8s.ResourceKind
-	Namespace string
-	Name      string
-	TempFile  string
-	OrigYAML  string
-	Err       error
+	Kind       k8s.ResourceKind
+	GVR        schema.GroupVersionResource
+	Namespaced bool
+	IsCRD      bool
+	Namespace  string
+	Name       string
+	TempFile   string
+	OrigYAML   string
+	Err        error
 }
 
 type ExecFinishedMsg struct {
@@ -131,18 +141,44 @@ type NavigateKindMsg struct {
 	Kind k8s.ResourceKind
 }
 
+type NavigateResourceMsg struct {
+	Meta *discovery.ResourceMeta
+}
+
+type ClosePaletteMsg struct{}
+
+type OpenNamespacePickerMsg struct{}
+
+type OpenContextPickerMsg struct{}
+
+type SwitchSkinMsg struct {
+	SkinName string
+}
+
+type OpenSelectorLogsMsg struct {
+	Query string
+}
+
+type QuitAppMsg struct{}
+
 type OpenDetailMsg struct {
-	Kind      k8s.ResourceKind
-	Namespace string
-	Name      string
-	Detail    *k8s.ResourceDetail // optional already-loaded detail (e.g., from QuickPane)
+	Kind       k8s.ResourceKind
+	GVR        schema.GroupVersionResource
+	Namespaced bool
+	IsCRD      bool
+	Namespace  string
+	Name       string
+	Detail     *k8s.ResourceDetail // optional already-loaded detail (e.g., from QuickPane)
 }
 
 type OpenYAMLMsg struct {
-	Kind      k8s.ResourceKind
-	Namespace string
-	Name      string
-	RawObj    any // optional already-loaded object
+	Kind       k8s.ResourceKind
+	GVR        schema.GroupVersionResource
+	Namespaced bool
+	IsCRD      bool
+	Namespace  string
+	Name       string
+	RawObj     any // optional already-loaded object
 }
 
 type OpenLogsMsg struct {
@@ -176,9 +212,12 @@ type FocusSidebarMsg struct{}
 type FocusMainMsg struct{}
 
 type ConfirmAction struct {
-	ActionType string // "delete", "restart", "cordon", "uncordon", "quarantine", "unquarantine"
+	ActionType string // "delete", "restart", "cordon", "uncordon", "quarantine", "unquarantine", "plugin"
 	Cluster    string
 	Kind       k8s.ResourceKind
+	GVR        schema.GroupVersionResource
+	Namespaced bool
+	IsCRD      bool
 	Namespace  string
 	Name       string
 	Message    string
@@ -280,6 +319,9 @@ type CollectEvidenceMsg struct {
 
 type LaunchEditorMsg struct {
 	Kind        k8s.ResourceKind
+	GVR         schema.GroupVersionResource
+	Namespaced  bool
+	IsCRD       bool
 	Namespace   string
 	Name        string
 	YAMLContent string

@@ -7,6 +7,7 @@ import (
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k666s/internal/format"
 	"k666s/internal/k8s"
 	"k666s/internal/tui/appctx"
@@ -19,6 +20,9 @@ import (
 type YAMLPage struct {
 	ctx        *appctx.Context
 	kind       k8s.ResourceKind
+	gvr        schema.GroupVersionResource
+	namespaced bool
+	isCRD      bool
 	namespace  string
 	name       string
 	rawObj     any
@@ -63,6 +67,9 @@ func (yp *YAMLPage) SetSize(w, h int) {
 
 func (yp *YAMLPage) SetObject(kind k8s.ResourceKind, namespace, name string, rawObj any) {
 	yp.kind = kind
+	yp.gvr = schema.GroupVersionResource{}
+	yp.namespaced = namespace != ""
+	yp.isCRD = false
 	yp.namespace = namespace
 	yp.name = name
 	yp.rawObj = rawObj
@@ -72,6 +79,12 @@ func (yp *YAMLPage) SetObject(kind k8s.ResourceKind, namespace, name string, raw
 	if yp.ready {
 		yp.vp.GotoTop()
 	}
+}
+
+func (yp *YAMLPage) SetResourceMeta(gvr schema.GroupVersionResource, namespaced, isCRD bool) {
+	yp.gvr = gvr
+	yp.namespaced = namespaced
+	yp.isCRD = isCRD
 }
 
 func (yp *YAMLPage) ToggleCompact() {
@@ -180,6 +193,9 @@ func (yp *YAMLPage) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return yp, appctx.EmitCmd(yp.ctx, appctx.LaunchEditorMsg{
 			Kind:        yp.kind,
+			GVR:         yp.gvr,
+			Namespaced:  yp.namespaced,
+			IsCRD:       yp.isCRD,
 			Namespace:   yp.namespace,
 			Name:        yp.name,
 			YAMLContent: yp.rawYAML,
