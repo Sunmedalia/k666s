@@ -9,6 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"k666s/internal/diag"
+	"k666s/internal/ir"
 	"k666s/internal/k8s"
 )
 
@@ -65,9 +66,9 @@ func TestSidebarOrderHasRBACAtBottom(t *testing.T) {
 			hotkeys = append(hotkeys, e.hotkey)
 		}
 	}
-	want := "1,2,3,4,5,6,7,8,9"
+	want := "1,2,0,3,4,5,6,7,8,9"
 	if got := strings.Join(hotkeys, ","); got != want {
-		t.Fatalf("sidebar hotkeys not in numeric order: got %s, want %s", got, want)
+		t.Fatalf("sidebar hotkeys not in expected order: got %s, want %s", got, want)
 	}
 	last := navEntries[len(navEntries)-1]
 	if last.kind != k8s.KindClusterRoleBindings {
@@ -555,5 +556,296 @@ func TestSpaceQuickInspectIngressConfig(t *testing.T) {
 	scrolled := app.View()
 	if !strings.Contains(scrolled, "Annotations") || !strings.Contains(scrolled, "rewrite-target") {
 		t.Errorf("Ingress Quick Inspect scrolled view missing Annotations / rewrite-target")
+	}
+
+	// Verify hjkl inside focusQuick: l switches to Right (Relations), h switches back to Left
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.quick.activeSide != 1 {
+		t.Fatalf("expected 'l' in focusQuick to focus Right pane (1), got %d", app.quick.activeSide)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	if app.quick.activeSide != 0 {
+		t.Fatalf("expected 'h' in focusQuick to focus Left pane (0), got %d", app.quick.activeSide)
+	}
+}
+
+func TestIRWorkspaceAndHJKLTabNavigation(t *testing.T) {
+	app := NewApp(nil, "all", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// Test sidebar hjkl: h focuses sidebar, l returns right to main
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	if app.focus != focusSidebar {
+		t.Fatalf("expected 'h' in main table to focus sidebar, got %v", app.focus)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.focus != focusMain {
+		t.Fatalf("expected 'l' in sidebar to focus main, got %v", app.focus)
+	}
+
+	// Press '0' to enter IR Hunt workspace
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'0'}})
+	if app.activeKind != k8s.KindIR {
+		t.Fatalf("expected KindIR after pressing '0', got %s", app.activeKind)
+	}
+
+	now := time.Now()
+	app.Update(irScanLoadedMsg{
+		report: &ir.MultiIRReport{
+			GeneratedAt: now,
+			Namespace:   "all",
+			Clusters:    []ir.ClusterStatus{{Cluster: "k8s-local-vm", Nodes: 3, Pods: 21, Critical: 1}},
+			Findings: []ir.IRFinding{
+				{
+					Cluster:     "k8s-local-vm",
+					Severity:    ir.SeverityCritical,
+					Category:    "Escape",
+					MITRE:       "T1611 Escape to Host",
+					Kind:        k8s.KindPods,
+					Namespace:   "default",
+					Name:        "pwn-pod",
+					Title:       "Privileged container (exploit)",
+					Evidence:    "privileged=true on k8s-node1",
+					Remediation: "Quarantine immediately",
+				},
+			},
+			Timeline: []ir.TimelineEvent{
+				{Time: now, Cluster: "k8s-local-vm", Source: "Pod", Kind: k8s.KindPods, Namespace: "default", Name: "pwn-pod", Action: "Created", Severity: ir.SeverityMedium, Detail: "node=k8s-node1"},
+			},
+			NodeRisks: []ir.NodeRisk{
+				{Cluster: "k8s-local-vm", NodeName: "k8s-node1", InternalIP: "192.168.1.10", TotalPods: 8, PrivilegedPods: 1, RiskLevel: ir.SeverityHigh, RiskSummary: "1 privileged"},
+			},
+			CriticalCount: 1,
+		},
+	})
+
+	// Test h / l switching across the 4 IR sub-tabs
+	if app.ir.activeTab != irTabFindings {
+		t.Fatalf("expected initial IR tab Findings, got %v", app.ir.activeTab)
+	}
+	v0 := app.View()
+	assertNoCJK(t, v0)
+	if !strings.Contains(v0, "T1611 Escape to Host") || !strings.Contains(v0, "pwn-pod") {
+		t.Errorf("IR Findings tab missing expected finding")
+	}
+
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.ir.activeTab != irTabTimeline {
+		t.Fatalf("expected 'l' to advance IR tab to Timeline, got %v", app.ir.activeTab)
+	}
+	assertNoCJK(t, app.View())
+
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.ir.activeTab != irTabLiveHunt {
+		t.Fatalf("expected 'l' to advance IR tab to LiveHunt, got %v", app.ir.activeTab)
+	}
+	assertNoCJK(t, app.View())
+
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.ir.activeTab != irTabNodes {
+		t.Fatalf("expected 'l' to advance IR tab to Nodes, got %v", app.ir.activeTab)
+	}
+	vNodes := app.View()
+	assertNoCJK(t, vNodes)
+	if !strings.Contains(vNodes, "k8s-node1") {
+		t.Errorf("IR Nodes tab missing k8s-node1")
+	}
+
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	if app.ir.activeTab != irTabLiveHunt {
+		t.Fatalf("expected 'h' to move IR tab left back to LiveHunt, got %v", app.ir.activeTab)
+	}
+
+	// Open Live Hunt modal with 'H' and verify rendering + Esc close
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'H'}})
+	if app.modal.kind != modalIRHunt {
+		t.Fatalf("expected modalIRHunt after 'H', got %v", app.modal.kind)
+	}
+	assertNoCJK(t, app.View())
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.modal.kind != modalNone {
+		t.Fatalf("expected Esc to close modalIRHunt")
+	}
+
+	// Test DetailView h / l tab switching
+	app.Update(detailLoadedMsg{
+		detail: &k8s.ResourceDetail{
+			Kind:      k8s.KindPods,
+			Namespace: "default",
+			Name:      "pwn-pod",
+			Status:    "Running",
+		},
+	})
+	if app.mode != modeDetail || app.detail.activeTab() != tabSummary {
+		t.Fatalf("expected DetailView on tabSummary, mode=%v tab=%v", app.mode, app.detail.activeTab())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.detail.activeTab() != tabYAML {
+		t.Fatalf("expected 'l' in DetailView to switch right to tabYAML, got %v", app.detail.activeTab())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	if app.detail.activeTab() != tabSummary {
+		t.Fatalf("expected 'h' in DetailView to switch left back to tabSummary, got %v", app.detail.activeTab())
+	}
+}
+
+func TestLogBatchIncrementalAppendAndEviction(t *testing.T) {
+	app := NewApp(nil, "default", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
+	app.mode = modeLogs
+	app.logs.open(k8s.KindPods, "default", "api-0", []string{"api"})
+	app.logs.maxLines = 50
+	app.logs.streamID = 7
+	app.logs.resize(100, 17)
+
+	batch1 := make([]k8s.LogLine, 40)
+	for i := range batch1 {
+		batch1[i] = k8s.LogLine{Timestamp: "10:00:00.000", Text: fmt.Sprintf("line-%03d", i)}
+	}
+	app.Update(logBatchMsg{streamID: 7, lines: batch1})
+	if len(app.logs.rawLines) != 40 || len(app.logs.renderedLines) != 40 {
+		t.Fatalf("expected 40 raw/rendered lines after batch1, got raw=%d rendered=%d", len(app.logs.rawLines), len(app.logs.renderedLines))
+	}
+
+	// Second batch triggers eviction to maxLines=50
+	batch2 := make([]k8s.LogLine, 25)
+	for i := range batch2 {
+		batch2[i] = k8s.LogLine{Timestamp: "10:00:01.000", Text: fmt.Sprintf("line-%03d", 40+i)}
+	}
+	app.Update(logBatchMsg{streamID: 7, lines: batch2})
+	if len(app.logs.rawLines) != 50 || app.logs.rawLines[0].Text != "line-015" || app.logs.rawLines[49].Text != "line-064" {
+		t.Fatalf("unexpected eviction window: len=%d first=%s last=%s", len(app.logs.rawLines), app.logs.rawLines[0].Text, app.logs.rawLines[len(app.logs.rawLines)-1].Text)
+	}
+
+	// Stale streamID must be ignored
+	app.Update(logBatchMsg{streamID: 6, lines: []k8s.LogLine{{Text: "stale-line"}}})
+	if app.logs.rawLines[49].Text != "line-064" {
+		t.Fatalf("stale stream batch should have been ignored")
+	}
+}
+
+func TestStaleScopeSeqDroppedAndMultiClusterIRModalAndEditorParsing(t *testing.T) {
+	app := NewApp(nil, "all", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	oldSeq := app.scopeSeq
+
+	// Simulate namespace switch bumping scopeSeq
+	app.bumpScope()
+	app.namespace = "prod"
+	app.Update(listLoadedMsg{seq: oldSeq, kind: k8s.KindPods, list: samplePodList()})
+	if app.table.list != nil {
+		t.Fatalf("stale listLoadedMsg with old seq must be dropped")
+	}
+
+	// Multi-cluster IR quarantine modal must retain target cluster name
+	app.activeKind = k8s.KindIR
+	app.Update(irScanLoadedMsg{
+		report: &ir.MultiIRReport{
+			Clusters: []ir.ClusterStatus{{Cluster: "cluster-b"}},
+			Findings: []ir.IRFinding{
+				{
+					Cluster: "cluster-b", Severity: ir.SeverityCritical, Category: "Escape",
+					Kind: k8s.KindPods, Namespace: "prod", Name: "evil-pod", Title: "Privileged",
+				},
+			},
+			CriticalCount: 1,
+		},
+	})
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}})
+	if app.modal.kind != modalConfirm || app.modal.confirm.cluster != "cluster-b" || app.modal.confirm.name != "evil-pod" {
+		t.Fatalf("expected quarantine confirm modal to carry cluster='cluster-b', got %+v", app.modal.confirm)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Modal IR Hunt Mode 3 lets user edit explicit trusted Probe Image via Tab (no untrusted snapshot auto-pick)
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'H'}})
+	app.Update(tea.KeyMsg{Type: tea.KeyDown}) // Mode 1
+	app.Update(tea.KeyMsg{Type: tea.KeyDown}) // Mode 2 (Deep Node Probe)
+	if app.modal.irHuntMode != 2 || app.modal.irProbeImage != "busybox:1.36" {
+		t.Fatalf("expected Mode 2 with default busybox:1.36, got mode=%d img=%q", app.modal.irHuntMode, app.modal.irProbeImage)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.modal.irHuntFocus != 1 {
+		t.Fatalf("expected Tab in Mode 2 to focus Probe Image field")
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'-'}, })
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'o'}, })
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}, })
+	if app.modal.irProbeImage != "busybox:1.36-ok" {
+		t.Fatalf("expected Probe Image editable in modal, got %q", app.modal.irProbeImage)
+	}
+	v := app.View()
+	assertNoCJK(t, v)
+	if !strings.Contains(v, "busybox:1.36-ok") {
+		t.Errorf("IR Hunt modal view missing edited Probe Image")
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Verify $EDITOR parsing with flags
+	parts := parseEditorCommand("code --wait -n")
+	if len(parts) != 3 || parts[0] != "code" || parts[1] != "--wait" || parts[2] != "-n" {
+		t.Fatalf("unexpected parseEditorCommand result: %v", parts)
+	}
+}
+
+func TestLargeTableBottomJumpAndConfigKeyScrolling(t *testing.T) {
+	app := NewApp(nil, "all", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+
+	items := make([]k8s.ResourceItem, 2000)
+	for i := range items {
+		name := fmt.Sprintf("workload-pod-%04d", i)
+		items[i] = k8s.ResourceItem{
+			Kind:       k8s.KindPods,
+			Namespace:  "default",
+			Name:       name,
+			Status:     "Running",
+			Health:     k8s.HealthOK,
+			Cells:      []string{"default", name, "1/1", "Running"},
+			SearchText: name,
+		}
+	}
+	app.Update(listLoadedMsg{
+		kind: k8s.KindPods,
+		list: &k8s.ResourceList{
+			Kind: k8s.KindPods,
+			Columns: []k8s.TableColumn{
+				{Title: "NAMESPACE", Weight: 12, Min: 10},
+				{Title: "NAME", Weight: 30, Min: 16},
+				{Title: "READY", Weight: 8, Min: 6},
+				{Title: "STATUS", Weight: 14, Min: 10},
+			},
+			Items: items,
+		},
+	})
+
+	start := time.Now()
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	out := app.View()
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("jumping to bottom of 2000-row table took too long: %v", elapsed)
+	}
+	if !strings.Contains(out, "workload-pod-1999") {
+		t.Fatalf("expected last row workload-pod-1999 to be visible after G")
+	}
+
+	// ConfigMap detail with 40 keys -> navigate to last key and verify it scrolls into view
+	entries := make([]k8s.ConfigEntry, 40)
+	for i := range entries {
+		entries[i] = k8s.ConfigEntry{Key: fmt.Sprintf("key-%02d.yaml", i), RawBytes: []byte("val: true")}
+	}
+	app.Update(detailLoadedMsg{detail: &k8s.ResourceDetail{
+		Kind:          k8s.KindConfigMaps,
+		Namespace:     "default",
+		Name:          "big-cm",
+		Status:        "Ready",
+		ConfigEntries: entries,
+	}})
+	// Up from 0 wraps to last key (index 39: key-39.yaml)
+	app.Update(tea.KeyMsg{Type: tea.KeyUp})
+	cmView := app.View()
+	assertNoCJK(t, cmView)
+	if !strings.Contains(cmView, "key-39.yaml") {
+		t.Fatalf("expected wrapped key-39.yaml to scroll into ConfigMap key pane")
 	}
 }

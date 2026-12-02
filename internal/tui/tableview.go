@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 	"k666s/internal/k8s"
 )
 
@@ -414,15 +415,15 @@ func (tv *tableView) ensureVisibleWrapped(colWidths []int, bodyH int) {
 	if tv.cursor < tv.offset {
 		tv.offset = tv.cursor
 	}
-	for tv.offset < tv.cursor {
-		needed := 0
-		for i := tv.offset; i <= tv.cursor; i++ {
-			needed += wrappedRowHeight(tv.filtered[i], colWidths)
-		}
-		if needed <= bodyH {
+	// Walk backwards from cursor at most bodyH screen lines (O(bodyH) instead of O(N^2)).
+	needed := 0
+	for i := tv.cursor; i >= tv.offset; i-- {
+		h := wrappedRowHeight(tv.filtered[i], colWidths)
+		if needed+h > bodyH && i < tv.cursor {
+			tv.offset = i + 1
 			break
 		}
-		tv.offset++
+		needed += h
 	}
 	if tv.offset < 0 {
 		tv.offset = 0
@@ -487,7 +488,7 @@ func renderWrappedTableRow(it k8s.ResourceItem, colWidths []int, selected bool) 
 	return out
 }
 
-// wrapCellLines wraps cell text across lines of width w without ever truncating with ellipsis.
+// wrapCellLines wraps cell text across lines of visual width w without ever truncating with ellipsis.
 func wrapCellLines(s string, w int) []string {
 	if w <= 0 {
 		return []string{""}
@@ -497,15 +498,32 @@ func wrapCellLines(s string, w int) []string {
 	if len(s) == 0 {
 		return []string{""}
 	}
-	rs := []rune(s)
-	if len(rs) <= w {
+	if runewidth.StringWidth(s) <= w {
 		return []string{s}
 	}
+	rs := []rune(s)
 	var lines []string
-	for len(rs) > w {
-		cut := w
-		// Prefer clean break on space, '/', or '-' if in the right half of the column
-		for j := w; j > w/2; j-- {
+	for len(rs) > 0 {
+		curW := 0
+		fit := 0
+		for fit < len(rs) {
+			rw := runewidth.RuneWidth(rs[fit])
+			if rw < 0 {
+				rw = 0
+			}
+			if curW+rw > w && fit > 0 {
+				break
+			}
+			curW += rw
+			fit++
+		}
+		if fit >= len(rs) {
+			lines = append(lines, string(rs))
+			break
+		}
+		cut := fit
+		// Prefer clean break on space, '/', or '-' if in the right half of the fitted slice
+		for j := fit; j > fit/2; j-- {
 			if rs[j-1] == ' ' || rs[j-1] == '/' || rs[j-1] == '-' {
 				cut = j
 				break
@@ -518,9 +536,6 @@ func wrapCellLines(s string, w int) []string {
 			rs = rs[1:]
 		}
 	}
-	if len(rs) > 0 {
-		lines = append(lines, string(rs))
-	}
 	if len(lines) == 0 {
 		return []string{""}
 	}
@@ -531,11 +546,14 @@ func padRightExact(s string, width int) string {
 	if width <= 0 {
 		return ""
 	}
-	rs := []rune(s)
-	if len(rs) >= width {
-		return string(rs[:width])
+	w := runewidth.StringWidth(s)
+	if w == width {
+		return s
 	}
-	return s + strings.Repeat(" ", width-len(rs))
+	if w > width {
+		return runewidth.Truncate(s, width, "")
+	}
+	return s + strings.Repeat(" ", width-w)
 }
 
 func computeColWidths(cols []k8s.TableColumn, totalWidth int) []int {

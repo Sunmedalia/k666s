@@ -29,16 +29,25 @@ type detailTabDef struct {
 }
 
 type detailView struct {
-	detail       *k8s.ResourceDetail
-	findings     []diag.Finding
-	tabs         []detailTabDef
-	activeTabIdx int
-	vp           viewport.Model
-	vpReady      bool
-	yaml         yamlView
-	configKeyIdx int
-	revealSecret bool
-	relationIdx  int
+	detail          *k8s.ResourceDetail
+	findings        []diag.Finding
+	tabs            []detailTabDef
+	activeTabIdx    int
+	vp              viewport.Model
+	vpReady         bool
+	yaml            yamlView
+	configKeyIdx    int
+	configKeyOffset int
+	revealSecret    bool
+	relationIdx     int
+	relationOffset  int
+
+	// Content cache prevents re-formatting Summary/Rules/Events/Config on every scroll frame.
+	cachedDetail *k8s.ResourceDetail
+	cachedTab    detailTabKind
+	cachedWidth  int
+	cachedKeyIdx int
+	cachedReveal bool
 }
 
 func newDetailView() detailView {
@@ -50,8 +59,11 @@ func newDetailView() detailView {
 func (dv *detailView) setDetail(d *k8s.ResourceDetail, allFindings []diag.Finding) {
 	dv.detail = d
 	dv.configKeyIdx = 0
+	dv.configKeyOffset = 0
 	dv.revealSecret = false
 	dv.relationIdx = 0
+	dv.relationOffset = 0
+	dv.cachedDetail = nil
 	dv.findings = nil
 	if d != nil {
 		for _, f := range allFindings {
@@ -161,12 +173,23 @@ func (dv *detailView) render(width, height int, readOnly bool) string {
 	case tabRelations:
 		body = dv.renderRelationsTab(innerW, bodyH)
 	default:
-		content := dv.buildSummaryOrEventsContent(innerW - 2)
-		if !dv.vpReady || dv.vp.Width != innerW-2 || dv.vp.Height != bodyH {
-			dv.vp = viewport.New(maxInt(innerW-2, 20), bodyH)
+		vpW := maxInt(innerW-2, 20)
+		if !dv.vpReady {
+			dv.vp = viewport.New(vpW, bodyH)
 			dv.vpReady = true
+			dv.cachedDetail = nil
+		} else {
+			dv.vp.Width = vpW
+			dv.vp.Height = bodyH
 		}
-		dv.vp.SetContent(content)
+		curTab := dv.activeTab()
+		if dv.cachedDetail != dv.detail || dv.cachedTab != curTab || dv.cachedWidth != vpW {
+			content := dv.buildSummaryOrEventsContent(vpW)
+			dv.vp.SetContent(content)
+			dv.cachedDetail = dv.detail
+			dv.cachedTab = curTab
+			dv.cachedWidth = vpW
+		}
 		body = dv.vp.View()
 	}
 
@@ -367,10 +390,19 @@ func (dv *detailView) renderConfigTab(width, height int) string {
 	var leftLines []string
 	leftLines = append(leftLines, styleSubTitle.Render(padTrunc(" Keys (Up/Down)", leftW)))
 	leftLines = append(leftLines, styleMuted.Render(strings.Repeat("─", leftW)))
-	for i, e := range entries {
-		if len(leftLines) >= height {
-			break
-		}
+	keyListH := maxInt(height-2, 1)
+	if dv.configKeyIdx < dv.configKeyOffset {
+		dv.configKeyOffset = dv.configKeyIdx
+	}
+	if dv.configKeyIdx >= dv.configKeyOffset+keyListH {
+		dv.configKeyOffset = dv.configKeyIdx - keyListH + 1
+	}
+	if dv.configKeyOffset < 0 {
+		dv.configKeyOffset = 0
+	}
+	endKey := minInt(len(entries), dv.configKeyOffset+keyListH)
+	for i := dv.configKeyOffset; i < endKey; i++ {
+		e := entries[i]
 		tag := fmt.Sprintf(" (%dB)", len(e.RawBytes))
 		row := padTrunc(" "+e.Key+tag, leftW)
 		if i == dv.configKeyIdx {
@@ -392,12 +424,24 @@ func (dv *detailView) renderConfigTab(width, height int) string {
 			header += "  " + stylePillOff.Render("MASKED (press 'b' to decode base64)")
 		}
 	}
-	valText := format.FormatConfigEntry(sel, dv.revealSecret, "")
-	if !dv.vpReady || dv.vp.Width != rightW || dv.vp.Height != maxInt(height-2, 2) {
-		dv.vp = viewport.New(rightW, maxInt(height-2, 2))
+	vpH := maxInt(height-2, 2)
+	if !dv.vpReady {
+		dv.vp = viewport.New(rightW, vpH)
 		dv.vpReady = true
+		dv.cachedDetail = nil
+	} else {
+		dv.vp.Width = rightW
+		dv.vp.Height = vpH
 	}
-	dv.vp.SetContent(valText)
+	if dv.cachedDetail != dv.detail || dv.cachedTab != tabConfig || dv.cachedWidth != rightW || dv.cachedKeyIdx != dv.configKeyIdx || dv.cachedReveal != dv.revealSecret {
+		valText := format.FormatConfigEntry(sel, dv.revealSecret, "")
+		dv.vp.SetContent(valText)
+		dv.cachedDetail = dv.detail
+		dv.cachedTab = tabConfig
+		dv.cachedWidth = rightW
+		dv.cachedKeyIdx = dv.configKeyIdx
+		dv.cachedReveal = dv.revealSecret
+	}
 
 	rightPanel := header + "\n" + styleMuted.Render(strings.Repeat("─", rightW)) + "\n" + dv.vp.View()
 	divider := strings.Repeat(styleMuted.Render("│")+"\n", maxInt(height-1, 1)) + styleMuted.Render("│")
@@ -420,10 +464,20 @@ func (dv *detailView) renderRelationsTab(width, height int) string {
 	lines = append(lines, styleMuted.Render(" Select any related resource and press Enter to jump directly:"))
 	lines = append(lines, " "+styleTableHeader.Render(padTrunc("RELATION", 20)+" "+padTrunc("KIND", 18)+" "+padTrunc("TARGET", 34)+" STATUS"))
 	lines = append(lines, styleMuted.Render(strings.Repeat("─", width)))
-	for i, r := range rels {
-		if len(lines) >= height {
-			break
-		}
+
+	relListH := maxInt(height-3, 1)
+	if dv.relationIdx < dv.relationOffset {
+		dv.relationOffset = dv.relationIdx
+	}
+	if dv.relationIdx >= dv.relationOffset+relListH {
+		dv.relationOffset = dv.relationIdx - relListH + 1
+	}
+	if dv.relationOffset < 0 {
+		dv.relationOffset = 0
+	}
+	endRel := minInt(len(rels), dv.relationOffset+relListH)
+	for i := dv.relationOffset; i < endRel; i++ {
+		r := rels[i]
 		target := r.Name
 		if r.Namespace != "" {
 			target = r.Namespace + "/" + r.Name

@@ -22,10 +22,13 @@ const (
 	modalBindSA
 	modalCanI
 	modalTokenResult
+	modalIRHunt
+	modalIRClusters
 )
 
 type confirmAction struct {
-	actionType string // "delete", "restart", "cordon", "uncordon"
+	actionType string // "delete", "restart", "cordon", "uncordon", "quarantine", "unquarantine"
+	cluster    string // optional target context for multi-cluster IR actions
 	kind       k8s.ResourceKind
 	namespace  string
 	name       string
@@ -50,6 +53,11 @@ type modalState struct {
 
 	canIResult  *k8s.PermissionCheckResult
 	tokenResult *k8s.SATokenResult
+
+	irHuntMode     int // 0=All Pods in NS, 1=Suspicious Pods, 2=Deep Node Probe
+	irHuntFocus    int // 0=IOCs input, 1=Probe Image input (when irHuntMode==2)
+	irProbeImage   string
+	irSelectedCtxs map[string]bool
 }
 
 func (m *modalState) openSelect(kind modalKind, title string, opts []string, current string) {
@@ -123,6 +131,34 @@ func (m *modalState) openTokenResult(res *k8s.SATokenResult) {
 	m.kind = modalTokenResult
 	m.title = fmt.Sprintf("Issued SA Token (%s/%s)", res.Namespace, res.Name)
 	m.tokenResult = res
+	m.inputErr = ""
+}
+
+func (m *modalState) openIRHunt(defaultProbeImage string) {
+	m.kind = modalIRHunt
+	m.title = "IR Live Runtime & IOC Hunt"
+	m.irHuntMode = 0
+	m.irHuntFocus = 0
+	if strings.TrimSpace(defaultProbeImage) == "" {
+		defaultProbeImage = "busybox:1.36"
+	}
+	m.irProbeImage = strings.TrimSpace(defaultProbeImage)
+	m.input = ""
+	m.inputErr = ""
+}
+
+func (m *modalState) openIRClusters(allCtxs []string, active []string) {
+	m.kind = modalIRClusters
+	m.title = "Select Target Clusters for IR Scan"
+	m.options = allCtxs
+	m.cursor = 0
+	m.irSelectedCtxs = make(map[string]bool, len(active))
+	for _, c := range active {
+		m.irSelectedCtxs[c] = true
+	}
+	if len(m.irSelectedCtxs) == 0 && len(allCtxs) > 0 {
+		m.irSelectedCtxs[allCtxs[0]] = true
+	}
 	m.inputErr = ""
 }
 
@@ -300,6 +336,81 @@ func (m *modalState) render(termW, termH int) string {
 		if m.inputErr != "" {
 			b.WriteString("\n" + styleErr.Render(m.inputErr))
 		}
+		content = b.String()
+
+	case modalIRHunt:
+		boxW = 78
+		modes := []string{
+			"1. Multi-Pod Runtime Sweep (All Running Pods in scope)",
+			"2. Multi-Pod Runtime Sweep (Suspicious / Flagged Pods only)",
+			"3. Multi-Node Deep Host Probe (Ephemeral privileged RO /host mount)",
+		}
+		var b strings.Builder
+		b.WriteString(styleTitle.Render(m.title) + "\n\n")
+		b.WriteString(styleSubTitle.Render("Target Scope (Up/Down to switch):") + "\n")
+		for i, lbl := range modes {
+			prefix := "  [ ] "
+			rowStyle := styleText
+			if i == m.irHuntMode {
+				prefix = "  [x] "
+				rowStyle = styleSelectedRow
+			}
+			b.WriteString(rowStyle.Render(padTrunc(prefix+lbl, boxW-6)) + "\n")
+		}
+		iocVal := m.input
+		if m.irHuntMode != 2 || m.irHuntFocus == 0 {
+			iocVal = styleTabActive.Render(m.input + "_")
+		} else {
+			iocVal = styleText.Render(m.input)
+		}
+		b.WriteString("\n" + styleText.Render("Optional IOCs (comma-separated): ") + iocVal + "\n")
+		b.WriteString(styleMuted.Render("Auto-detects IPs/CIDRs, Ports, /Paths, and Process/File keywords") + "\n")
+		b.WriteString(styleMuted.Render("Example: 45.33.32.0/24, 3333, xmrig, /tmp/.kworker") + "\n")
+		if m.irHuntMode == 2 {
+			imgVal := styleText.Render(m.irProbeImage)
+			if m.irHuntFocus == 1 {
+				imgVal = styleTabActive.Render(m.irProbeImage + "_")
+			}
+			b.WriteString("\n" + styleText.Render("Trusted Probe Image (Tab to edit): ") + imgVal + "\n")
+			b.WriteString(styleWarn.Render("Note: Launches privileged RO /host pods using this explicit image (auto-deleted on exit).") + "\n")
+		}
+		if m.inputErr != "" {
+			b.WriteString("\n" + styleErr.Render(m.inputErr) + "\n")
+		}
+		hint := "Enter: Start Hunt  |  Up/Down: Mode  |  Esc: Cancel"
+		if m.irHuntMode == 2 {
+			hint = "Enter: Start Hunt  |  Up/Down: Mode  |  Tab: IOC/Image Field  |  Esc: Cancel"
+		}
+		b.WriteString("\n" + styleMuted.Render(hint))
+		content = b.String()
+
+	case modalIRClusters:
+		boxW = minInt(maxInt(termW/2, 46), 68)
+		var b strings.Builder
+		b.WriteString(styleTitle.Render(m.title) + "\n")
+		b.WriteString(styleMuted.Render(strings.Repeat("─", boxW-6)) + "\n")
+		maxItems := minInt(maxInt(termH-14, 6), 16)
+		start := 0
+		if m.cursor >= maxItems {
+			start = m.cursor - maxItems + 1
+		}
+		end := minInt(len(m.options), start+maxItems)
+		for i := start; i < end; i++ {
+			opt := m.options[i]
+			mark := "[ ] "
+			if m.irSelectedCtxs[opt] {
+				mark = "[x] "
+			}
+			row := padTrunc("  "+mark+opt, boxW-6)
+			if i == m.cursor {
+				b.WriteString(styleSelectedRow.Render(row) + "\n")
+			} else if m.irSelectedCtxs[opt] {
+				b.WriteString(styleOK.Render(row) + "\n")
+			} else {
+				b.WriteString(styleText.Render(row) + "\n")
+			}
+		}
+		b.WriteString("\n" + styleMuted.Render("Space: Toggle  |  a: Toggle All  |  Enter: Scan Selected  |  Esc: Cancel"))
 		content = b.String()
 	}
 

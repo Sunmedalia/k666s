@@ -2,6 +2,7 @@ package diag
 
 import (
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -197,5 +198,49 @@ func TestAnalyzeRBACRisks(t *testing.T) {
 		if !seen[want] {
 			t.Errorf("missing expected RBAC finding %q in %+v", want, rep.Findings)
 		}
+	}
+}
+
+func TestNoFalsePositivesOnCustomNodeConditionAndRecoveredOldOOM(t *testing.T) {
+	snap := &k8s.ClusterSnapshot{
+		Nodes: []corev1.Node{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "eks-node-1"},
+				Status: corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{
+						{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+						{Type: corev1.NodeConditionType("CiliumReady"), Status: corev1.ConditionTrue},
+					},
+				},
+			},
+		},
+		Pods: []corev1.Pod{
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "recovered-app"},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+					ContainerStatuses: []corev1.ContainerStatus{
+						{
+							Name:         "app",
+							Ready:        true,
+							RestartCount: 1,
+							State:        corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+							LastTerminationState: corev1.ContainerState{
+								Terminated: &corev1.ContainerStateTerminated{
+									Reason:     "OOMKilled",
+									ExitCode:   137,
+									FinishedAt: metav1.NewTime(time.Now().Add(-72 * time.Hour)),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	rep := Analyze(snap)
+	if len(rep.Findings) != 0 {
+		t.Fatalf("expected 0 false positive findings on custom positive node condition & old recovered OOM, got %+v", rep.Findings)
 	}
 }

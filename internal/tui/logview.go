@@ -16,6 +16,8 @@ import (
 var tailPresets = []int64{200, 500, 2000, 0} // 0 means all
 
 type logView struct {
+	cluster       string // optional target context when opened from multi-cluster IR
+	client        *k8s.Client
 	kind          k8s.ResourceKind
 	namespace     string
 	name          string
@@ -58,6 +60,8 @@ func newLogView() logView {
 
 func (lv *logView) open(kind k8s.ResourceKind, namespace, name string, containers []string) {
 	lv.stop()
+	lv.cluster = ""
+	lv.client = nil
 	lv.kind = kind
 	lv.namespace = namespace
 	lv.name = name
@@ -145,11 +149,52 @@ func (lv *logView) resize(width, height int) {
 }
 
 func (lv *logView) appendLine(line k8s.LogLine) {
-	lv.rawLines = append(lv.rawLines, line)
-	if len(lv.rawLines) > lv.maxLines {
-		lv.rawLines = lv.rawLines[len(lv.rawLines)-lv.maxLines:]
+	lv.appendLines([]k8s.LogLine{line})
+}
+
+func (lv *logView) appendLines(lines []k8s.LogLine) {
+	if len(lines) == 0 {
+		return
 	}
-	lv.rebuildContent()
+	lv.rawLines = append(lv.rawLines, lines...)
+	if len(lv.rawLines) > lv.maxLines {
+		// Copy into a fresh slice so evicted LogLines can be garbage-collected.
+		trimmed := make([]k8s.LogLine, lv.maxLines)
+		copy(trimmed, lv.rawLines[len(lv.rawLines)-lv.maxLines:])
+		lv.rawLines = trimmed
+		lv.rebuildContent()
+		return
+	}
+	if !lv.ready {
+		return
+	}
+
+	wasAtBottom := lv.vp.AtBottom()
+	opts := format.LogFormatOpts{
+		ShowTimestamp: lv.showTS,
+		PrettyJSON:    lv.prettyJSON,
+		Search:        lv.search,
+	}
+	for _, rl := range lines {
+		matched := lv.search != "" && format.MatchesLogSearch(rl, lv.search)
+		formatted := format.FormatLogLine(rl, opts)
+		firstRenderedIdx := len(lv.renderedLines)
+		for _, fl := range formatted {
+			if lv.wrap && lv.vp.Width > 10 {
+				wrapped := ansi.Hardwrap(fl, lv.vp.Width, true)
+				lv.renderedLines = append(lv.renderedLines, strings.Split(wrapped, "\n")...)
+			} else {
+				lv.renderedLines = append(lv.renderedLines, fl)
+			}
+		}
+		if matched {
+			lv.matchLines = append(lv.matchLines, firstRenderedIdx)
+		}
+	}
+	lv.vp.SetContent(strings.Join(lv.renderedLines, "\n"))
+	if lv.autoScroll && (wasAtBottom || lv.follow) {
+		lv.vp.GotoBottom()
+	}
 }
 
 func (lv *logView) pageInfo() (curPage, totalPages, startLine, endLine, totalLines int) {

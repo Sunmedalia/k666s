@@ -188,6 +188,7 @@ func isNumeric(s string) bool {
 }
 
 // applySearchHighlight renders text with base style, highlighting case-insensitive search matches.
+// Falls back to rune-level folding when strings.ToLower changes UTF-8 byte lengths (e.g. 'İ', 'K').
 func applySearchHighlight(text, search string, base lipgloss.Style) string {
 	if search == "" {
 		return base.Render(text)
@@ -196,6 +197,9 @@ func applySearchHighlight(text, search string, base lipgloss.Style) string {
 	lowerSearch := strings.ToLower(search)
 	if !strings.Contains(lowerText, lowerSearch) {
 		return base.Render(text)
+	}
+	if len(lowerText) != len(text) {
+		return applySearchHighlightRunes(text, lowerSearch, base)
 	}
 	var out strings.Builder
 	pos := 0
@@ -216,6 +220,57 @@ func applySearchHighlight(text, search string, base lipgloss.Style) string {
 		}
 		out.WriteString(styleSearchHl.Render(text[pos+idx : matchEnd]))
 		pos = matchEnd
+	}
+	return out.String()
+}
+
+func applySearchHighlightRunes(text, lowerSearch string, base lipgloss.Style) string {
+	origRunes := []rune(text)
+	// Map each rune of origRunes to its lowercased string and build byte-offset map in lowerBuf.
+	var lowerBuf strings.Builder
+	runeStarts := make([]int, len(origRunes)+1)
+	for i, r := range origRunes {
+		runeStarts[i] = lowerBuf.Len()
+		lowerBuf.WriteString(strings.ToLower(string(r)))
+	}
+	runeStarts[len(origRunes)] = lowerBuf.Len()
+	lowerStr := lowerBuf.String()
+
+	findRuneIdx := func(byteOff int) int {
+		for i := 0; i < len(origRunes); i++ {
+			if runeStarts[i] >= byteOff {
+				return i
+			}
+		}
+		return len(origRunes)
+	}
+
+	var out strings.Builder
+	posBytes := 0
+	lastRune := 0
+	for posBytes < len(lowerStr) {
+		idx := strings.Index(lowerStr[posBytes:], lowerSearch)
+		if idx < 0 {
+			break
+		}
+		mStartByte := posBytes + idx
+		mEndByte := mStartByte + len(lowerSearch)
+		rStart := findRuneIdx(mStartByte)
+		rEnd := findRuneIdx(mEndByte)
+		if rEnd <= rStart && rStart < len(origRunes) {
+			rEnd = rStart + 1
+		}
+		if rStart > lastRune {
+			out.WriteString(base.Render(string(origRunes[lastRune:rStart])))
+		}
+		if rEnd > rStart {
+			out.WriteString(styleSearchHl.Render(string(origRunes[rStart:rEnd])))
+		}
+		lastRune = rEnd
+		posBytes = mEndByte
+	}
+	if lastRune < len(origRunes) {
+		out.WriteString(base.Render(string(origRunes[lastRune:])))
 	}
 	return out.String()
 }

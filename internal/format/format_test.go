@@ -106,3 +106,12 @@ func TestProgressBar(t *testing.T) {
 		t.Fatalf("expected 50%% in progress bar, got: %s", bar)
 	}
 }
+
+func TestHighlightYAMLUnicodeCaseFoldingDoesNotPanic(t *testing.T) {
+	// 'İ' (U+0130, 2 bytes) lowercases to "i\u0307" (3 bytes); 'K' (U+212A, 3 bytes) lowercases to "k" (1 byte).
+	src := "note: \"İSTANBUL Kelvin match_me end\""
+	out := HighlightYAML(src, "match_me", true)
+	if !strings.Contains(out, "match_me") {
+		t.Fatalf("expected unicode-safe highlight to preserve match_me, got: %s", out)
+	}
+}

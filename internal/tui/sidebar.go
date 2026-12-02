@@ -19,6 +19,7 @@ var navEntries = []navEntry{
 	{isHeader: true, title: "OVERVIEW & DIAG"},
 	{title: "Overview", kind: k8s.KindOverview, hotkey: "1"},
 	{title: "Health", kind: k8s.KindHealth, hotkey: "2"},
+	{title: "IR Hunt", kind: k8s.KindIR, hotkey: "0"},
 
 	{isHeader: true, title: "WORKLOADS"},
 	{title: "Pods", kind: k8s.KindPods, hotkey: "3"},
@@ -106,7 +107,7 @@ func (s *sidebarModel) move(delta int) k8s.ResourceKind {
 	return s.currentKind()
 }
 
-func (s *sidebarModel) render(width, height int, focused bool, activeKind k8s.ResourceKind, issueCount int) string {
+func (s *sidebarModel) render(width, height int, focused bool, activeKind k8s.ResourceKind, issueCount, irAlerts int) string {
 	innerW := width - 2
 	innerH := height - 2
 	if innerW < 10 || innerH < 3 {
@@ -131,6 +132,8 @@ func (s *sidebarModel) render(width, height int, focused bool, activeKind k8s.Re
 		label := e.title
 		if e.kind == k8s.KindHealth && issueCount > 0 {
 			label = fmt.Sprintf("Health (%d)", issueCount)
+		} else if e.kind == k8s.KindIR && irAlerts > 0 {
+			label = fmt.Sprintf("IR Hunt (%d)", irAlerts)
 		}
 		prefix := "  "
 		if e.kind == activeKind {
@@ -151,7 +154,7 @@ func (s *sidebarModel) render(width, height int, focused bool, activeKind k8s.Re
 			lines = append(lines, styleSelectedRow.Render(line))
 		case e.kind == activeKind:
 			lines = append(lines, lipgloss.NewStyle().Foreground(colorPrimary).Bold(true).Render(line))
-		case e.kind == k8s.KindHealth && issueCount > 0:
+		case (e.kind == k8s.KindHealth && issueCount > 0) || (e.kind == k8s.KindIR && irAlerts > 0):
 			lines = append(lines, styleErr.Render(line))
 		default:
 			lines = append(lines, styleText.Render(line))

@@ -24,10 +24,12 @@ type Client struct {
 	readOnly       bool
 
 	restConfig    *rest.Config
-	clientset     *kubernetes.Clientset
+	clientset     kubernetes.Interface
 	dynamicClient dynamic.Interface
-	metricsClient *metricsv.Clientset
+	metricsClient metricsv.Interface
 	serverVersion string
+
+	metricsUnavailableUntil time.Time
 }
 
 // NewClient initializes a Kubernetes client from kubeconfig and optional context override.
@@ -40,6 +42,23 @@ func NewClient(kubeconfigPath, contextOverride string, readOnly bool) (*Client, 
 		return nil, err
 	}
 	return c, nil
+}
+
+// NewClientFromInterfaces constructs a Client backed by injected interfaces (primarily for testing).
+func NewClientFromInterfaces(ctxName string, cs kubernetes.Interface, dyn dynamic.Interface, mc metricsv.Interface, rc *rest.Config, readOnly bool) *Client {
+	var ctxs []string
+	if ctxName != "" {
+		ctxs = []string{ctxName}
+	}
+	return &Client{
+		currentContext: ctxName,
+		contexts:       ctxs,
+		readOnly:       readOnly,
+		restConfig:     rc,
+		clientset:      cs,
+		dynamicClient:  dyn,
+		metricsClient:  mc,
+	}
 }
 
 func (c *Client) loadingRules() *clientcmd.ClientConfigLoadingRules {
@@ -78,7 +97,10 @@ func (c *Client) loadContext(contextOverride string) error {
 	if err != nil {
 		return fmt.Errorf("failed to build rest config: %w", err)
 	}
-	restCfg.Timeout = 15 * time.Second
+	// Keep restCfg.Timeout == 0 so long-lived streaming calls (Follow logs, Exec)
+	// are not killed prematurely by http.Client.Timeout; non-streaming calls enforce
+	// deadlines via context.WithTimeout.
+	restCfg.Timeout = 0
 	restCfg.QPS = 50
 	restCfg.Burst = 100
 
@@ -99,8 +121,12 @@ func (c *Client) loadContext(contextOverride string) error {
 	sort.Strings(ctxNames)
 
 	verStr := ""
-	if ver, verr := cs.Discovery().ServerVersion(); verr == nil && ver != nil {
-		verStr = ver.GitVersion
+	verCfg := rest.CopyConfig(restCfg)
+	verCfg.Timeout = 4 * time.Second
+	if verCS, verr := kubernetes.NewForConfig(verCfg); verr == nil {
+		if ver, serr := verCS.Discovery().ServerVersion(); serr == nil && ver != nil {
+			verStr = ver.GitVersion
+		}
 	}
 
 	c.mu.Lock()
@@ -112,6 +138,7 @@ func (c *Client) loadContext(contextOverride string) error {
 	c.dynamicClient = dyn
 	c.metricsClient = mc
 	c.serverVersion = verStr
+	c.metricsUnavailableUntil = time.Time{}
 	return nil
 }
 
@@ -141,6 +168,11 @@ func (c *Client) ReadOnly() bool {
 	return c.readOnly
 }
 
+// KubeconfigPath returns the explicit kubeconfig path configured on this client (empty if default).
+func (c *Client) KubeconfigPath() string {
+	return c.kubeconfigPath
+}
+
 // ServerVersion returns the cached Kubernetes server git version.
 func (c *Client) ServerVersion() string {
 	c.mu.RLock()
@@ -148,8 +180,8 @@ func (c *Client) ServerVersion() string {
 	return c.serverVersion
 }
 
-// Clientset returns the typed Kubernetes clientset.
-func (c *Client) Clientset() *kubernetes.Clientset {
+// Clientset returns the typed Kubernetes clientset interface.
+func (c *Client) Clientset() kubernetes.Interface {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.clientset
@@ -162,15 +194,38 @@ func (c *Client) RestConfig() *rest.Config {
 	if c.restConfig == nil {
 		return nil
 	}
-	cp := *c.restConfig
-	return &cp
+	return rest.CopyConfig(c.restConfig)
 }
 
-// MetricsClient returns the optional metrics clientset (may be nil).
-func (c *Client) MetricsClient() *metricsv.Clientset {
+// MetricsClient returns the optional metrics clientset interface (may be nil).
+func (c *Client) MetricsClient() metricsv.Interface {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.metricsClient
+}
+
+// ShouldSkipMetrics reports whether metrics-server was recently found unavailable.
+func (c *Client) ShouldSkipMetrics() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !c.metricsUnavailableUntil.IsZero() && time.Now().Before(c.metricsUnavailableUntil)
+}
+
+// MarkMetricsUnavailable suppresses repeated failing metrics-server probes for a cooldown window.
+func (c *Client) MarkMetricsUnavailable(cooldown time.Duration) {
+	if cooldown <= 0 {
+		cooldown = 60 * time.Second
+	}
+	c.mu.Lock()
+	c.metricsUnavailableUntil = time.Now().Add(cooldown)
+	c.mu.Unlock()
+}
+
+// MarkMetricsAvailable clears any metrics-server backoff window.
+func (c *Client) MarkMetricsAvailable() {
+	c.mu.Lock()
+	c.metricsUnavailableUntil = time.Time{}
+	c.mu.Unlock()
 }
 
 // DynamicClient returns the dynamic Kubernetes client.

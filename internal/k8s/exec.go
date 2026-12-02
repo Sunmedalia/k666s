@@ -4,13 +4,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
-	"os/signal"
-	"syscall"
 
 	"golang.org/x/term"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/httpstream"
 	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
 )
 
@@ -85,9 +86,9 @@ func (e *PodExecCommand) Run() error {
 			TTY:       isTTY,
 		}, scheme.ParameterCodec)
 
-	exec, err := remotecommand.NewSPDYExecutor(e.client.RestConfig(), "POST", req.URL())
+	exec, err := newPodExecutor(e.client.RestConfig(), req.URL())
 	if err != nil {
-		return fmt.Errorf("failed to create SPDY executor: %w", err)
+		return fmt.Errorf("failed to create pod executor: %w", err)
 	}
 
 	sizeQueue := newTermSizeQueue(fd, isTTY)
@@ -99,6 +100,25 @@ func (e *PodExecCommand) Run() error {
 		Stderr:            stderr,
 		Tty:               isTTY,
 		TerminalSizeQueue: sizeQueue,
+	})
+}
+
+// newPodExecutor creates a WebSocket-first executor that automatically falls back to SPDY
+// on older Kubernetes API servers or proxies that reject WebSocket upgrades.
+func newPodExecutor(restCfg *rest.Config, reqURL *url.URL) (remotecommand.Executor, error) {
+	if restCfg == nil {
+		return nil, fmt.Errorf("kubernetes rest config is not initialized")
+	}
+	spdyExec, err := remotecommand.NewSPDYExecutor(restCfg, "POST", reqURL)
+	if err != nil {
+		return nil, err
+	}
+	wsExec, wsErr := remotecommand.NewWebSocketExecutor(restCfg, "GET", reqURL.String())
+	if wsErr != nil {
+		return spdyExec, nil
+	}
+	return remotecommand.NewFallbackExecutor(wsExec, spdyExec, func(err error) bool {
+		return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
 	})
 }
 
@@ -125,20 +145,7 @@ func newTermSizeQueue(fd int, isTTY bool) *termSizeQueue {
 		}
 	}
 	pushSize()
-
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGWINCH)
-	go func() {
-		defer signal.Stop(sigCh)
-		for {
-			select {
-			case <-sigCh:
-				pushSize()
-			case <-q.done:
-				return
-			}
-		}
-	}()
+	watchTermResize(pushSize, q.done)
 	return q
 }
 

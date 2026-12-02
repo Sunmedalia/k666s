@@ -22,7 +22,7 @@ func analyzeNodes(nodes []corev1.Node) []Finding {
 					Suggestion: "Check kubelet, containerd, CNI plugin status, and API server connectivity on this node",
 				})
 			}
-			if cond.Type != corev1.NodeReady && cond.Status == corev1.ConditionTrue {
+			if isNegativeNodeCondition(cond.Type) && cond.Status == corev1.ConditionTrue {
 				out = append(out, Finding{
 					Severity:   SeverityCritical,
 					Category:   "Node Pressure",
@@ -47,4 +47,13 @@ func analyzeNodes(nodes []corev1.Node) []Finding {
 		}
 	}
 	return out
+}
+
+func isNegativeNodeCondition(t corev1.NodeConditionType) bool {
+	switch t {
+	case corev1.NodeMemoryPressure, corev1.NodeDiskPressure, corev1.NodePIDPressure, corev1.NodeNetworkUnavailable:
+		return true
+	default:
+		return false
+	}
 }

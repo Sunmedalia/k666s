@@ -4,8 +4,11 @@ import (
 	"errors"
 	"time"
 
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 )
 
@@ -18,6 +21,7 @@ type ResourceKind string
 const (
 	KindOverview        ResourceKind = "overview"
 	KindHealth          ResourceKind = "health"
+	KindIR              ResourceKind = "ir"
 	KindPods            ResourceKind = "pods"
 	KindDeployments     ResourceKind = "deployments"
 	KindStatefulSets    ResourceKind = "statefulsets"
@@ -60,6 +64,8 @@ func (k ResourceKind) DisplayName() string {
 		return "Overview"
 	case KindHealth:
 		return "Health Diagnostics"
+	case KindIR:
+		return "IR Hunt"
 	case KindPods:
 		return "Pods"
 	case KindDeployments:
@@ -306,4 +312,27 @@ type ClusterSnapshot struct {
 	NodeMetrics         map[string]NodeMetric
 	PodMetrics          map[string]PodMetric
 	HasMetrics          bool
+	Warnings            []string
+}
+
+// IRSnapshot extends ClusterSnapshot with security- and persistence-relevant resources.
+type IRSnapshot struct {
+	*ClusterSnapshot
+	ClusterName        string
+	CronJobs           []batchv1.CronJob
+	Jobs               []batchv1.Job
+	Ingresses          []networkingv1.Ingress
+	NetworkPolicies    []networkingv1.NetworkPolicy
+	MutatingWebhooks   []admissionv1.MutatingWebhookConfiguration
+	ValidatingWebhooks []admissionv1.ValidatingWebhookConfiguration
+	Warnings           []string
+}
+
+// QuarantineResult describes the outcome of isolating a Pod with a deny-all NetworkPolicy.
+type QuarantineResult struct {
+	Namespace      string
+	PodName        string
+	PolicyName     string
+	CNIWarning     string
+	QuarantinedAt  time.Time
 }

@@ -248,15 +248,14 @@ func (qp *quickPane) renderRightRelations(width, height int, active bool) string
 		if qp.relCursor < qp.relOffset {
 			qp.relOffset = qp.relCursor
 		}
-		for qp.relOffset < qp.relCursor {
-			needed := 0
-			for i := qp.relOffset; i <= qp.relCursor; i++ {
-				needed += relationRowHeight(rels[i], relW, kindW, targetW)
-			}
-			if needed <= listH {
+		needed := 0
+		for i := qp.relCursor; i >= qp.relOffset; i-- {
+			h := relationRowHeight(rels[i], relW, kindW, targetW)
+			if needed+h > listH && i < qp.relCursor {
+				qp.relOffset = i + 1
 				break
 			}
-			qp.relOffset++
+			needed += h
 		}
 		if qp.relOffset < 0 {
 			qp.relOffset = 0
@@ -448,22 +447,26 @@ func wrapSpacesOnly(s string, maxW int) []string {
 		}
 	}
 	for _, w := range words {
-		if len(w) > maxW {
+		rs := []rune(w)
+		if len(rs) > maxW {
 			flush()
-			for len(w) > maxW {
+			for len(rs) > maxW {
 				cut := maxW
-				if slash := strings.LastIndexByte(w[:maxW], '/'); slash > maxW/3 {
-					cut = slash + 1
+				for j := maxW - 1; j > maxW/3; j-- {
+					if rs[j] == '/' {
+						cut = j + 1
+						break
+					}
 				}
-				lines = append(lines, w[:cut])
-				w = w[cut:]
+				lines = append(lines, string(rs[:cut]))
+				rs = rs[cut:]
 			}
-			cur = w
+			cur = string(rs)
 			continue
 		}
 		if cur == "" {
 			cur = w
-		} else if len(cur)+1+len(w) <= maxW {
+		} else if len([]rune(cur))+1+len(rs) <= maxW {
 			cur += " " + w
 		} else {
 			lines = append(lines, cur)

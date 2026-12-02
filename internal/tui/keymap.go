@@ -29,7 +29,7 @@ func hintsForContext(mode viewMode, kind k8s.ResourceKind, detailTab detailTabKi
 	switch mode {
 	case modeLogs:
 		return []keyPair{
-			{"<-/->", "Page"},
+			{"h/l", "Page"},
 			{"g/G", "First/Last"},
 			{"f", "Follow"},
 			{"p", "Prev"},
@@ -54,11 +54,11 @@ func hintsForContext(mode viewMode, kind k8s.ResourceKind, detailTab detailTabKi
 		return h
 	case modeDetail:
 		h := []keyPair{
-			{"Tab", "SwitchTab"},
-			{"Up/Dn", "Scroll"},
+			{"h/l", "SwitchTab"},
+			{"j/k", "Scroll"},
 		}
 		if detailTab == tabConfig {
-			h = append(h, keyPair{"b", "RevealSecret"}, keyPair{"j/k", "Keys"})
+			h = append(h, keyPair{"b", "RevealSecret"})
 		}
 		if detailTab == tabYAML {
 			h = append(h, keyPair{"m", "Compact"}, keyPair{"/", "Search"})
@@ -70,7 +70,7 @@ func hintsForContext(mode viewMode, kind k8s.ResourceKind, detailTab detailTabKi
 			h = append(h, keyPair{"Enter", "Jump"})
 		}
 		if kind.SupportsLogs() {
-			h = append(h, keyPair{"l", "Logs"})
+			h = append(h, keyPair{"L", "Logs"})
 		}
 		if kind == k8s.KindPods && !readOnly {
 			h = append(h, keyPair{"x", "Exec"})
@@ -86,6 +86,23 @@ func hintsForContext(mode viewMode, kind k8s.ResourceKind, detailTab detailTabKi
 		h = append(h, keyPair{"Esc", "Back"})
 		return h
 	default:
+		if kind == k8s.KindIR {
+			h := []keyPair{
+				{"h/l", "IR Tab"},
+				{"j/k", "Select"},
+				{"H", "LiveHunt"},
+				{"M", "Clusters"},
+				{"W", "Window"},
+				{"Enter", "Jump"},
+				{"B", "Evidence"},
+				{"E", "Report"},
+			}
+			if !readOnly {
+				h = append(h, keyPair{"Q", "Quarantine"})
+			}
+			h = append(h, keyPair{"r", "Rescan"}, keyPair{"?", "Help"})
+			return h
+		}
 		if kind == k8s.KindHealth {
 			return []keyPair{
 				{"Up/Dn", "Select"},
@@ -150,42 +167,35 @@ func hintsForContext(mode viewMode, kind k8s.ResourceKind, detailTab detailTabKi
 	}
 }
 
-const fullHelpText = `GLOBAL NAVIGATION
-  Tab / <- ->     Switch focus between sidebar and main panel
-  [               Collapse / expand left sidebar
-  Up/Down or j/k  Move cursor / scroll
+const fullHelpText = `GLOBAL NAVIGATION (VIM hjkl = Left / Down / Up / Right)
+  h / l or <- ->  Switch Tabs (Detail & IR), switch Split Panes (Quick Inspect), or Sidebar<->Main
+  j / k or Up/Dn  Move cursor / scroll (circular wrap-around)
+  Tab / [         Switch focus (Main/Quick/Sidebar) / Collapse sidebar
   PgUp / PgDn     Fast scroll; g = top, G = bottom
-  1 ~ 9           Quick jump in order:
-                  1 Overview | 2 Health | 3 Pods | 4 Deploy | 5 Svc | 6 CM | 7 Nodes | 8 Events | 9 SA
+  1 ~ 9, 0        Quick jump:
+                  1 Overview | 2 Health | 0 IR Hunt | 3 Pods | 4 Deploy | 5 Svc | 6 CM | 7 Nodes | 8 Events | 9 SA
   n / c / r       Switch Namespace / Switch Context / Refresh now
   ? / q / Ctrl+C  Help / Back or Quit
+
+INCIDENT RESPONSE & INTRUSION HUNT (0 IR HUNT)
+  h / l or <- ->  Switch IR tabs: Findings | Timeline | Live Hunt | Nodes & Contain
+  H               Launch Live Runtime & IOC Hunt (Multi-Pod SPDY Exec / Deep Node Probe)
+  M / W           Select Multi-Cluster scope / Cycle Timeline window (1h/6h/24h/7d/All)
+  Enter / L       Jump to finding resource (auto-switches context) / View Pod Logs
+  Q               Quarantine / Unquarantine Pod (deny-all NetworkPolicy; blocked in --readonly)
+  B / E           Collect Pod Evidence Bundle (SHA256SUMS) / Export Markdown IR Report
 
 TABLE FILTERING & SORTING
   /               Live keyword filter (Enter confirm, Esc clear)
   !               Toggle abnormal-only resources
-  S               Enter Sort Mode: <-/-> pick column, Space to sort/flip ASC-DESC, Enter done
-  O               Quick toggle Ascending ▲ / Descending ▼
-  Space           Toggle bottom split Quick Inspect (Left: Images&Command | Right: Relations -> Enter jump)
-  Enter / d       Open structured detail inspector
-  l / y           Jump straight to Logs / Highlighted YAML
+  S / O           Sort Mode (<-/-> or h/l pick column, Space sort/flip) / Flip ASC-DESC
+  Space           Toggle bottom split Quick Inspect (h/l switch Left/Right, Enter jump Relation)
+  Enter / d       Open structured detail inspector (h/l switch tabs, L for Logs)
+  l / L / y       Jump straight to Logs / Highlighted YAML
 
-LOG VIEWER (PAGINATION & HIGHLIGHT SEARCH)
-  <- / ->         Previous page / Next page (also PgUp/PgDn, [/], b/Space)
-  g / G           First page / Last page (resumes live tailing)
-  Up/Down or j/k  Line scroll
-  /               Search & highlight matches (full log context preserved)
-  n / N           Jump to next / previous highlighted match
-  f / p           Toggle live Follow / Previous crashed container logs
-  C / t           Cycle container (incl. all/init) / Tail lines (200/500/2000/All)
-  J / w / S       Toggle Pretty JSON / Wrap lines / Export log file
-
-CONFIG, YAML & SECRET VIEWER
-  m               Toggle Compact YAML (hide managedFields/status) vs Full YAML
-  b               Toggle Secret Base64 plaintext vs Masked
-  E               Edit YAML in $EDITOR (default vi) and apply to cluster
-
-OPERATIONS & RBAC (ALL MUTATIONS REQUIRE CONFIRMATION; BLOCKED IN --readonly)
-  x               Interactive SPDY container shell (bash/sh, exit to return)
-  s / R           Scale Deployment/StatefulSet / Rollout Restart
-  o / Ctrl+D      Node Cordon/Uncordon / Delete resource
-  a / B / T / I   Create SA / Bind Role / Issue Token & export kubeconfig / Can-I check`
+LOG VIEWER & OPERATIONS
+  h / l or <- ->  Previous page / Next page (also PgUp/PgDn, [/], b/Space)
+  / / n / N       Highlight search (full context kept) / Next or Prev match
+  f / p / C / J   Follow / Previous container / Cycle container / Pretty JSON
+  x / s / R / o   Pod Shell / Scale / Rollout Restart / Node Cordon
+  a / B / T / I   Create SA / Bind Role / Issue Token & kubeconfig / Can-I check`

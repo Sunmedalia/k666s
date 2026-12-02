@@ -3,6 +3,7 @@ package diag
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k666s/internal/k8s"
@@ -85,9 +86,10 @@ func inspectPod(p *corev1.Pod, events []corev1.Event) []Finding {
 
 	// 3. Regular containers
 	for _, cs := range p.Status.ContainerStatuses {
-		// OOMKilled
-		if (cs.State.Terminated != nil && (cs.State.Terminated.Reason == "OOMKilled" || cs.State.Terminated.ExitCode == 137)) ||
-			(cs.LastTerminationState.Terminated != nil && (cs.LastTerminationState.Terminated.Reason == "OOMKilled" || cs.LastTerminationState.Terminated.ExitCode == 137)) {
+		isHealthyNow := cs.State.Running != nil && cs.Ready
+
+		// OOMKilled (distinguish confirmed OOMKilled vs generic SIGKILL / stale historical restarts)
+		if cs.State.Terminated != nil && cs.State.Terminated.Reason == "OOMKilled" {
 			out = append(out, Finding{
 				Severity:   SeverityCritical,
 				Category:   "OOMKilled",
@@ -95,10 +97,40 @@ func inspectPod(p *corev1.Pod, events []corev1.Event) []Finding {
 				Namespace:  p.Namespace,
 				Name:       p.Name,
 				Title:      fmt.Sprintf("OOMKilled (%s, restarts=%d)", cs.Name, cs.RestartCount),
-				RootCause:  fmt.Sprintf("Container %s exceeded memory limit and was killed by kernel (ExitCode 137)", cs.Name),
+				RootCause:  fmt.Sprintf("Container %s exceeded memory limit and was killed by kernel (ExitCode %d)", cs.Name, cs.State.Terminated.ExitCode),
 				Suggestion: "Increase resources.limits.memory or press 'l' then 'p' to check previous logs for memory leaks",
 			})
 			continue
+		}
+		if last := cs.LastTerminationState.Terminated; last != nil && last.Reason == "OOMKilled" {
+			// If container is currently Running & Ready, only warn if OOM happened recently (<1h);
+			// if container is not healthy (e.g. CrashLoopBackOff), report Critical.
+			recentOOM := last.FinishedAt.IsZero() || time.Since(last.FinishedAt.Time) <= time.Hour
+			if !isHealthyNow {
+				out = append(out, Finding{
+					Severity:   SeverityCritical,
+					Category:   "OOMKilled",
+					Kind:       k8s.KindPods,
+					Namespace:  p.Namespace,
+					Name:       p.Name,
+					Title:      fmt.Sprintf("OOMKilled (%s, restarts=%d)", cs.Name, cs.RestartCount),
+					RootCause:  fmt.Sprintf("Container %s exceeded memory limit and was killed by kernel (ExitCode %d)", cs.Name, last.ExitCode),
+					Suggestion: "Increase resources.limits.memory or press 'l' then 'p' to check previous logs for memory leaks",
+				})
+				continue
+			} else if recentOOM {
+				out = append(out, Finding{
+					Severity:   SeverityWarning,
+					Category:   "OOMKilled",
+					Kind:       k8s.KindPods,
+					Namespace:  p.Namespace,
+					Name:       p.Name,
+					Title:      fmt.Sprintf("Recent OOMKilled (%s, restarts=%d)", cs.Name, cs.RestartCount),
+					RootCause:  fmt.Sprintf("Container %s was recently OOMKilled (ExitCode %d) and has recovered", cs.Name, last.ExitCode),
+					Suggestion: "Review memory usage headroom and press 'l' then 'p' to inspect previous crash logs",
+				})
+				continue
+			}
 		}
 
 		// ImagePullBackOff / ErrImagePull

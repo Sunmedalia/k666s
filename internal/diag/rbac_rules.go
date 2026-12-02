@@ -148,7 +148,7 @@ func isSystemRBAC(ns, name string) bool {
 }
 
 func isSystemNS(ns string) bool {
-	return ns == "kube-system" || ns == "kube-public" || ns == "kube-node-lease" || ns == "kube-flannel"
+	return k8s.IsSystemNamespace(ns)
 }
 
 func isHighPrivilegeRoleName(name string) bool {

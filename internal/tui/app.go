@@ -3,8 +3,10 @@ package tui
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"k666s/internal/diag"
 	"k666s/internal/format"
+	"k666s/internal/ir"
 	"k666s/internal/k8s"
 )
 
@@ -37,12 +40,14 @@ const (
 type tickMsg time.Time
 
 type snapshotLoadedMsg struct {
+	seq    uint64
 	snap   *k8s.ClusterSnapshot
 	report *diag.Report
 	err    error
 }
 
 type listLoadedMsg struct {
+	seq  uint64
 	kind k8s.ResourceKind
 	list *k8s.ResourceList
 	err  error
@@ -56,11 +61,14 @@ type detailLoadedMsg struct {
 }
 
 type namespacesLoadedMsg struct {
+	seq   uint64
 	names []string
 	err   error
 }
 
 type containersLoadedMsg struct {
+	cluster    string
+	client     *k8s.Client
 	kind       k8s.ResourceKind
 	namespace  string
 	name       string
@@ -73,6 +81,18 @@ type logLineMsg struct {
 	streamID int
 	line     k8s.LogLine
 	closed   bool
+}
+
+type logBatchMsg struct {
+	streamID int
+	lines    []k8s.LogLine
+	closed   bool
+}
+
+type contextSwitchedMsg struct {
+	contextName string
+	jumpRef     *k8s.ResourceRef
+	err         error
 }
 
 type actionResultMsg struct {
@@ -103,11 +123,24 @@ type canIResultMsg struct {
 	err error
 }
 
+type irScanLoadedMsg struct {
+	seq    uint64
+	report *ir.MultiIRReport
+	err    error
+}
+
+type irHuntFinishedMsg struct {
+	results []ir.RuntimeTargetResult
+	summary string
+	err     error
+}
+
 // App is the root Bubble Tea model for k666s.
 type App struct {
 	client          *k8s.Client
 	namespace       string
 	refreshInterval time.Duration
+	scopeSeq        uint64
 
 	width  int
 	height int
@@ -119,6 +152,7 @@ type App struct {
 	sidebar     sidebarModel
 	table       tableView
 	health      healthView
+	ir          irView
 	detail      detailView
 	logs        logView
 	yaml        yamlView
@@ -149,15 +183,37 @@ func NewApp(client *k8s.Client, namespace string, refresh time.Duration) *App {
 		client:          client,
 		namespace:       namespace,
 		refreshInterval: refresh,
+		scopeSeq:        1,
 		width:           120,
 		height:          36,
 		mode:            modeMain,
 		focus:           focusMain,
 		activeKind:      k8s.KindPods,
 		sidebar:         newSidebarModel(),
+		ir:              newIRView(),
 		detail:          newDetailView(),
 		logs:            newLogView(),
 		yaml:            newYAMLView(),
+	}
+}
+
+func (a *App) staleSeq(seq uint64) bool {
+	return seq != 0 && seq != a.scopeSeq
+}
+
+func (a *App) bumpScope() {
+	a.scopeSeq++
+}
+
+func isSnapshotBackedKind(kind k8s.ResourceKind) bool {
+	switch kind {
+	case k8s.KindPods, k8s.KindDeployments, k8s.KindStatefulSets, k8s.KindDaemonSets,
+		k8s.KindServices, k8s.KindEndpoints, k8s.KindNodes, k8s.KindEvents,
+		k8s.KindServiceAccounts, k8s.KindRoles, k8s.KindClusterRoles,
+		k8s.KindRoleBindings, k8s.KindClusterRoleBindings:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -167,12 +223,15 @@ func (a *App) Init() tea.Cmd {
 		return nil
 	}
 	a.loading = true
-	return tea.Batch(
+	cmds := []tea.Cmd{
 		a.fetchSnapshotCmd(),
-		a.fetchListCmd(a.activeKind),
 		a.fetchNamespacesCmd(),
 		a.tickCmd(),
-	)
+	}
+	if !isSnapshotBackedKind(a.activeKind) {
+		cmds = append(cmds, a.fetchListCmd(a.activeKind))
+	}
+	return tea.Batch(cmds...)
 }
 
 func (a *App) tickCmd() tea.Cmd {
@@ -186,40 +245,195 @@ func (a *App) fetchSnapshotCmd() tea.Cmd {
 		return nil
 	}
 	ns := a.namespace
+	seq := a.scopeSeq
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		snap, err := a.client.FetchSnapshot(ctx, ns)
 		if err != nil {
-			return snapshotLoadedMsg{err: err}
+			return snapshotLoadedMsg{seq: seq, err: err}
 		}
 		rep := diag.Analyze(snap)
-		return snapshotLoadedMsg{snap: snap, report: rep}
+		return snapshotLoadedMsg{seq: seq, snap: snap, report: rep}
 	}
 }
 
 func (a *App) fetchListCmd(kind k8s.ResourceKind) tea.Cmd {
-	if a.client == nil || kind == k8s.KindOverview || kind == k8s.KindHealth {
+	if a.client == nil || kind == k8s.KindOverview || kind == k8s.KindHealth || kind == k8s.KindIR {
 		return nil
 	}
 	ns := a.namespace
+	seq := a.scopeSeq
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		list, err := a.client.ListResource(ctx, kind, ns)
-		return listLoadedMsg{kind: kind, list: list, err: err}
+		return listLoadedMsg{seq: seq, kind: kind, list: list, err: err}
 	}
+}
+
+func (a *App) copySelectedIRCtxs() []string {
+	if len(a.ir.selectedCtxs) == 0 {
+		return nil
+	}
+	cp := make([]string, len(a.ir.selectedCtxs))
+	copy(cp, a.ir.selectedCtxs)
+	return cp
+}
+
+func (a *App) buildIRMultiClient(selectedCtxs []string) *k8s.MultiClient {
+	if a.client == nil {
+		return nil
+	}
+	if len(selectedCtxs) == 0 {
+		return k8s.NewMultiClientFromSingle(a.client, nil)
+	}
+	if len(selectedCtxs) == 1 && selectedCtxs[0] == a.client.CurrentContext() {
+		return k8s.NewMultiClientFromSingle(a.client, nil)
+	}
+	mc, err := k8s.NewMultiClient(a.client.KubeconfigPath(), selectedCtxs, false, a.client.ReadOnly())
+	if err != nil && mc == nil {
+		return k8s.NewMultiClientFromSingle(a.client, nil)
+	}
+	return mc
+}
+
+func (a *App) resolveClusterClient(cluster string) (*k8s.Client, error) {
+	if a.client == nil {
+		return nil, fmt.Errorf("offline mode: no kubernetes client")
+	}
+	if cluster == "" || cluster == a.client.CurrentContext() {
+		return a.client, nil
+	}
+	return k8s.NewClient(a.client.KubeconfigPath(), cluster, a.client.ReadOnly())
+}
+
+func (a *App) fetchIRScanCmd() tea.Cmd {
+	if a.client == nil {
+		return nil
+	}
+	a.ir.scanning = true
+	ns := a.namespace
+	win := a.ir.windowDuration()
+	seq := a.scopeSeq
+	ctxs := a.copySelectedIRCtxs()
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		mc := a.buildIRMultiClient(ctxs)
+		rep := ir.ScanMultiCluster(ctx, mc, ns, win)
+		return irScanLoadedMsg{seq: seq, report: rep}
+	}
+}
+
+func defaultProbeImage() string {
+	if v := strings.TrimSpace(os.Getenv("K666S_IR_PROBE_IMAGE")); v != "" {
+		return v
+	}
+	return "busybox:1.36"
+}
+
+func (a *App) runIRHuntCmd(mode int, iocRaw, probeImg string) tea.Cmd {
+	if a.client == nil {
+		return nil
+	}
+	a.ir.hunting = true
+	ns := a.namespace
+	suspSet := ir.SuspiciousPodSet(a.ir.report)
+	ioc := parseIOCInput(iocRaw)
+	ctxs := a.copySelectedIRCtxs()
+	probeImg = strings.TrimSpace(probeImg)
+	if probeImg == "" {
+		probeImg = defaultProbeImage()
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		mc := a.buildIRMultiClient(ctxs)
+		switch mode {
+		case 2:
+			results := ir.HuntNodesDeep(ctx, mc, ir.NodeHuntOptions{
+				ProbeImage:     probeImg,
+				IOC:            ioc,
+				Concurrency:    4,
+				PerNodeTimeout: 30 * time.Second,
+			})
+			return irHuntFinishedMsg{results: results, summary: "Deep Node Host Probe (" + probeImg + ")"}
+		case 1:
+			if len(suspSet) == 0 {
+				return irHuntFinishedMsg{err: fmt.Errorf("no flagged suspicious pods in current scan; run Mode 1 (All Pods) instead")}
+			}
+			results := ir.HuntPods(ctx, mc, ir.PodHuntOptions{
+				Namespace:      ns,
+				SuspiciousOnly: true,
+				SuspiciousSet:  suspSet,
+				IOC:            ioc,
+				Concurrency:    12,
+				PerPodTimeout:  6 * time.Second,
+			})
+			return irHuntFinishedMsg{results: results, summary: "Suspicious Pods Sweep"}
+		default:
+			results := ir.HuntPods(ctx, mc, ir.PodHuntOptions{
+				Namespace:     ns,
+				IOC:           ioc,
+				Concurrency:   12,
+				PerPodTimeout: 6 * time.Second,
+			})
+			return irHuntFinishedMsg{results: results, summary: "All Pods Sweep"}
+		}
+	}
+}
+
+func parseIOCInput(raw string) *ir.IOCQuery {
+	q := &ir.IOCQuery{}
+	for _, tok := range strings.Split(raw, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		if strings.HasPrefix(tok, "/") {
+			q.Paths = append(q.Paths, tok)
+			continue
+		}
+		if port, err := strconv.Atoi(tok); err == nil && port > 0 && port <= 65535 {
+			q.Ports = append(q.Ports, port)
+			continue
+		}
+		if strings.Contains(tok, "/") {
+			if _, _, err := net.ParseCIDR(tok); err == nil {
+				q.IPs = append(q.IPs, tok)
+				continue
+			}
+		}
+		if net.ParseIP(tok) != nil {
+			q.IPs = append(q.IPs, tok)
+			continue
+		}
+		q.Keywords = append(q.Keywords, tok)
+	}
+	return q
 }
 
 func (a *App) fetchNamespacesCmd() tea.Cmd {
 	if a.client == nil {
 		return nil
 	}
+	seq := a.scopeSeq
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		names, err := a.client.ListNamespaceNames(ctx)
-		return namespacesLoadedMsg{names: names, err: err}
+		return namespacesLoadedMsg{seq: seq, names: names, err: err}
+	}
+}
+
+func (a *App) switchContextCmd(ctxName string, jumpRef *k8s.ResourceRef) tea.Cmd {
+	if a.client == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		err := a.client.SwitchContext(ctxName)
+		return contextSwitchedMsg{contextName: ctxName, jumpRef: jumpRef, err: err}
 	}
 }
 
@@ -240,26 +454,38 @@ func (a *App) fetchDetailOptsCmd(kind k8s.ResourceKind, ns, name string, toYAML,
 }
 
 func (a *App) fetchContainersCmd(kind k8s.ResourceKind, ns, name string, forExec bool) tea.Cmd {
+	return a.fetchContainersForClusterCmd("", kind, ns, name, forExec)
+}
+
+func (a *App) fetchContainersForClusterCmd(cluster string, kind k8s.ResourceKind, ns, name string, forExec bool) tea.Cmd {
 	if a.client == nil {
 		return nil
 	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
-		if kind != k8s.KindPods {
-			return containersLoadedMsg{kind: kind, namespace: ns, name: name, forExec: forExec}
+		targetClient, err := a.resolveClusterClient(cluster)
+		if err != nil {
+			return containersLoadedMsg{err: err}
 		}
-		conts, inits, err := a.client.GetPodContainers(ctx, ns, name)
+		if kind != k8s.KindPods {
+			return containersLoadedMsg{cluster: cluster, client: targetClient, kind: kind, namespace: ns, name: name, forExec: forExec}
+		}
+		conts, inits, err := targetClient.GetPodContainers(ctx, ns, name)
 		if err != nil {
 			return containersLoadedMsg{err: err}
 		}
 		all := append(conts, inits...)
-		return containersLoadedMsg{kind: kind, namespace: ns, name: name, containers: all, forExec: forExec}
+		return containersLoadedMsg{cluster: cluster, client: targetClient, kind: kind, namespace: ns, name: name, containers: all, forExec: forExec}
 	}
 }
 
 func (a *App) startLogStreamCmd() tea.Cmd {
-	if a.client == nil {
+	cl := a.logs.client
+	if cl == nil {
+		cl = a.client
+	}
+	if cl == nil {
 		return nil
 	}
 	a.logs.stop()
@@ -267,7 +493,7 @@ func (a *App) startLogStreamCmd() tea.Cmd {
 	a.logs.rebuildContent()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	ch := make(chan k8s.LogLine, 256)
+	ch := make(chan k8s.LogLine, 512)
 	a.logs.cancel = cancel
 	a.logs.streamCh = ch
 	a.logs.streamID++
@@ -275,19 +501,36 @@ func (a *App) startLogStreamCmd() tea.Cmd {
 	opts := a.logs.logOptions()
 
 	go func() {
-		_ = a.client.StreamLogs(ctx, opts, ch)
+		_ = cl.StreamLogs(ctx, opts, ch)
 	}()
 
-	return waitLogLineCmd(sid, ch)
+	return waitLogBatchCmd(sid, ch)
 }
 
-func waitLogLineCmd(streamID int, ch <-chan k8s.LogLine) tea.Cmd {
+// waitLogBatchCmd blocks for the first line, then drains up to 128 additional lines
+// arriving within 25ms so high-throughput log streams render in smooth batches instead of O(N^2).
+func waitLogBatchCmd(streamID int, ch <-chan k8s.LogLine) tea.Cmd {
 	return func() tea.Msg {
-		line, ok := <-ch
+		first, ok := <-ch
 		if !ok {
-			return logLineMsg{streamID: streamID, closed: true}
+			return logBatchMsg{streamID: streamID, closed: true}
 		}
-		return logLineMsg{streamID: streamID, line: line}
+		batch := make([]k8s.LogLine, 1, 64)
+		batch[0] = first
+		timer := time.NewTimer(25 * time.Millisecond)
+		defer timer.Stop()
+		for len(batch) < 128 {
+			select {
+			case line, ok := <-ch:
+				if !ok {
+					return logBatchMsg{streamID: streamID, lines: batch, closed: true}
+				}
+				batch = append(batch, line)
+			case <-timer.C:
+				return logBatchMsg{streamID: streamID, lines: batch}
+			}
+		}
+		return logBatchMsg{streamID: streamID, lines: batch}
 	}
 }
 
@@ -322,15 +565,21 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		cmds := []tea.Cmd{a.tickCmd()}
-		if a.modal.kind == modalNone && !a.table.searching && !a.table.sortSelecting && !a.logs.searching && !a.yaml.searching {
-			cmds = append(cmds, a.fetchSnapshotCmd())
-			if a.mode == modeMain && a.activeKind != k8s.KindOverview && a.activeKind != k8s.KindHealth {
-				cmds = append(cmds, a.fetchListCmd(a.activeKind))
+		// Pause heavy background polling while inside sub-views (Logs/YAML/Detail), modals, or interactive typing.
+		if a.mode == modeMain && a.modal.kind == modalNone && !a.table.searching && !a.table.sortSelecting {
+			if a.activeKind != k8s.KindIR {
+				cmds = append(cmds, a.fetchSnapshotCmd())
+				if a.activeKind != k8s.KindOverview && a.activeKind != k8s.KindHealth && !isSnapshotBackedKind(a.activeKind) {
+					cmds = append(cmds, a.fetchListCmd(a.activeKind))
+				}
 			}
 		}
 		return a, tea.Batch(cmds...)
 
 	case snapshotLoadedMsg:
+		if a.staleSeq(msg.seq) {
+			return a, nil
+		}
 		a.loading = false
 		if msg.err != nil {
 			a.setToast("Cluster sync failed: "+msg.err.Error(), true)
@@ -339,10 +588,18 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.snapshot = msg.snap
 		a.report = msg.report
 		a.health.setReport(msg.report)
+		if a.mode == modeMain && isSnapshotBackedKind(a.activeKind) {
+			if list, ok := k8s.BuildListFromSnapshot(msg.snap, a.activeKind, a.namespace); ok {
+				a.table.setData(list)
+			}
+		}
 		a.lastRefresh = time.Now()
 		return a, nil
 
 	case listLoadedMsg:
+		if a.staleSeq(msg.seq) {
+			return a, nil
+		}
 		a.loading = false
 		if msg.err != nil {
 			a.setToast("List load failed: "+msg.err.Error(), true)
@@ -355,10 +612,45 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case namespacesLoadedMsg:
+		if a.staleSeq(msg.seq) {
+			return a, nil
+		}
 		if msg.err == nil {
 			a.namespaces = msg.names
 		}
 		return a, nil
+
+	case contextSwitchedMsg:
+		a.loading = false
+		if msg.err != nil {
+			a.setToast("Switch context failed: "+msg.err.Error(), true)
+			return a, nil
+		}
+		a.bumpScope()
+		a.snapshot = nil
+		a.report = nil
+		a.table.list = nil
+		a.ir.report = nil
+		if msg.jumpRef != nil {
+			if msg.jumpRef.Namespace != "" {
+				a.namespace = msg.jumpRef.Namespace
+			} else {
+				a.namespace = "all"
+			}
+			a.setToast("Switched context -> "+msg.contextName, false)
+			return a, tea.Batch(a.jumpToRelation(msg.jumpRef), a.fetchSnapshotCmd(), a.fetchNamespacesCmd())
+		}
+		a.namespace = "all"
+		a.setToast("Switched context -> "+msg.contextName, false)
+		a.loading = true
+		if a.activeKind == k8s.KindIR {
+			return a, tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd(), a.fetchNamespacesCmd())
+		}
+		cmds := []tea.Cmd{a.fetchSnapshotCmd(), a.fetchNamespacesCmd()}
+		if !isSnapshotBackedKind(a.activeKind) {
+			cmds = append(cmds, a.fetchListCmd(a.activeKind))
+		}
+		return a, tea.Batch(cmds...)
 
 	case detailLoadedMsg:
 		a.loading = false
@@ -415,6 +707,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.prevMode = a.mode
 		a.mode = modeLogs
 		a.logs.open(msg.kind, msg.namespace, msg.name, msg.containers)
+		a.logs.cluster = msg.cluster
+		a.logs.client = msg.client
 		a.logs.resize(a.width, maxInt(a.height-3, 8))
 		return a, a.startLogStreamCmd()
 
@@ -427,7 +721,22 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a.logs.appendLine(msg.line)
 		if a.logs.streamCh != nil {
-			return a, waitLogLineCmd(msg.streamID, a.logs.streamCh)
+			return a, waitLogBatchCmd(msg.streamID, a.logs.streamCh)
+		}
+		return a, nil
+
+	case logBatchMsg:
+		if msg.streamID != a.logs.streamID {
+			return a, nil
+		}
+		if len(msg.lines) > 0 {
+			a.logs.appendLines(msg.lines)
+		}
+		if msg.closed {
+			return a, nil
+		}
+		if a.logs.streamCh != nil {
+			return a, waitLogBatchCmd(msg.streamID, a.logs.streamCh)
 		}
 		return a, nil
 
@@ -437,6 +746,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.setToast(msg.msg, false)
+		if a.activeKind == k8s.KindIR {
+			return a, tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd())
+		}
 		return a, tea.Batch(a.fetchSnapshotCmd(), a.fetchListCmd(a.activeKind))
 
 	case execFinishedMsg:
@@ -462,6 +774,34 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a.modal.inputErr = ""
 		a.modal.canIResult = msg.res
+		return a, nil
+
+	case irScanLoadedMsg:
+		if a.staleSeq(msg.seq) {
+			return a, nil
+		}
+		a.loading = false
+		a.ir.scanning = false
+		if msg.err != nil {
+			a.setToast("IR scan failed: "+msg.err.Error(), true)
+			return a, nil
+		}
+		a.ir.setReport(msg.report)
+		a.lastRefresh = time.Now()
+		return a, nil
+
+	case irHuntFinishedMsg:
+		a.ir.hunting = false
+		if msg.err != nil {
+			a.setToast("Live Hunt failed: "+msg.err.Error(), true)
+			return a, nil
+		}
+		a.ir.attachRuntime(msg.results, msg.summary)
+		alerts := 0
+		for _, r := range msg.results {
+			alerts += len(r.Alerts)
+		}
+		a.setToast(fmt.Sprintf("Live Hunt done: %d target(s), %d alert(s)", len(msg.results), alerts), alerts > 0)
 		return a, nil
 
 	case editorFinishedMsg:
@@ -532,8 +872,7 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.cleanup()
 			return a, tea.Quit
 		}
-		a.exitSubMode()
-		return a, nil
+		return a, a.exitSubMode()
 	}
 
 	switch a.mode {
@@ -548,17 +887,24 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 }
 
-func (a *App) exitSubMode() {
+func (a *App) exitSubMode() tea.Cmd {
 	if a.mode == modeLogs {
 		a.logs.stop()
 	}
 	if a.prevMode == modeDetail && a.mode != modeDetail {
 		a.mode = modeDetail
 		a.prevMode = modeMain
-		return
+		return nil
 	}
 	a.mode = modeMain
 	a.prevMode = modeMain
+	if a.client != nil && time.Since(a.lastRefresh) >= a.refreshInterval && a.activeKind != k8s.KindIR {
+		if isSnapshotBackedKind(a.activeKind) || a.activeKind == k8s.KindOverview || a.activeKind == k8s.KindHealth {
+			return a.fetchSnapshotCmd()
+		}
+		return tea.Batch(a.fetchSnapshotCmd(), a.fetchListCmd(a.activeKind))
+	}
+	return nil
 }
 
 func (a *App) cleanup() {
@@ -566,7 +912,7 @@ func (a *App) cleanup() {
 }
 
 func (a *App) mainSplitHeights(bodyH int) (topH, bottomH int) {
-	if !a.quick.open || a.activeKind == k8s.KindOverview || bodyH < 16 {
+	if !a.quick.open || a.activeKind == k8s.KindOverview || a.activeKind == k8s.KindIR || bodyH < 16 {
 		return bodyH, 0
 	}
 	bottomH = maxInt(bodyH*45/100, 9)
@@ -669,6 +1015,8 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, a.switchKind(k8s.KindOverview)
 	case "2":
 		return a, a.switchKind(k8s.KindHealth)
+	case "0":
+		return a, a.switchKind(k8s.KindIR)
 	case "3":
 		return a, a.switchKind(k8s.KindPods)
 	case "4":
@@ -718,6 +1066,10 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	case "r":
 		a.loading = true
+		if a.activeKind == k8s.KindIR {
+			a.setToast("Rescanning IR security posture...", false)
+			return a, tea.Batch(a.fetchIRScanCmd(), a.fetchSnapshotCmd())
+		}
 		a.setToast("Refreshing cluster data...", false)
 		return a, tea.Batch(a.fetchSnapshotCmd(), a.fetchListCmd(a.activeKind), a.fetchNamespacesCmd())
 	}
@@ -731,7 +1083,7 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "left", "h":
 			a.quick.activeSide = 0
 			return a, nil
-		case "right":
+		case "right", "l":
 			a.quick.activeSide = 1
 			return a, nil
 		case "up", "k":
@@ -793,7 +1145,7 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				a.detail.setDetail(d, findings)
 			}
 			return a, nil
-		case "l":
+		case "L":
 			if d := a.quick.detail; d != nil && d.Kind.SupportsLogs() {
 				return a, a.fetchContainersCmd(d.Kind, d.Namespace, d.Name, false)
 			}
@@ -816,17 +1168,6 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	switch k {
-	case "left", "h":
-		if !a.sidebar.collapsed {
-			a.focus = focusSidebar
-		}
-		return a, nil
-	case "right":
-		a.focus = focusMain
-		return a, nil
-	}
-
 	if a.focus == focusSidebar {
 		switch k {
 		case "up", "k":
@@ -835,10 +1176,25 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "down", "j":
 			kind := a.sidebar.move(1)
 			return a, a.switchKind(kind)
-		case "enter":
+		case "enter", "right", "l":
 			a.focus = focusMain
 			return a, a.switchKind(a.sidebar.currentKind())
 		}
+		return a, nil
+	}
+
+	if a.activeKind == k8s.KindIR {
+		return a.handleIRViewKey(msg, topH)
+	}
+
+	switch k {
+	case "left", "h":
+		if !a.sidebar.collapsed {
+			a.focus = focusSidebar
+		}
+		return a, nil
+	case "right":
+		a.focus = focusMain
 		return a, nil
 	}
 
@@ -940,7 +1296,7 @@ func (a *App) handleMainViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.loading = true
 			return a, a.fetchDetailCmd(sel.Kind, sel.Namespace, sel.Name, true)
 		}
-	case "l":
+	case "l", "L":
 		if sel := a.table.selected(); sel != nil {
 			if !sel.Kind.SupportsLogs() {
 				a.setToast("Logs are supported for Pods, Deployments, StatefulSets, and DaemonSets", true)
@@ -1090,24 +1446,156 @@ func (a *App) switchKind(kind k8s.ResourceKind) tea.Cmd {
 	if kind == k8s.KindOverview || kind == k8s.KindHealth {
 		return a.fetchSnapshotCmd()
 	}
+	if kind == k8s.KindIR {
+		a.loading = true
+		return a.fetchIRScanCmd()
+	}
+	if list, ok := k8s.BuildListFromSnapshot(a.snapshot, kind, a.namespace); ok {
+		a.table.setData(list)
+		return nil
+	}
 	a.table.list = nil
 	a.loading = true
 	return a.fetchListCmd(kind)
+}
+
+func (a *App) handleIRViewKey(msg tea.KeyMsg, paneH int) (tea.Model, tea.Cmd) {
+	k := msg.String()
+	visRows := maxInt(paneH-12, 4)
+	switch k {
+	case "left", "h", "shift+tab":
+		a.ir.nextTab(-1)
+		return a, nil
+	case "right", "l":
+		a.ir.nextTab(1)
+		return a, nil
+	case "up", "k":
+		a.ir.move(-1, visRows)
+		return a, nil
+	case "down", "j":
+		a.ir.move(1, visRows)
+		return a, nil
+	case "W":
+		lbl := a.ir.cycleWindow()
+		a.setToast("IR timeline window -> "+lbl, false)
+		return a, a.fetchIRScanCmd()
+	case "H":
+		a.modal.openIRHunt(defaultProbeImage())
+		return a, nil
+	case "M":
+		if a.client != nil {
+			active := a.ir.selectedCtxs
+			if len(active) == 0 {
+				active = []string{a.client.CurrentContext()}
+			}
+			a.modal.openIRClusters(a.client.Contexts(), active)
+		} else {
+			a.modal.openIRClusters([]string{"offline"}, []string{"offline"})
+		}
+		return a, nil
+	case "E":
+		if a.ir.report == nil {
+			a.setToast("No IR report available to export yet", true)
+			return a, nil
+		}
+		outPath, err := ir.ExportReport(a.ir.report, "md", "")
+		if err != nil {
+			a.setToast("Export failed: "+err.Error(), true)
+		} else {
+			a.setToast("Exported IR report -> ./"+outPath, false)
+		}
+		return a, nil
+	case "B":
+		cluster, ns, pod, ok := a.ir.selectedPodTarget()
+		if !ok {
+			a.setToast("Select a Pod finding/event to collect a forensic Evidence Bundle", true)
+			return a, nil
+		}
+		if a.client == nil {
+			a.setToast("Offline mode: cannot collect evidence", true)
+			return a, nil
+		}
+		a.setToast(fmt.Sprintf("Collecting evidence bundle for %s/%s...", ns, pod), false)
+		return a, func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			targetClient, cerr := a.resolveClusterClient(cluster)
+			if cerr != nil {
+				return actionResultMsg{err: cerr}
+			}
+			man, err := ir.CollectPodEvidence(ctx, targetClient, ns, pod, "ir-evidence")
+			if err != nil {
+				return actionResultMsg{err: err}
+			}
+			return actionResultMsg{msg: fmt.Sprintf("Evidence saved (%d files + SHA256SUMS) -> %s", len(man.Files), man.BundleDir)}
+		}
+	case "Q":
+		if a.isReadOnlyBlocked() {
+			return a, nil
+		}
+		cluster, ns, pod, ok := a.ir.selectedPodTarget()
+		if !ok {
+			a.setToast("Select a Pod finding/target to Quarantine or Unquarantine", true)
+			return a, nil
+		}
+		clusterTag := ""
+		if cluster != "" {
+			clusterTag = "[" + cluster + "] "
+		}
+		if a.ir.isPodQuarantined(cluster, ns, pod) {
+			a.modal.openConfirm("Confirm Unquarantine Pod", confirmAction{
+				actionType: "unquarantine",
+				cluster:    cluster,
+				kind:       k8s.KindPods,
+				namespace:  ns,
+				name:       pod,
+				message:    fmt.Sprintf("Remove quarantine label and deny-all NetworkPolicy from %s%s/%s?", clusterTag, ns, pod),
+			})
+		} else {
+			a.modal.openConfirm("Confirm Quarantine Pod", confirmAction{
+				actionType: "quarantine",
+				cluster:    cluster,
+				kind:       k8s.KindPods,
+				namespace:  ns,
+				name:       pod,
+				message:    fmt.Sprintf("Isolate Pod %s%s/%s with deny-all Ingress+Egress NetworkPolicy (keeps Pod alive for forensics)?", clusterTag, ns, pod),
+			})
+		}
+		return a, nil
+	case "L":
+		cluster, ref := a.ir.selectedJumpTarget()
+		if ref != nil && ref.Kind.SupportsLogs() && ref.Name != "" {
+			return a, a.fetchContainersForClusterCmd(cluster, ref.Kind, ref.Namespace, ref.Name, false)
+		}
+		a.setToast("Selected IR item does not support logs", true)
+		return a, nil
+	case "enter":
+		cluster, ref := a.ir.selectedJumpTarget()
+		if ref == nil || ref.Name == "" {
+			return a, nil
+		}
+		if a.client != nil && cluster != "" && cluster != a.client.CurrentContext() {
+			a.loading = true
+			a.setToast("Switching context to "+cluster+"...", false)
+			return a, a.switchContextCmd(cluster, ref)
+		}
+		return a, a.jumpToRelation(ref)
+	}
+	return a, nil
 }
 
 func (a *App) handleDetailViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	k := msg.String()
 	switch k {
 	case "esc":
-		a.exitSubMode()
-		return a, nil
-	case "tab", "right":
+		return a, a.exitSubMode()
+	case "tab", "right", "l":
 		a.detail.nextTab(1)
 		return a, nil
-	case "shift+tab", "left":
+	case "shift+tab", "left", "h":
 		a.detail.nextTab(-1)
 		return a, nil
-	case "l":
+	case "L":
 		if a.detail.detail != nil && a.detail.detail.Kind.SupportsLogs() {
 			return a, a.fetchContainersCmd(a.detail.detail.Kind, a.detail.detail.Namespace, a.detail.detail.Name, false)
 		}
@@ -1226,13 +1714,12 @@ func (a *App) handleLogViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.logs.rebuildContent()
 			return a, nil
 		}
-		a.exitSubMode()
-		return a, nil
-	// Pagination keys
-	case "left", "pgup", "[", "b":
+		return a, a.exitSubMode()
+	// Pagination keys (hjkl: h=prev page, l=next page)
+	case "left", "h", "pgup", "[", "b":
 		a.logs.prevPage()
 		return a, nil
-	case "right", "pgdown", "]", " ":
+	case "right", "l", "pgdown", "]", " ":
 		a.logs.nextPage()
 		return a, nil
 	case "g":
@@ -1303,8 +1790,7 @@ func (a *App) handleYAMLViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.yaml.refreshContent()
 			return a, nil
 		}
-		a.exitSubMode()
-		return a, nil
+		return a, a.exitSubMode()
 	case "m":
 		a.yaml.toggleCompact()
 		return a, nil
@@ -1464,20 +1950,24 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			switch mk {
 			case modalSelectNamespace:
+				a.bumpScope()
 				a.namespace = chosen
+				a.snapshot = nil
 				a.setToast("Switched namespace -> "+chosen, false)
 				a.loading = true
-				return a, tea.Batch(a.fetchSnapshotCmd(), a.fetchListCmd(a.activeKind))
+				if a.activeKind == k8s.KindIR {
+					return a, tea.Batch(a.fetchSnapshotCmd(), a.fetchIRScanCmd())
+				}
+				cmds := []tea.Cmd{a.fetchSnapshotCmd()}
+				if !isSnapshotBackedKind(a.activeKind) {
+					cmds = append(cmds, a.fetchListCmd(a.activeKind))
+				}
+				return a, tea.Batch(cmds...)
 			case modalSelectContext:
 				if a.client != nil {
-					if err := a.client.SwitchContext(chosen); err != nil {
-						a.setToast("Switch context failed: "+err.Error(), true)
-						return a, nil
-					}
-					a.namespace = "all"
-					a.setToast("Switched context -> "+chosen, false)
 					a.loading = true
-					return a, tea.Batch(a.fetchSnapshotCmd(), a.fetchListCmd(a.activeKind), a.fetchNamespacesCmd())
+					a.setToast("Switching context -> "+chosen+"...", false)
+					return a, a.switchContextCmd(chosen, nil)
 				}
 			case modalSelectContainer:
 				return a, a.launchExecCmd(ns, name, chosen)
@@ -1649,6 +2139,113 @@ func (a *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return a, nil
+
+	case modalIRHunt:
+		switch msg.Type {
+		case tea.KeyEsc:
+			a.modal.close()
+		case tea.KeyDown:
+			a.modal.irHuntMode = (a.modal.irHuntMode + 1) % 3
+			if a.modal.irHuntMode != 2 {
+				a.modal.irHuntFocus = 0
+			}
+			a.modal.inputErr = ""
+		case tea.KeyUp:
+			a.modal.irHuntMode = (a.modal.irHuntMode + 2) % 3
+			if a.modal.irHuntMode != 2 {
+				a.modal.irHuntFocus = 0
+			}
+			a.modal.inputErr = ""
+		case tea.KeyTab, tea.KeyShiftTab:
+			if a.modal.irHuntMode == 2 {
+				a.modal.irHuntFocus = (a.modal.irHuntFocus + 1) % 2
+			} else {
+				a.modal.irHuntMode = (a.modal.irHuntMode + 1) % 3
+			}
+			a.modal.inputErr = ""
+		case tea.KeyBackspace:
+			if a.modal.irHuntMode == 2 && a.modal.irHuntFocus == 1 {
+				if len(a.modal.irProbeImage) > 0 {
+					rs := []rune(a.modal.irProbeImage)
+					a.modal.irProbeImage = string(rs[:len(rs)-1])
+				}
+			} else if len(a.modal.input) > 0 {
+				rs := []rune(a.modal.input)
+				a.modal.input = string(rs[:len(rs)-1])
+			}
+		case tea.KeyEnter:
+			mode := a.modal.irHuntMode
+			iocRaw := a.modal.input
+			probeImg := strings.TrimSpace(a.modal.irProbeImage)
+			if mode == 2 && a.client != nil && a.client.ReadOnly() {
+				a.modal.inputErr = k8s.ErrReadOnly.Error()
+				return a, nil
+			}
+			if mode == 2 && probeImg == "" {
+				a.modal.inputErr = "Trusted probe image cannot be empty (e.g. busybox:1.36)"
+				return a, nil
+			}
+			a.modal.close()
+			a.ir.activeTab = irTabLiveHunt
+			a.setToast("Starting concurrent Live Runtime Hunt...", false)
+			return a, a.runIRHuntCmd(mode, iocRaw, probeImg)
+		case tea.KeyRunes, tea.KeySpace:
+			if a.modal.irHuntMode == 2 && a.modal.irHuntFocus == 1 {
+				if msg.Type == tea.KeyRunes {
+					a.modal.irProbeImage += msg.String()
+				}
+			} else {
+				a.modal.input += msg.String()
+			}
+		}
+		return a, nil
+
+	case modalIRClusters:
+		switch k {
+		case "esc":
+			a.modal.close()
+		case "up", "k":
+			if len(a.modal.options) > 0 {
+				a.modal.cursor = (a.modal.cursor - 1 + len(a.modal.options)) % len(a.modal.options)
+			}
+		case "down", "j":
+			if len(a.modal.options) > 0 {
+				a.modal.cursor = (a.modal.cursor + 1) % len(a.modal.options)
+			}
+		case " ":
+			if a.modal.cursor >= 0 && a.modal.cursor < len(a.modal.options) {
+				opt := a.modal.options[a.modal.cursor]
+				a.modal.irSelectedCtxs[opt] = !a.modal.irSelectedCtxs[opt]
+			}
+		case "a", "A":
+			allOn := true
+			for _, o := range a.modal.options {
+				if !a.modal.irSelectedCtxs[o] {
+					allOn = false
+					break
+				}
+			}
+			for _, o := range a.modal.options {
+				a.modal.irSelectedCtxs[o] = !allOn
+			}
+		case "enter":
+			var chosen []string
+			for _, o := range a.modal.options {
+				if a.modal.irSelectedCtxs[o] {
+					chosen = append(chosen, o)
+				}
+			}
+			sort.Strings(chosen)
+			a.ir.selectedCtxs = chosen
+			a.modal.close()
+			if len(chosen) > 0 {
+				a.setToast(fmt.Sprintf("IR cluster scope -> %d cluster(s)", len(chosen)), false)
+			} else {
+				a.setToast("IR cluster scope -> current context", false)
+			}
+			return a, a.fetchIRScanCmd()
+		}
+		return a, nil
 	}
 	return a, nil
 }
@@ -1681,6 +2278,36 @@ func (a *App) executeConfirmedAction(act confirmAction) tea.Cmd {
 				return actionResultMsg{err: err}
 			}
 			return actionResultMsg{msg: fmt.Sprintf("Uncordoned node %s", act.name)}
+		case "quarantine":
+			targetClient, cerr := a.resolveClusterClient(act.cluster)
+			if cerr != nil {
+				return actionResultMsg{err: cerr}
+			}
+			res, err := targetClient.QuarantinePod(ctx, act.namespace, act.name)
+			if err != nil {
+				return actionResultMsg{err: err}
+			}
+			msg := fmt.Sprintf("Quarantined %s/%s (NetworkPolicy/%s)", res.Namespace, res.PodName, res.PolicyName)
+			if act.cluster != "" {
+				msg = "[" + act.cluster + "] " + msg
+			}
+			if res.CNIWarning != "" {
+				msg += " | WARN: " + res.CNIWarning
+			}
+			return actionResultMsg{msg: msg}
+		case "unquarantine":
+			targetClient, cerr := a.resolveClusterClient(act.cluster)
+			if cerr != nil {
+				return actionResultMsg{err: cerr}
+			}
+			if err := targetClient.UnquarantinePod(ctx, act.namespace, act.name); err != nil {
+				return actionResultMsg{err: err}
+			}
+			msg := fmt.Sprintf("Unquarantined %s/%s", act.namespace, act.name)
+			if act.cluster != "" {
+				msg = "[" + act.cluster + "] " + msg
+			}
+			return actionResultMsg{msg: msg}
 		default:
 			return actionResultMsg{err: fmt.Errorf("unknown action: %s", act.actionType)}
 		}
@@ -1720,11 +2347,9 @@ func (a *App) launchExecCmd(ns, podName, container string) tea.Cmd {
 }
 
 func (a *App) launchEditorCmd(kind k8s.ResourceKind, ns, name, yamlContent string) tea.Cmd {
-	editor := os.Getenv("EDITOR")
-	if editor == "" {
-		editor = "vi"
-	}
-	tmp, err := os.CreateTemp("", fmt.Sprintf("k666s-%s-%s-*.yaml", kind, name))
+	editorParts := parseEditorCommand(os.Getenv("EDITOR"))
+	safeName := sanitizeTempToken(name)
+	tmp, err := os.CreateTemp("", fmt.Sprintf("k666s-%s-%s-*.yaml", sanitizeTempToken(string(kind)), safeName))
 	if err != nil {
 		a.setToast("Failed to create temp file: "+err.Error(), true)
 		return nil
@@ -1735,7 +2360,8 @@ func (a *App) launchEditorCmd(kind k8s.ResourceKind, ns, name, yamlContent strin
 	_, _ = tmp.WriteString(yamlContent)
 	_ = tmp.Close()
 
-	c := exec.Command(editor, tmp.Name())
+	args := append(editorParts[1:], tmp.Name())
+	c := exec.Command(editorParts[0], args...)
 	return tea.ExecProcess(c, func(err error) tea.Msg {
 		return editorFinishedMsg{
 			kind:      kind,
@@ -1746,6 +2372,29 @@ func (a *App) launchEditorCmd(kind k8s.ResourceKind, ns, name, yamlContent strin
 			err:       err,
 		}
 	})
+}
+
+func parseEditorCommand(raw string) []string {
+	parts := strings.Fields(strings.TrimSpace(raw))
+	if len(parts) == 0 {
+		return []string{"vi"}
+	}
+	return parts
+}
+
+func sanitizeTempToken(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "obj"
+	}
+	return b.String()
 }
 
 func (a *App) isReadOnlyBlocked() bool {
@@ -1792,6 +2441,8 @@ func (a *App) View() string {
 			mainPanel = renderOverview(mainW, bodyH, a.focus == focusMain, a.snapshot, a.report, a.overviewScr)
 		case k8s.KindHealth:
 			mainPanel = a.health.render(mainW, topH, a.focus == focusMain)
+		case k8s.KindIR:
+			mainPanel = a.ir.render(mainW, topH, a.focus == focusMain, ctxName)
 		default:
 			mainPanel = a.table.render(mainW, topH, a.focus == focusMain, a.activeKind, a.namespace)
 		}
@@ -1804,7 +2455,7 @@ func (a *App) View() string {
 			if a.report != nil {
 				issues = len(a.report.Findings)
 			}
-			sidePanel := a.sidebar.render(sideW, bodyH, a.focus == focusSidebar, a.activeKind, issues)
+			sidePanel := a.sidebar.render(sideW, bodyH, a.focus == focusSidebar, a.activeKind, issues, a.ir.alertBadgeCount())
 			body = lipgloss.JoinHorizontal(lipgloss.Top, sidePanel, mainPanel)
 		} else {
 			body = mainPanel

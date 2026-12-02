@@ -8,6 +8,9 @@ bin/
 # Logs & exports
 *.log
 k666s-logs-*.txt
+k666s-ir-report-*.md
+k666s-ir-report-*.json
+ir-evidence/
 
 # Local kubeconfigs
 *kubeconfig*

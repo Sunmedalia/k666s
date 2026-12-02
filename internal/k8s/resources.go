@@ -14,6 +14,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 )
@@ -27,6 +28,8 @@ func NormalizeNamespace(ns string) string {
 }
 
 // FetchSnapshot concurrently fetches key cluster objects for Overview and Diagnostics.
+// Individual 403 Forbidden errors are downgraded to snap.Warnings so namespace-scoped users
+// can still inspect resources they are authorized to read.
 func (c *Client) FetchSnapshot(ctx context.Context, namespace string) (*ClusterSnapshot, error) {
 	cs := c.Clientset()
 	mc := c.MetricsClient()
@@ -41,19 +44,38 @@ func (c *Client) FetchSnapshot(ctx context.Context, namespace string) (*ClusterS
 	}
 
 	var (
-		wg      sync.WaitGroup
-		mu      sync.Mutex
-		firstEr error
+		wg             sync.WaitGroup
+		mu             sync.Mutex
+		fatalErr       error
+		firstForbidErr error
+		coreSucceeded  int
 	)
-	setErr := func(err error) {
+	recordCoreErr := func(resource string, err error) {
 		if err == nil {
 			return
 		}
 		mu.Lock()
-		if firstEr == nil {
-			firstEr = err
+		defer mu.Unlock()
+		if apierrors.IsForbidden(err) {
+			snap.Warnings = append(snap.Warnings, fmt.Sprintf("%s: skipped (RBAC forbidden)", resource))
+			if firstForbidErr == nil {
+				firstForbidErr = err
+			}
+			return
 		}
-		mu.Unlock()
+		if fatalErr == nil {
+			fatalErr = err
+		}
+	}
+	recordOptionalErr := func(resource string, err error) {
+		if err == nil {
+			return
+		}
+		if apierrors.IsForbidden(err) {
+			mu.Lock()
+			snap.Warnings = append(snap.Warnings, fmt.Sprintf("%s: skipped (RBAC forbidden)", resource))
+			mu.Unlock()
+		}
 	}
 
 	wg.Add(13)
@@ -61,6 +83,7 @@ func (c *Client) FetchSnapshot(ctx context.Context, namespace string) (*ClusterS
 		defer wg.Done()
 		list, err := cs.CoreV1().ServiceAccounts(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
+			recordOptionalErr("serviceaccounts", err)
 			return
 		}
 		mu.Lock()
@@ -71,6 +94,7 @@ func (c *Client) FetchSnapshot(ctx context.Context, namespace string) (*ClusterS
 		defer wg.Done()
 		list, err := cs.RbacV1().Roles(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
+			recordOptionalErr("roles", err)
 			return
 		}
 		mu.Lock()
@@ -81,6 +105,7 @@ func (c *Client) FetchSnapshot(ctx context.Context, namespace string) (*ClusterS
 		defer wg.Done()
 		list, err := cs.RbacV1().ClusterRoles().List(ctx, metav1.ListOptions{})
 		if err != nil {
+			recordOptionalErr("clusterroles", err)
 			return
 		}
 		mu.Lock()
@@ -91,6 +116,7 @@ func (c *Client) FetchSnapshot(ctx context.Context, namespace string) (*ClusterS
 		defer wg.Done()
 		list, err := cs.RbacV1().RoleBindings(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
+			recordOptionalErr("rolebindings", err)
 			return
 		}
 		mu.Lock()
@@ -101,6 +127,7 @@ func (c *Client) FetchSnapshot(ctx context.Context, namespace string) (*ClusterS
 		defer wg.Done()
 		list, err := cs.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{})
 		if err != nil {
+			recordOptionalErr("clusterrolebindings", err)
 			return
 		}
 		mu.Lock()
@@ -111,94 +138,102 @@ func (c *Client) FetchSnapshot(ctx context.Context, namespace string) (*ClusterS
 		defer wg.Done()
 		list, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 		if err != nil {
-			setErr(err)
+			recordCoreErr("nodes", err)
 			return
 		}
 		mu.Lock()
 		snap.Nodes = list.Items
+		coreSucceeded++
 		mu.Unlock()
 	}()
 	go func() {
 		defer wg.Done()
 		list, err := cs.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			setErr(err)
+			recordCoreErr("pods", err)
 			return
 		}
 		mu.Lock()
 		snap.Pods = list.Items
+		coreSucceeded++
 		mu.Unlock()
 	}()
 	go func() {
 		defer wg.Done()
 		list, err := cs.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			setErr(err)
+			recordCoreErr("deployments", err)
 			return
 		}
 		mu.Lock()
 		snap.Deployments = list.Items
+		coreSucceeded++
 		mu.Unlock()
 	}()
 	go func() {
 		defer wg.Done()
 		list, err := cs.AppsV1().StatefulSets(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			setErr(err)
+			recordCoreErr("statefulsets", err)
 			return
 		}
 		mu.Lock()
 		snap.StatefulSets = list.Items
+		coreSucceeded++
 		mu.Unlock()
 	}()
 	go func() {
 		defer wg.Done()
 		list, err := cs.AppsV1().DaemonSets(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			setErr(err)
+			recordCoreErr("daemonsets", err)
 			return
 		}
 		mu.Lock()
 		snap.DaemonSets = list.Items
+		coreSucceeded++
 		mu.Unlock()
 	}()
 	go func() {
 		defer wg.Done()
 		list, err := cs.CoreV1().Services(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			setErr(err)
+			recordCoreErr("services", err)
 			return
 		}
 		mu.Lock()
 		snap.Services = list.Items
+		coreSucceeded++
 		mu.Unlock()
 	}()
 	go func() {
 		defer wg.Done()
 		list, err := cs.CoreV1().Endpoints(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			setErr(err)
+			recordCoreErr("endpoints", err)
 			return
 		}
 		mu.Lock()
 		snap.Endpoints = list.Items
+		coreSucceeded++
 		mu.Unlock()
 	}()
 	go func() {
 		defer wg.Done()
 		list, err := cs.CoreV1().Events(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			setErr(err)
+			recordCoreErr("events", err)
 			return
 		}
 		sortEventsDesc(list.Items)
 		mu.Lock()
 		snap.Events = list.Items
+		coreSucceeded++
 		mu.Unlock()
 	}()
 
-	// Optional metrics (non-fatal if metrics-server is not installed)
-	if mc != nil {
+	// Optional metrics (non-fatal if metrics-server is not installed; cached on failure)
+	if mc != nil && !c.ShouldSkipMetrics() {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
@@ -206,8 +241,12 @@ func (c *Client) FetchSnapshot(ctx context.Context, namespace string) (*ClusterS
 			defer cancel()
 			nml, err := mc.MetricsV1beta1().NodeMetricses().List(mctx, metav1.ListOptions{})
 			if err != nil {
+				if !apierrors.IsForbidden(err) {
+					c.MarkMetricsUnavailable(60 * time.Second)
+				}
 				return
 			}
+			c.MarkMetricsAvailable()
 			mu.Lock()
 			snap.HasMetrics = true
 			for _, nm := range nml.Items {
@@ -225,14 +264,18 @@ func (c *Client) FetchSnapshot(ctx context.Context, namespace string) (*ClusterS
 			defer cancel()
 			pml, err := mc.MetricsV1beta1().PodMetricses(ns).List(mctx, metav1.ListOptions{})
 			if err != nil {
+				if !apierrors.IsForbidden(err) {
+					c.MarkMetricsUnavailable(60 * time.Second)
+				}
 				return
 			}
+			c.MarkMetricsAvailable()
 			mu.Lock()
 			for _, pm := range pml.Items {
 				var cpuM, memB int64
-				for _, c := range pm.Containers {
-					cpuM += c.Usage.Cpu().MilliValue()
-					memB += c.Usage.Memory().Value()
+				for _, cont := range pm.Containers {
+					cpuM += cont.Usage.Cpu().MilliValue()
+					memB += cont.Usage.Memory().Value()
 				}
 				snap.PodMetrics[pm.Namespace+"/"+pm.Name] = PodMetric{
 					CPUMilli:  cpuM,
@@ -245,8 +288,12 @@ func (c *Client) FetchSnapshot(ctx context.Context, namespace string) (*ClusterS
 	}
 
 	wg.Wait()
-	if firstEr != nil {
-		return nil, firstEr
+	sort.Strings(snap.Warnings)
+	if fatalErr != nil {
+		return nil, fatalErr
+	}
+	if coreSucceeded == 0 && firstForbidErr != nil {
+		return nil, firstForbidErr
 	}
 
 	// Populate node capacities onto NodeMetrics
@@ -257,6 +304,51 @@ func (c *Client) FetchSnapshot(ctx context.Context, namespace string) (*ClusterS
 		snap.NodeMetrics[n.Name] = nm
 	}
 	return snap, nil
+}
+
+// BuildListFromSnapshot derives a ResourceList directly from an already-fetched ClusterSnapshot
+// for resource kinds included in the snapshot, avoiding duplicate API List calls on refresh ticks.
+func BuildListFromSnapshot(snap *ClusterSnapshot, kind ResourceKind, namespace string) (*ResourceList, bool) {
+	if snap == nil {
+		return nil, false
+	}
+	ns := NormalizeNamespace(namespace)
+	allNS := ns == metav1.NamespaceAll
+	// Ensure snapshot namespace scope matches requested scope
+	if NormalizeNamespace(snap.Namespace) != ns && kind.IsNamespaced() {
+		return nil, false
+	}
+
+	switch kind {
+	case KindPods:
+		return buildPodList(snap.Pods, snap.PodMetrics, allNS), true
+	case KindDeployments:
+		return buildDeploymentList(snap.Deployments, allNS), true
+	case KindStatefulSets:
+		return buildStatefulSetList(snap.StatefulSets, allNS), true
+	case KindDaemonSets:
+		return buildDaemonSetList(snap.DaemonSets, allNS), true
+	case KindServices:
+		return buildServiceList(snap.Services, snap.Endpoints, allNS), true
+	case KindEndpoints:
+		return buildEndpointsList(snap.Endpoints, allNS), true
+	case KindNodes:
+		return buildNodeList(snap.Nodes, snap.NodeMetrics), true
+	case KindEvents:
+		return buildEventList(snap.Events, allNS), true
+	case KindServiceAccounts:
+		return buildServiceAccountList(snap.ServiceAccounts, snap.RoleBindings, snap.ClusterRoleBindings, allNS), true
+	case KindRoles:
+		return buildRoleList(snap.Roles, allNS), true
+	case KindClusterRoles:
+		return buildClusterRoleList(snap.ClusterRoles), true
+	case KindRoleBindings:
+		return buildRoleBindingList(snap.RoleBindings, allNS), true
+	case KindClusterRoleBindings:
+		return buildClusterRoleBindingList(snap.ClusterRoleBindings), true
+	default:
+		return nil, false
+	}
 }
 
 // ListResource lists normalized rows for any supported Kubernetes resource kind.
@@ -408,10 +500,11 @@ func (c *Client) listPods(ctx context.Context, ns string, allNS bool) (*Resource
 		return nil, err
 	}
 	podMetrics := map[string]PodMetric{}
-	if mc := c.MetricsClient(); mc != nil {
+	if mc := c.MetricsClient(); mc != nil && !c.ShouldSkipMetrics() {
 		mctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		defer cancel()
 		if pml, merr := mc.MetricsV1beta1().PodMetricses(ns).List(mctx, metav1.ListOptions{}); merr == nil {
+			c.MarkMetricsAvailable()
 			for _, pm := range pml.Items {
 				var cpuM, memB int64
 				for _, cont := range pm.Containers {
@@ -420,9 +513,14 @@ func (c *Client) listPods(ctx context.Context, ns string, allNS bool) (*Resource
 				}
 				podMetrics[pm.Namespace+"/"+pm.Name] = PodMetric{CPUMilli: cpuM, MemBytes: memB, Available: true}
 			}
+		} else if !apierrors.IsForbidden(merr) {
+			c.MarkMetricsUnavailable(60 * time.Second)
 		}
 	}
+	return buildPodList(list.Items, podMetrics, allNS), nil
+}
 
+func buildPodList(pods []corev1.Pod, podMetrics map[string]PodMetric, allNS bool) *ResourceList {
 	cols := []TableColumn{}
 	if allNS {
 		cols = append(cols, TableColumn{Title: "NAMESPACE", Weight: 14, Min: 10})
@@ -440,8 +538,8 @@ func (c *Client) listPods(ctx context.Context, ns string, allNS bool) (*Resource
 		cols = append(cols, TableColumn{Title: "CPU/MEM", Weight: 14, Min: 12})
 	}
 
-	items := make([]ResourceItem, 0, len(list.Items))
-	for _, p := range list.Items {
+	items := make([]ResourceItem, 0, len(pods))
+	for _, p := range pods {
 		readyCnt, totalCnt, restarts, status, health := PodStatusSummary(&p)
 		cells := []string{}
 		if allNS {
@@ -475,7 +573,7 @@ func (c *Client) listPods(ctx context.Context, ns string, allNS bool) (*Resource
 		})
 	}
 	sortResourceItems(items)
-	return &ResourceList{Kind: KindPods, Columns: cols, Items: items}, nil
+	return &ResourceList{Kind: KindPods, Columns: cols, Items: items}
 }
 
 func (c *Client) listNodes(ctx context.Context) (*ResourceList, error) {
@@ -484,10 +582,11 @@ func (c *Client) listNodes(ctx context.Context) (*ResourceList, error) {
 		return nil, err
 	}
 	nodeMetrics := map[string]NodeMetric{}
-	if mc := c.MetricsClient(); mc != nil {
+	if mc := c.MetricsClient(); mc != nil && !c.ShouldSkipMetrics() {
 		mctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		defer cancel()
 		if nml, merr := mc.MetricsV1beta1().NodeMetricses().List(mctx, metav1.ListOptions{}); merr == nil {
+			c.MarkMetricsAvailable()
 			for _, nm := range nml.Items {
 				nodeMetrics[nm.Name] = NodeMetric{
 					CPUMilli:  nm.Usage.Cpu().MilliValue(),
@@ -495,9 +594,14 @@ func (c *Client) listNodes(ctx context.Context) (*ResourceList, error) {
 					Available: true,
 				}
 			}
+		} else if !apierrors.IsForbidden(merr) {
+			c.MarkMetricsUnavailable(60 * time.Second)
 		}
 	}
+	return buildNodeList(list.Items, nodeMetrics), nil
+}
 
+func buildNodeList(nodes []corev1.Node, nodeMetrics map[string]NodeMetric) *ResourceList {
 	cols := []TableColumn{
 		{Title: "NAME", Weight: 18, Min: 12},
 		{Title: "STATUS", Weight: 16, Min: 10},
@@ -508,8 +612,8 @@ func (c *Client) listNodes(ctx context.Context) (*ResourceList, error) {
 		{Title: "CREATED", Weight: 19, Min: 19},
 	}
 
-	items := make([]ResourceItem, 0, len(list.Items))
-	for _, n := range list.Items {
+	items := make([]ResourceItem, 0, len(nodes))
+	for _, n := range nodes {
 		status, health := NodeStatusSummary(&n)
 		roles := NodeRoles(&n)
 		ip := NodeInternalIP(&n)
@@ -530,7 +634,7 @@ func (c *Client) listNodes(ctx context.Context) (*ResourceList, error) {
 		})
 	}
 	sortResourceItems(items)
-	return &ResourceList{Kind: KindNodes, Columns: cols, Items: items}, nil
+	return &ResourceList{Kind: KindNodes, Columns: cols, Items: items}
 }
 
 func buildDeploymentList(deps []appsv1.Deployment, allNS bool) *ResourceList {

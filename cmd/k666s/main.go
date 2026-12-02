@@ -66,7 +66,9 @@ func main() {
 		},
 	}
 
-	rootCmd.AddCommand(doctorCmd, versionCmd)
+	irCmd := newIRCommand(&kubeconfig, &ctxName, &namespace, &readOnly)
+
+	rootCmd.AddCommand(doctorCmd, irCmd, versionCmd)
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -105,6 +107,9 @@ func runDoctor(kubeconfig, ctxName, namespace string) error {
 	fmt.Printf("  Nodes: %d/%d Ready  |  Pods: %d  |  Deployments: %d  |  Services: %d\n",
 		readyNodes, len(snap.Nodes), len(snap.Pods), len(snap.Deployments), len(snap.Services))
 	fmt.Println(mutedStyle.Render(strings.Repeat("─", 76)))
+	for _, w := range snap.Warnings {
+		fmt.Println(warnStyle.Render("  WARN: " + w))
+	}
 
 	if len(rep.Findings) == 0 {
 		fmt.Println(okStyle.Render("OK: " + rep.Summary()))

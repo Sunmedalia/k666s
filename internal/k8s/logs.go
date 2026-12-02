@@ -165,9 +165,8 @@ func (c *Client) StreamLogs(ctx context.Context, opts LogOptions, out chan<- Log
 
 			reader := bufio.NewReaderSize(stream, 64*1024)
 			for {
-				line, rerr := reader.ReadString('\n')
+				line, rerr := readBoundedLine(reader, maxLogLineBytes)
 				if len(line) > 0 {
-					line = strings.TrimRight(line, "\r\n")
 					ts, body := splitLogTimestamp(line, opts.Timestamps)
 					if !emitLine(ctx, out, LogLine{Source: t.label, Timestamp: ts, Text: body}) {
 						return
@@ -221,6 +220,42 @@ func (c *Client) workloadSelector(ctx context.Context, kind ResourceKind, namesp
 		return "", err
 	}
 	return s.String(), nil
+}
+
+const maxLogLineBytes = 64 * 1024
+
+// readBoundedLine reads one newline-delimited line without allocating unbounded memory
+// when a container writes huge single-line payloads without newlines.
+func readBoundedLine(r *bufio.Reader, limit int) (string, error) {
+	if limit <= 0 {
+		limit = maxLogLineBytes
+	}
+	var b strings.Builder
+	truncated := false
+	for {
+		frag, err := r.ReadSlice('\n')
+		if !truncated && len(frag) > 0 {
+			rem := limit - b.Len()
+			if rem > 0 {
+				if len(frag) > rem {
+					b.Write(frag[:rem])
+					truncated = true
+				} else {
+					b.Write(frag)
+				}
+			} else {
+				truncated = true
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		line := strings.TrimRight(b.String(), "\r\n")
+		if truncated {
+			line += " ... [truncated]"
+		}
+		return line, err
+	}
 }
 
 func emitLine(ctx context.Context, out chan<- LogLine, line LogLine) bool {

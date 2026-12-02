@@ -1,0 +1,500 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/charmbracelet/lipgloss"
+	"github.com/spf13/cobra"
+	"k666s/internal/ir"
+	"k666s/internal/k8s"
+)
+
+func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra.Command {
+	var (
+		contexts    []string
+		allContexts bool
+	)
+
+	irCmd := &cobra.Command{
+		Use:   "ir",
+		Short: "Incident Response & Intrusion Investigation (multi-Pod, multi-Node, multi-Context)",
+		Long:  "Control-plane MITRE ATT&CK scanning, forensic timeline correlation, concurrent multi-Pod/multi-Node runtime triage, IOC hunting, evidence preservation (SHA256SUMS), and safe containment.",
+	}
+	irCmd.PersistentFlags().StringSliceVar(&contexts, "contexts", nil, "Comma-separated kubeconfig contexts to include")
+	irCmd.PersistentFlags().BoolVar(&allContexts, "all-contexts", false, "Scan or hunt across all contexts in kubeconfig")
+
+	buildMC := func(ro bool) (*k8s.MultiClient, error) {
+		ctxs := contexts
+		if len(ctxs) == 0 && !allContexts && *ctxName != "" {
+			ctxs = []string{*ctxName}
+		}
+		return k8s.NewMultiClient(*kubeconfig, ctxs, allContexts, ro)
+	}
+
+	// 1. k666s ir scan
+	var (
+		scanSince  time.Duration
+		scanFormat string
+		scanOut    string
+	)
+	scanCmd := &cobra.Command{
+		Use:   "scan",
+		Short: "Run read-only control-plane MITRE ATT&CK intrusion & drift scan",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			mc, err := buildMC(true)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			rep := ir.ScanMultiCluster(ctx, mc, *namespace, scanSince)
+			return outputIRReport(rep, scanFormat, scanOut)
+		},
+	}
+	scanCmd.Flags().DurationVar(&scanSince, "since", 24*time.Hour, "Timeline lookback window (0 = all)")
+	scanCmd.Flags().StringVar(&scanFormat, "format", "table", "Output format: table, json, md")
+	scanCmd.Flags().StringVarP(&scanOut, "output", "o", "", "Write JSON/Markdown report to file path")
+
+	// 2. k666s ir hunt
+	var (
+		huntSelector       string
+		huntPods           []string
+		huntSuspiciousOnly bool
+		huntNodes          []string
+		huntDeepNode       bool
+		huntProbeImage     string
+		huntProbeNS        string
+		huntIOCIPs         []string
+		huntIOCKeywords    []string
+		huntIOCPorts       []int
+		huntIOCPaths       []string
+		huntConcurrency    int
+		huntTimeout        time.Duration
+		huntFormat         string
+		huntOut            string
+	)
+	huntCmd := &cobra.Command{
+		Use:   "hunt",
+		Short: "Run concurrent Multi-Pod runtime triage and/or Multi-Node deep host probe with IOC matching",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if huntDeepNode && *readOnly {
+				return k8s.ErrReadOnly
+			}
+			mc, err := buildMC(*readOnly && !huntDeepNode)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			defer cancel()
+
+			ioc := &ir.IOCQuery{
+				IPs:      huntIOCIPs,
+				Keywords: huntIOCKeywords,
+				Ports:    huntIOCPorts,
+				Paths:    huntIOCPaths,
+			}
+
+			rep := &ir.MultiIRReport{
+				GeneratedAt: time.Now(),
+				Namespace:   *namespace,
+			}
+			for _, cname := range mc.Clusters() {
+				rep.Clusters = append(rep.Clusters, ir.ClusterStatus{Cluster: cname})
+			}
+
+			var allResults []ir.RuntimeTargetResult
+			if huntDeepNode {
+				nodeConc := 4
+				if cmd.Flags().Changed("concurrency") && huntConcurrency > 0 {
+					nodeConc = huntConcurrency
+				}
+				nodeTimeout := 35 * time.Second
+				if cmd.Flags().Changed("timeout") && huntTimeout > 0 {
+					nodeTimeout = huntTimeout
+				}
+				nodeRes := ir.HuntNodesDeep(ctx, mc, ir.NodeHuntOptions{
+					NodeNames:      huntNodes,
+					ProbeNamespace: huntProbeNS,
+					ProbeImage:     huntProbeImage,
+					IOC:            ioc,
+					Concurrency:    nodeConc,
+					PerNodeTimeout: nodeTimeout,
+				})
+				allResults = append(allResults, nodeRes...)
+			} else {
+				var suspSet map[string]bool
+				if huntSuspiciousOnly {
+					scanRep := ir.ScanMultiCluster(ctx, mc, *namespace, 24*time.Hour)
+					suspSet = ir.SuspiciousPodSet(scanRep)
+				}
+				podRes := ir.HuntPods(ctx, mc, ir.PodHuntOptions{
+					Namespace:      *namespace,
+					LabelSelector:  huntSelector,
+					PodNames:       huntPods,
+					SuspiciousOnly: huntSuspiciousOnly,
+					SuspiciousSet:  suspSet,
+					IOC:            ioc,
+					Concurrency:    huntConcurrency,
+					PerPodTimeout:  huntTimeout,
+				})
+				allResults = append(allResults, podRes...)
+			}
+
+			ir.AttachRuntimeResults(rep, allResults)
+			if huntOut != "" || huntFormat == "json" || huntFormat == "md" {
+				return outputIRReport(rep, huntFormat, huntOut)
+			}
+			printRuntimeHuntTable(allResults)
+			return nil
+		},
+	}
+	huntCmd.Flags().StringVarP(&huntSelector, "selector", "l", "", "Pod label selector (e.g. app=nginx)")
+	huntCmd.Flags().StringSliceVar(&huntPods, "pods", nil, "Explicit Pod names (namespace/name or name)")
+	huntCmd.Flags().BoolVar(&huntSuspiciousOnly, "suspicious-only", false, "Only hunt Pods flagged by control-plane IR scan")
+	huntCmd.Flags().StringSliceVar(&huntNodes, "nodes", nil, "Target Node names for --deep-node probe (default: all nodes)")
+	huntCmd.Flags().BoolVar(&huntDeepNode, "deep-node", false, "Opt-in: launch ephemeral privileged read-only /host probe pods on Nodes (auto-deleted)")
+	huntCmd.Flags().StringVar(&huntProbeImage, "probe-image", "busybox:1.36", "Container image for --deep-node probe (use a node-cached image in air-gapped clusters)")
+	huntCmd.Flags().StringVar(&huntProbeNS, "probe-namespace", "kube-system", "Namespace for ephemeral --deep-node probe pods")
+	huntCmd.Flags().StringSliceVar(&huntIOCIPs, "ioc-ip", nil, "IOC IP addresses or CIDRs to match in active sockets")
+	huntCmd.Flags().StringSliceVar(&huntIOCKeywords, "ioc-keyword", nil, "IOC regex/keywords to match in processes and staged files")
+	huntCmd.Flags().IntSliceVar(&huntIOCPorts, "ioc-port", nil, "IOC TCP ports to match")
+	huntCmd.Flags().StringSliceVar(&huntIOCPaths, "ioc-path", nil, "IOC file paths to check inside containers/nodes")
+	huntCmd.Flags().IntVar(&huntConcurrency, "concurrency", 12, "Max concurrent Pod exec workers")
+	huntCmd.Flags().DurationVar(&huntTimeout, "timeout", 6*time.Second, "Per-Pod exec timeout")
+	huntCmd.Flags().StringVar(&huntFormat, "format", "table", "Output format: table, json, md")
+	huntCmd.Flags().StringVarP(&huntOut, "output", "o", "", "Write JSON/Markdown report to file path")
+
+	// 3. k666s ir timeline
+	var (
+		tlSince time.Duration
+		tlLimit int
+	)
+	timelineCmd := &cobra.Command{
+		Use:   "timeline",
+		Short: "Show unified forensic timeline of workload, RBAC, webhook, and warning events",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			mc, err := buildMC(true)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			defer cancel()
+
+			rep := ir.ScanMultiCluster(ctx, mc, *namespace, tlSince)
+			titleStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#89b4fa")).Bold(true)
+			mutedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#6c7086"))
+			fmt.Println(titleStyle.Render(fmt.Sprintf("k666s Forensic Timeline (window=%s, events=%d)", tlSince, len(rep.Timeline))))
+			fmt.Println(mutedStyle.Render(strings.Repeat("─", 96)))
+			if len(rep.Timeline) == 0 {
+				fmt.Println("No timeline events found in window.")
+				return nil
+			}
+			maxRows := len(rep.Timeline)
+			if tlLimit > 0 && tlLimit < maxRows {
+				maxRows = tlLimit
+			}
+			for _, ev := range rep.Timeline[:maxRows] {
+				fmt.Printf("%s  %-14s  %-12s  %-14s  %-28s  %s\n",
+					ev.Time.Local().Format("2006-01-02 15:04:05"),
+					ev.Cluster, ev.Source, ev.Action, ev.TargetID(), ev.Detail)
+			}
+			return nil
+		},
+	}
+	timelineCmd.Flags().DurationVar(&tlSince, "since", 24*time.Hour, "Lookback window (0 = all)")
+	timelineCmd.Flags().IntVar(&tlLimit, "limit", 50, "Max timeline rows to print")
+
+	// 4. k666s ir collect <namespace/pod>
+	var collectOutDir string
+	collectCmd := &cobra.Command{
+		Use:   "collect <namespace/pod>",
+		Short: "Preserve Pod YAML, logs, events, effective RBAC, live /proc snapshot, and SHA256SUMS",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ns, pod, err := splitNSTarget(args[0], *namespace)
+			if err != nil {
+				return err
+			}
+			client, err := k8s.NewClient(*kubeconfig, *ctxName, true)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			man, err := ir.CollectPodEvidence(ctx, client, ns, pod, collectOutDir)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("OK: Collected %d evidence artifact(s) with SHA256SUMS -> %s\n", len(man.Files), man.BundleDir)
+			for f, h := range man.Files {
+				fmt.Printf("  %s  %s\n", h[:16]+"...", f)
+			}
+			for _, w := range man.Warnings {
+				fmt.Printf("  WARN: %s\n", w)
+			}
+			return nil
+		},
+	}
+	collectCmd.Flags().StringVarP(&collectOutDir, "output", "o", "ir-evidence", "Base directory for evidence bundles")
+
+	// 5. k666s ir quarantine <namespace/pod>
+	quarantineCmd := &cobra.Command{
+		Use:   "quarantine <namespace/pod>",
+		Short: "Isolate a Pod with a deny-all NetworkPolicy without deleting volatile evidence",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ns, pod, err := splitNSTarget(args[0], *namespace)
+			if err != nil {
+				return err
+			}
+			client, err := k8s.NewClient(*kubeconfig, *ctxName, *readOnly)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			res, err := client.QuarantinePod(ctx, ns, pod)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("OK: Quarantined %s/%s with deny-all NetworkPolicy/%s\n", res.Namespace, res.PodName, res.PolicyName)
+			if res.CNIWarning != "" {
+				fmt.Printf("WARN: %s\n", res.CNIWarning)
+			}
+			return nil
+		},
+	}
+
+	// 6. k666s ir unquarantine <namespace/pod>
+	unquarantineCmd := &cobra.Command{
+		Use:   "unquarantine <namespace/pod>",
+		Short: "Remove quarantine label and deny-all NetworkPolicy from a Pod",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ns, pod, err := splitNSTarget(args[0], *namespace)
+			if err != nil {
+				return err
+			}
+			client, err := k8s.NewClient(*kubeconfig, *ctxName, *readOnly)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			if err := client.UnquarantinePod(ctx, ns, pod); err != nil {
+				return err
+			}
+			fmt.Printf("OK: Unquarantined %s/%s\n", ns, pod)
+			return nil
+		},
+	}
+
+	// 7. k666s ir suspend <namespace/cronjob>
+	suspendCmd := &cobra.Command{
+		Use:   "suspend <namespace/cronjob>",
+		Short: "Suspend a suspicious CronJob (spec.suspend=true) while preserving its manifest",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ns, name, err := splitNSTarget(args[0], *namespace)
+			if err != nil {
+				return err
+			}
+			client, err := k8s.NewClient(*kubeconfig, *ctxName, *readOnly)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if err := client.SuspendCronJob(ctx, ns, name, true); err != nil {
+				return err
+			}
+			fmt.Printf("OK: Suspended CronJob %s/%s\n", ns, name)
+			return nil
+		},
+	}
+
+	// 8. k666s ir cleanup
+	cleanupCmd := &cobra.Command{
+		Use:   "cleanup",
+		Short: "Delete any lingering ephemeral IR node probe pods (k666s.io/ir-probe=true)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			mc, err := buildMC(*readOnly)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			var total atomic.Int64
+			errs := mc.ForEachCluster(ctx, 4, 15*time.Second, func(cctx context.Context, cluster string, cl *k8s.Client) error {
+				n, cerr := cl.CleanupProbePods(cctx, "all")
+				if cerr != nil {
+					return cerr
+				}
+				total.Add(int64(n))
+				fmt.Printf("  [%s] cleaned up %d probe pod(s)\n", cluster, n)
+				return nil
+			})
+			for _, e := range errs {
+				fmt.Printf("  [%s] ERROR: %v\n", e.Cluster, e.Err)
+			}
+			fmt.Printf("OK: Total probe pods removed: %d\n", total.Load())
+			return nil
+		},
+	}
+
+	irCmd.AddCommand(scanCmd, huntCmd, timelineCmd, collectCmd, quarantineCmd, unquarantineCmd, suspendCmd, cleanupCmd)
+	return irCmd
+}
+
+func splitNSTarget(raw, defaultNS string) (string, string, error) {
+	if parts := strings.SplitN(strings.TrimSpace(raw), "/", 2); len(parts) == 2 {
+		if parts[0] == "" || parts[1] == "" {
+			return "", "", fmt.Errorf("invalid target %q (expected namespace/name)", raw)
+		}
+		return parts[0], parts[1], nil
+	}
+	ns := defaultNS
+	if ns == "" || ns == "all" {
+		return "", "", fmt.Errorf("specify target as <namespace>/<name> or pass -n <namespace>")
+	}
+	return ns, strings.TrimSpace(raw), nil
+}
+
+func outputIRReport(rep *ir.MultiIRReport, format, outPath string) error {
+	fmtLower := strings.ToLower(strings.TrimSpace(format))
+	if outPath != "" {
+		if fmtLower == "table" || fmtLower == "" {
+			fmtLower = "md"
+		}
+		saved, err := ir.ExportReport(rep, fmtLower, outPath)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("OK: Exported IR report (%s) -> %s\n", fmtLower, saved)
+		return nil
+	}
+
+	switch fmtLower {
+	case "json":
+		b, err := json.MarshalIndent(rep, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(b))
+		return nil
+	case "md", "markdown":
+		fmt.Print(ir.RenderMarkdownReport(rep))
+		return nil
+	default:
+		printIRScanTable(rep)
+		return nil
+	}
+}
+
+func printIRScanTable(rep *ir.MultiIRReport) {
+	titleStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#89b4fa")).Bold(true)
+	okStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#a6e3a1")).Bold(true)
+	warnStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#f9e2af")).Bold(true)
+	errStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#f38ba8")).Bold(true)
+	mutedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#6c7086"))
+
+	fmt.Println(titleStyle.Render("k666s Incident Response & Intrusion Scan"))
+	for _, c := range rep.Clusters {
+		if c.Error != "" {
+			fmt.Printf("  Cluster: %-18s  %s\n", c.Cluster, errStyle.Render("ERROR: "+c.Error))
+		} else {
+			fmt.Printf("  Cluster: %-18s  Version: %-10s  Nodes: %d  Pods: %d  [CRIT:%d HIGH:%d MED:%d LOW:%d]\n",
+				c.Cluster, c.ServerVersion, c.Nodes, c.Pods, c.Critical, c.High, c.Medium, c.Low)
+		}
+	}
+	fmt.Println(mutedStyle.Render(strings.Repeat("─", 88)))
+	if len(rep.Warnings) > 0 {
+		for _, w := range rep.Warnings {
+			fmt.Println(warnStyle.Render("  WARN: " + w))
+		}
+		fmt.Println(mutedStyle.Render(strings.Repeat("─", 88)))
+	}
+
+	if len(rep.Findings) == 0 {
+		fmt.Println(okStyle.Render("OK: " + rep.Summary()))
+	} else {
+		fmt.Println(errStyle.Render("! " + rep.Summary()))
+		fmt.Println()
+		for i, f := range rep.Findings {
+			sev := warnStyle.Render("[" + f.Severity.String() + "]")
+			if f.Severity == ir.SeverityCritical {
+				sev = errStyle.Render("[" + f.Severity.String() + "]")
+			} else if f.Severity >= ir.SeverityLow {
+				sev = mutedStyle.Render("[" + f.Severity.String() + "]")
+			}
+			fmt.Printf("%d. %s [%s] %s  %s - %s\n", i+1, sev, f.Cluster, titleStyle.Render(f.MITRE), f.TargetID(), f.Title)
+			fmt.Printf("   Evidence:    %s\n", f.Evidence)
+			fmt.Printf("   Remediation: %s\n\n", okStyle.Render(f.Remediation))
+		}
+	}
+
+	if len(rep.NodeRisks) > 0 {
+		fmt.Println(titleStyle.Render("Node Risk Baseline:"))
+		for _, n := range rep.NodeRisks {
+			fmt.Printf("  %-14s  %-16s  %-15s  Pods:%-3d Priv:%-2d HostPath:%-2d Static:%d(%d)  %s\n",
+				n.Cluster, n.NodeName, n.InternalIP, n.TotalPods, n.PrivilegedPods, n.HostPathPods, n.StaticPods, n.RogueStatics, n.RiskSummary)
+		}
+	}
+}
+
+func printRuntimeHuntTable(results []ir.RuntimeTargetResult) {
+	titleStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#89b4fa")).Bold(true)
+	okStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#a6e3a1")).Bold(true)
+	warnStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#f9e2af")).Bold(true)
+	errStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#f38ba8")).Bold(true)
+	mutedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#6c7086"))
+
+	fmt.Println(titleStyle.Render(fmt.Sprintf("k666s Live Runtime Hunt (%d target(s))", len(results))))
+	fmt.Println(mutedStyle.Render(strings.Repeat("─", 96)))
+	if len(results) == 0 {
+		fmt.Println("No matching running targets found.")
+		return
+	}
+
+	totalAlerts, skipped := 0, 0
+	for _, r := range results {
+		totalAlerts += len(r.Alerts)
+		if strings.HasPrefix(r.Status, "Skipped") {
+			skipped++
+		}
+		ext := 0
+		for _, c := range r.Connections {
+			if c.External {
+				ext++
+			}
+		}
+		st := okStyle.Render(r.Status)
+		if len(r.Alerts) > 0 {
+			st = errStyle.Render(r.Status)
+		} else if strings.HasPrefix(r.Status, "Skipped") {
+			st = mutedStyle.Render(r.Status)
+		} else if r.Status == "Error" {
+			st = warnStyle.Render(r.Status)
+		}
+		fmt.Printf("  %-14s  %-5s  %-36s  %-22s  Procs:%-3d Conns:%-3d(Ext:%d)  %dms\n",
+			r.Cluster, r.TargetType, r.TargetLabel(), st, len(r.Processes), len(r.Connections), ext, r.DurationMs)
+		if r.Error != "" {
+			fmt.Printf("     Note: %s\n", mutedStyle.Render(r.Error))
+		}
+		for _, al := range r.Alerts {
+			fmt.Printf("     %s [%s] %s -> %s\n", errStyle.Render("ALERT"), al.Severity.String(), al.Title, al.Evidence)
+		}
+	}
+	fmt.Println(mutedStyle.Render(strings.Repeat("─", 96)))
+	fmt.Printf("Summary: %d target(s), %d alert(s), %d skipped (no /bin/sh)\n", len(results), totalAlerts, skipped)
+}

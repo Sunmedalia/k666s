@@ -2,7 +2,6 @@ package k8s
 
 import (
 	"context"
-	"encoding/base64"
 	"fmt"
 	"os"
 	"sort"
@@ -13,6 +12,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
 func (c *Client) listServiceAccounts(ctx context.Context, ns string, allNS bool) (*ResourceList, error) {
@@ -24,31 +25,38 @@ func (c *Client) listServiceAccounts(ctx context.Context, ns string, allNS bool)
 	// Best-effort count bindings per SA for quick visibility
 	rbs, _ := cs.RbacV1().RoleBindings(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	crbs, _ := cs.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{})
+	var rbItems []rbacv1.RoleBinding
+	if rbs != nil {
+		rbItems = rbs.Items
+	}
+	var crbItems []rbacv1.ClusterRoleBinding
+	if crbs != nil {
+		crbItems = crbs.Items
+	}
+	return buildServiceAccountList(sas.Items, rbItems, crbItems, allNS), nil
+}
 
+func buildServiceAccountList(sas []corev1.ServiceAccount, rbs []rbacv1.RoleBinding, crbs []rbacv1.ClusterRoleBinding, allNS bool) *ResourceList {
 	bindCount := map[string]int{}
 	isClusterAdmin := map[string]bool{}
-	if rbs != nil {
-		for _, rb := range rbs.Items {
-			for _, sub := range rb.Subjects {
-				if sub.Kind == rbacv1.ServiceAccountKind {
-					subNS := sub.Namespace
-					if subNS == "" {
-						subNS = rb.Namespace
-					}
-					bindCount[subNS+"/"+sub.Name]++
+	for _, rb := range rbs {
+		for _, sub := range rb.Subjects {
+			if sub.Kind == rbacv1.ServiceAccountKind {
+				subNS := sub.Namespace
+				if subNS == "" {
+					subNS = rb.Namespace
 				}
+				bindCount[subNS+"/"+sub.Name]++
 			}
 		}
 	}
-	if crbs != nil {
-		for _, crb := range crbs.Items {
-			for _, sub := range crb.Subjects {
-				if sub.Kind == rbacv1.ServiceAccountKind {
-					key := sub.Namespace + "/" + sub.Name
-					bindCount[key]++
-					if crb.RoleRef.Name == "cluster-admin" {
-						isClusterAdmin[key] = true
-					}
+	for _, crb := range crbs {
+		for _, sub := range crb.Subjects {
+			if sub.Kind == rbacv1.ServiceAccountKind {
+				key := sub.Namespace + "/" + sub.Name
+				bindCount[key]++
+				if crb.RoleRef.Name == "cluster-admin" {
+					isClusterAdmin[key] = true
 				}
 			}
 		}
@@ -62,15 +70,15 @@ func (c *Client) listServiceAccounts(ctx context.Context, ns string, allNS bool)
 		TableColumn{Title: "CREATED", Weight: 19, Min: 19},
 	)
 
-	items := make([]ResourceItem, 0, len(sas.Items))
-	for _, sa := range sas.Items {
+	items := make([]ResourceItem, 0, len(sas))
+	for _, sa := range sas {
 		key := sa.Namespace + "/" + sa.Name
 		cnt := bindCount[key]
 		priv := "Normal"
 		health := HealthOK
 		if isClusterAdmin[key] {
 			priv = "cluster-admin (!)"
-			if !isSystemNamespace(sa.Namespace) {
+			if !IsSystemNamespace(sa.Namespace) {
 				health = HealthWarn
 			}
 		} else if cnt == 0 {
@@ -96,7 +104,7 @@ func (c *Client) listServiceAccounts(ctx context.Context, ns string, allNS bool)
 		})
 	}
 	sortResourceItems(items)
-	return &ResourceList{Kind: KindServiceAccounts, Columns: cols, Items: items}, nil
+	return &ResourceList{Kind: KindServiceAccounts, Columns: cols, Items: items}
 }
 
 func buildRoleList(roles []rbacv1.Role, allNS bool) *ResourceList {
@@ -720,12 +728,12 @@ func (c *Client) ExportSAKubeconfig(res *SATokenResult) (string, error) {
 	if rc == nil {
 		return "", fmt.Errorf("cluster rest config unavailable")
 	}
-	caB64 := ""
+	var caData []byte
 	if len(rc.CAData) > 0 {
-		caB64 = base64.StdEncoding.EncodeToString(rc.CAData)
+		caData = append([]byte(nil), rc.CAData...)
 	} else if rc.CAFile != "" {
 		if b, err := os.ReadFile(rc.CAFile); err == nil {
-			caB64 = base64.StdEncoding.EncodeToString(b)
+			caData = b
 		}
 	}
 
@@ -734,34 +742,46 @@ func (c *Client) ExportSAKubeconfig(res *SATokenResult) (string, error) {
 		clusterName = "k8s"
 	}
 	ctxUser := fmt.Sprintf("sa-%s-%s", res.Namespace, res.Name)
-	var clusterBlock string
-	if caB64 != "" {
-		clusterBlock = fmt.Sprintf("    certificate-authority-data: %s\n    server: %s", caB64, rc.Host)
-	} else {
-		clusterBlock = fmt.Sprintf("    insecure-skip-tls-verify: true\n    server: %s", rc.Host)
+	ctxKey := fmt.Sprintf("%s@%s", ctxUser, clusterName)
+
+	clusterCfg := &clientcmdapi.Cluster{
+		Server:                   rc.Host,
+		CertificateAuthorityData: caData,
+	}
+	// Preserve TLS verification by default (including clusters using public system CAs);
+	// only set InsecureSkipTLSVerify when the active rest.Config explicitly opted into Insecure.
+	if len(caData) == 0 && rc.Insecure {
+		clusterCfg.InsecureSkipTLSVerify = true
 	}
 
-	content := fmt.Sprintf(`apiVersion: v1
-kind: Config
-clusters:
-- name: %s
-  cluster:
-%s
-contexts:
-- name: %s@%s
-  context:
-    cluster: %s
-    namespace: %s
-    user: %s
-current-context: %s@%s
-users:
-- name: %s
-  user:
-    token: %s
-`, clusterName, clusterBlock, ctxUser, clusterName, clusterName, res.Namespace, ctxUser, ctxUser, clusterName, ctxUser, res.Token)
+	kubeCfg := clientcmdapi.Config{
+		APIVersion: "v1",
+		Kind:       "Config",
+		Clusters: map[string]*clientcmdapi.Cluster{
+			clusterName: clusterCfg,
+		},
+		Contexts: map[string]*clientcmdapi.Context{
+			ctxKey: {
+				Cluster:   clusterName,
+				Namespace: res.Namespace,
+				AuthInfo:  ctxUser,
+			},
+		},
+		CurrentContext: ctxKey,
+		AuthInfos: map[string]*clientcmdapi.AuthInfo{
+			ctxUser: {
+				Token: res.Token,
+			},
+		},
+	}
 
-	fname := fmt.Sprintf("kubeconfig-sa-%s-%s.yaml", res.Namespace, res.Name)
-	if err := os.WriteFile(fname, []byte(content), 0600); err != nil {
+	data, err := clientcmd.Write(kubeCfg)
+	if err != nil {
+		return "", fmt.Errorf("failed to serialize kubeconfig: %w", err)
+	}
+
+	fname := fmt.Sprintf("kubeconfig-sa-%s-%s.yaml", sanitizeBindingName(res.Namespace), sanitizeBindingName(res.Name))
+	if err := os.WriteFile(fname, data, 0600); err != nil {
 		return "", err
 	}
 	return fname, nil
@@ -983,8 +1003,13 @@ func subjectsContainSA(subs []rbacv1.Subject, bindingNS, saNS, saName string) bo
 	return false
 }
 
-func isSystemNamespace(ns string) bool {
+// IsSystemNamespace reports whether ns is a well-known Kubernetes control-plane/system namespace.
+func IsSystemNamespace(ns string) bool {
 	return ns == "kube-system" || ns == "kube-public" || ns == "kube-node-lease" || ns == "kube-flannel"
+}
+
+func isSystemNamespace(ns string) bool {
+	return IsSystemNamespace(ns)
 }
 
 func sanitizeBindingName(s string) string {

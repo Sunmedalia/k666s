@@ -151,5 +151,5 @@ func detectLogStyle(text string) lipgloss.Style {
 func colorForSource(src string) lipgloss.Color {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(src))
-	return sourcePalette[int(h.Sum32())%len(sourcePalette)]
+	return sourcePalette[int(h.Sum32()%uint32(len(sourcePalette)))]
 }

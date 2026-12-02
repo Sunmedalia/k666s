@@ -90,11 +90,15 @@ func (yv *yamlView) render(width, height int, standalone bool, readOnly bool) st
 	if !standalone {
 		headerLines = 2
 	}
+	targetW := maxInt(innerW-2, 20)
 	targetH := maxInt(innerH-headerLines-1, 3)
-	if !yv.ready || yv.vp.Width != innerW-2 || yv.vp.Height != targetH {
-		yv.vp = viewport.New(maxInt(innerW-2, 20), targetH)
+	if !yv.ready {
+		yv.vp = viewport.New(targetW, targetH)
 		yv.ready = true
 		yv.refreshContent()
+	} else if yv.vp.Width != targetW || yv.vp.Height != targetH {
+		yv.vp.Width = targetW
+		yv.vp.Height = targetH
 	}
 
 	modePill := stylePillOn.Render("COMPACT YAML (no managedFields/status)")
