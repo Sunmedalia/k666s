@@ -362,6 +362,11 @@ func (e *Engine) RunDiag(ctx context.Context, ds *k8s.DiagSnapshot, opts ...Opti
 	// Cross-resource correlation & grouping on active unsuppressed findings.
 	correlated, groups := correlateFindings(activeFindings, idx)
 
+	// Compute Scorecard on full active unsuppressed findings BEFORE --min-severity display filter
+	// so hiding warnings/info does not artificially inflate the cluster health grade.
+	mergedStats := mergeStats(allStats)
+	scorecard := ComputeScorecard(correlated, suppressedFindings, mergedStats, ro.PillarWeights)
+
 	// Apply optional MinSeverity filter
 	var filtered []Finding
 	for _, f := range correlated {
@@ -389,8 +394,8 @@ func (e *Engine) RunDiag(ctx context.Context, ds *k8s.DiagSnapshot, opts ...Opti
 	rep.SuppressedFindings = suppressedFindings
 	rep.SuppressedCount = len(suppressedFindings)
 	rep.Correlations = groups
-	rep.Stats = mergeStats(allStats)
-	rep.Scorecard = ComputeScorecard(rep.Findings, rep.SuppressedFindings, rep.Stats, ro.PillarWeights)
+	rep.Stats = mergedStats
+	rep.Scorecard = scorecard
 	rep.Warnings = dedupeStrings(rep.Warnings)
 	rep.SkippedRules = dedupeStrings(rep.SkippedRules)
 	rep.DurationMs = time.Since(start).Milliseconds()

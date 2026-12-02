@@ -1,6 +1,8 @@
 package format
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -57,15 +59,25 @@ type sarifMessage struct {
 }
 
 type sarifResult struct {
-	RuleID     string          `json:"ruleId"`
-	Level      string          `json:"level"`
-	Message    sarifMessage    `json:"message"`
-	Locations  []sarifLocation `json:"locations"`
-	Properties map[string]any  `json:"properties,omitempty"`
+	RuleID              string            `json:"ruleId"`
+	Level               string            `json:"level"`
+	Message             sarifMessage      `json:"message"`
+	Locations           []sarifLocation   `json:"locations"`
+	PartialFingerprints map[string]string `json:"partialFingerprints,omitempty"`
+	Properties          map[string]any    `json:"properties,omitempty"`
 }
 
 type sarifLocation struct {
+	PhysicalLocation *sarifPhysicalLocation `json:"physicalLocation,omitempty"`
 	LogicalLocations []sarifLogicalLocation `json:"logicalLocations"`
+}
+
+type sarifPhysicalLocation struct {
+	ArtifactLocation sarifArtifactLocation `json:"artifactLocation"`
+}
+
+type sarifArtifactLocation struct {
+	URI string `json:"uri"`
 }
 
 type sarifLogicalLocation struct {
@@ -146,12 +158,18 @@ func (f *SARIFFormatter) Format(w io.Writer, rep *diag.MultiDiagReport, opts For
 		if len(item.Related) > 0 {
 			props["related"] = item.Related
 		}
+		fpHash := sha256.Sum256([]byte(item.RuleID + "|" + fqn + "|" + item.Container + "|" + item.Title))
 		results = append(results, sarifResult{
 			RuleID:  item.RuleID,
 			Level:   sarifLevel(item.Severity),
 			Message: sarifMessage{Text: msg},
 			Locations: []sarifLocation{
 				{
+					PhysicalLocation: &sarifPhysicalLocation{
+						ArtifactLocation: sarifArtifactLocation{
+							URI: "k8s/" + fqn,
+						},
+					},
 					LogicalLocations: []sarifLogicalLocation{
 						{
 							Name:               item.TargetID(),
@@ -160,6 +178,9 @@ func (f *SARIFFormatter) Format(w io.Writer, rep *diag.MultiDiagReport, opts For
 						},
 					},
 				},
+			},
+			PartialFingerprints: map[string]string{
+				"primaryLocationLineHash": hex.EncodeToString(fpHash[:16]),
 			},
 			Properties: props,
 		})

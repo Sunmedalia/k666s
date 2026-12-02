@@ -221,7 +221,17 @@ func runDoctorCommand(cmd *cobra.Command, f *doctorFlags, kubeconfig, ctxName, n
 		return err
 	}
 	if expCfg.Enabled {
-		expWarns, expErr := explain.EnrichReport(ctx, rep, expCfg)
+		// Give LLM enrichment its own timeout budget independent of cluster collection duration.
+		expBudget := expCfg.Timeout * time.Duration(min(max(expCfg.MaxFindings, 1), 6))
+		if expBudget < 30*time.Second {
+			expBudget = 30 * time.Second
+		}
+		if expBudget > 2*time.Minute {
+			expBudget = 2 * time.Minute
+		}
+		expCtx, expCancel := context.WithTimeout(context.Background(), expBudget)
+		expWarns, expErr := explain.EnrichReport(expCtx, rep, expCfg)
+		expCancel()
 		if expErr != nil {
 			rep.Warnings = append(rep.Warnings, "AI explain disabled: "+expErr.Error())
 		}
@@ -295,10 +305,14 @@ func resolveExplainConfig(cmd *cobra.Command, cfg *diag.DiagConfig, f *doctorFla
 		anon = f.anonymize
 	}
 	var ec diag.ExplainConfig
-	if cfg != nil {
+	if cfg != nil && !cfg.LoadedFromLocal {
 		ec = cfg.Explain
 	}
 	out := explain.ConfigFromDiag(ec, anon)
+	if cfg != nil && cfg.LoadedFromLocal {
+		// Never auto-enable outbound LLM calls from repo-local ./.k666s-diag.yaml.
+		out.Enabled = false
+	}
 	if cmd.Flags().Changed("explain") {
 		out.Enabled = f.explain
 	}

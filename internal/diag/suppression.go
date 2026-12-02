@@ -12,9 +12,9 @@ type patternMatcher struct {
 	re    *regexp.Regexp
 }
 
-func compilePatterns(raw []string) []patternMatcher {
+func compilePatterns(raw []string) ([]patternMatcher, bool) {
 	if len(raw) == 0 {
-		return nil
+		return nil, true
 	}
 	out := make([]patternMatcher, 0, len(raw))
 	for _, s := range raw {
@@ -23,14 +23,20 @@ func compilePatterns(raw []string) []patternMatcher {
 			continue
 		}
 		if strings.HasPrefix(s, "rx:") {
-			if re, err := regexp.Compile(strings.TrimPrefix(s, "rx:")); err == nil {
-				out = append(out, patternMatcher{re: re})
+			re, err := regexp.Compile(strings.TrimPrefix(s, "rx:"))
+			if err != nil {
+				// Fail-closed: invalid regex invalidates the rule rather than silently widening it.
+				return nil, false
 			}
+			out = append(out, patternMatcher{re: re})
 			continue
 		}
 		out = append(out, patternMatcher{exact: s})
 	}
-	return out
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
 }
 
 func matchAnyPattern(ms []patternMatcher, value string) bool {
@@ -50,6 +56,7 @@ type compiledExclude struct {
 	source        string // "config" | "session"
 	name          string
 	reason        string
+	invalid       bool // Fail-closed: never matches when any pattern/pillar/expiry is malformed
 	expiresAtRaw  string
 	expiresAt     time.Time
 	hasExpiry     bool
@@ -77,7 +84,7 @@ func NewSuppressor(cfg *DiagConfig, sessionExcludes []ExcludeRule, now time.Time
 		now = time.Now()
 	}
 	s := &Suppressor{
-		annotationsEnable: true,
+		annotationsEnable: false,
 		annotationKey:     "k666s.io/ignore-rules",
 		now:               now,
 	}
@@ -95,13 +102,16 @@ func NewSuppressor(cfg *DiagConfig, sessionExcludes []ExcludeRule, now time.Time
 }
 
 func compileExcludeRule(ex ExcludeRule, source string, now time.Time) compiledExclude {
+	nsPats, nsOK := compilePatterns(ex.Namespaces)
+	namePats, nameOK := compilePatterns(ex.Names)
 	ce := compiledExclude{
 		source:        source,
 		name:          ex.Name,
 		reason:        ex.Reason,
+		invalid:       !nsOK || !nameOK,
 		expiresAtRaw:  strings.TrimSpace(ex.ExpiresAt),
-		namespaces:    compilePatterns(ex.Namespaces),
-		names:         compilePatterns(ex.Names),
+		namespaces:    nsPats,
+		names:         namePats,
 		labelSelector: ex.LabelSelector,
 	}
 	if ce.expiresAtRaw != "" {
@@ -109,12 +119,20 @@ func compileExcludeRule(ex ExcludeRule, source string, now time.Time) compiledEx
 			ce.hasExpiry = true
 			ce.expiresAt = t
 			ce.expired = now.After(t)
+		} else {
+			// Fail-closed: malformed expiresAt must never become a permanent exemption.
+			ce.invalid = true
 		}
 	}
 	if len(ex.Kinds) > 0 {
 		ce.kinds = make(map[string]bool, len(ex.Kinds))
 		for _, k := range ex.Kinds {
-			ce.kinds[normalizeKindToken(k)] = true
+			if norm := normalizeKindToken(k); norm != "" {
+				ce.kinds[norm] = true
+			}
+		}
+		if len(ce.kinds) == 0 {
+			ce.invalid = true
 		}
 	}
 	if len(ex.Rules) > 0 {
@@ -127,13 +145,21 @@ func compileExcludeRule(ex ExcludeRule, source string, now time.Time) compiledEx
 				ce.rules[norm] = true
 			}
 		}
+		if !ce.allRules && len(ce.rules) == 0 {
+			ce.invalid = true
+		}
 	}
 	if len(ex.Pillars) > 0 {
 		ce.pillars = make(map[Pillar]bool, len(ex.Pillars))
 		for _, p := range ex.Pillars {
 			if parsed, ok := ParsePillar(p); ok {
 				ce.pillars[parsed] = true
+			} else {
+				ce.invalid = true
 			}
+		}
+		if len(ce.pillars) == 0 {
+			ce.invalid = true
 		}
 	}
 	return ce
@@ -145,6 +171,9 @@ func normalizeKindToken(k string) string {
 }
 
 func (ce *compiledExclude) matches(f *Finding) bool {
+	if ce.invalid {
+		return false
+	}
 	// Require at least one matcher criterion to avoid accidental blanket suppression.
 	hasCriteria := len(ce.namespaces) > 0 || len(ce.names) > 0 || len(ce.kinds) > 0 ||
 		len(ce.rules) > 0 || ce.allRules || len(ce.pillars) > 0 || len(ce.labelSelector) > 0
@@ -194,7 +223,8 @@ func (s *Suppressor) Filter(findings []Finding) (active []Finding, suppressed []
 
 	for _, f := range findings {
 		// 1. Check in-place resource annotation exemption first.
-		if s.annotationsEnable && len(f.Annotations) > 0 {
+		// Security: never allow untrusted workload annotations to suppress Security pillar or Critical findings.
+		if s.annotationsEnable && len(f.Annotations) > 0 && f.Pillar != PillarSecurity && f.Severity != SeverityCritical {
 			if raw, ok := f.Annotations[s.annotationKey]; ok && annotationIgnoresRule(raw, f.RuleID) {
 				f.Suppressed = &SuppressionMatch{
 					Source:   "annotation",
@@ -253,12 +283,15 @@ func (s *Suppressor) Filter(findings []Finding) (active []Finding, suppressed []
 
 func annotationIgnoresRule(raw, ruleID string) bool {
 	target := strings.ToUpper(strings.TrimSpace(ruleID))
+	if target == "" {
+		return false
+	}
 	for _, tok := range strings.Split(raw, ",") {
 		t := strings.ToUpper(strings.TrimSpace(tok))
-		if t == "" {
+		if t == "" || t == "*" || t == "ALL" {
 			continue
 		}
-		if t == "*" || t == "ALL" || t == target {
+		if t == target {
 			return true
 		}
 	}

@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,17 +51,80 @@ func ConfigFromDiag(ec diag.ExplainConfig, anonymize bool) Config {
 	if apiKeyEnv == "" {
 		apiKeyEnv = "K666S_LLM_API_KEY"
 	}
+	apiKey := ""
+	if ValidateAPIKeyEnv(apiKeyEnv) == nil {
+		apiKey = strings.TrimSpace(os.Getenv(apiKeyEnv))
+	}
 	return Config{
 		Enabled:     ec.Enabled,
 		Provider:    strings.TrimSpace(ec.Provider),
 		Endpoint:    strings.TrimSpace(ec.Endpoint),
 		Model:       strings.TrimSpace(ec.Model),
 		APIKeyEnv:   apiKeyEnv,
-		APIKey:      strings.TrimSpace(os.Getenv(apiKeyEnv)),
+		APIKey:      apiKey,
 		Anonymize:   anonymize,
 		MaxFindings: maxF,
 		Timeout:     timeout,
 		CacheDir:    expandHomePath(strings.TrimSpace(ec.CacheDir)),
+	}
+}
+
+// ValidateAPIKeyEnv restricts explain.apiKeyEnv to a strict allowlist so untrusted configs
+// cannot exfiltrate arbitrary host environment variables (e.g. AWS_SECRET_ACCESS_KEY, GITHUB_TOKEN).
+func ValidateAPIKeyEnv(envName string) error {
+	name := strings.TrimSpace(envName)
+	if name == "" {
+		return nil
+	}
+	for _, r := range name {
+		if !((r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_') {
+			return fmt.Errorf("invalid explain.apiKeyEnv %q: must use uppercase ASCII letters, digits, or '_'", envName)
+		}
+	}
+	if strings.HasPrefix(name, "K666S_LLM_") || name == "OPENAI_API_KEY" || name == "OLLAMA_API_KEY" {
+		return nil
+	}
+	return fmt.Errorf("disallowed explain.apiKeyEnv %q: must start with K666S_LLM_ (or be OPENAI_API_KEY / OLLAMA_API_KEY)", envName)
+}
+
+// ValidateEndpoint guards against SSRF and cleartext credential leakage:
+// allows https:// endpoints or http:// strictly on loopback (127.0.0.1, ::1, localhost),
+// and blocks cloud metadata / link-local addresses and embedded URL credentials.
+func ValidateEndpoint(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("explain.endpoint is empty")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid explain.endpoint %q: %w", raw, err)
+	}
+	if u.User != nil {
+		return fmt.Errorf("explain.endpoint must not contain embedded userinfo credentials")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return fmt.Errorf("explain.endpoint missing hostname: %q", raw)
+	}
+	if host == "metadata.google.internal" || host == "metadata.goog" || host == "169.254.169.254" || host == "fd00:ec2::254" {
+		return fmt.Errorf("explain.endpoint host %q is blocked (cloud metadata endpoint)", host)
+	}
+	ip := net.ParseIP(host)
+	if ip != nil {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return fmt.Errorf("explain.endpoint IP %q is blocked (link-local/unspecified)", host)
+		}
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if host == "localhost" || (ip != nil && ip.IsLoopback()) {
+			return nil
+		}
+		return fmt.Errorf("explain.endpoint %q uses cleartext http:// on non-loopback host (use https:// or loopback 127.0.0.1/localhost)", raw)
+	default:
+		return fmt.Errorf("explain.endpoint %q has unsupported scheme %q (expected https or loopback http)", raw, u.Scheme)
 	}
 }
 
@@ -98,13 +163,30 @@ func NewExplainer(cfg Config) (Explainer, error) {
 		if strings.TrimSpace(cfg.Model) == "" {
 			return nil, fmt.Errorf("explain.model is required when --explain is enabled")
 		}
+		if err := ValidateAPIKeyEnv(cfg.APIKeyEnv); err != nil {
+			return nil, err
+		}
+		if err := ValidateEndpoint(cfg.Endpoint); err != nil {
+			return nil, err
+		}
 		if cfg.Timeout <= 0 {
 			cfg.Timeout = 25 * time.Second
 		}
 		cfg.Provider = prov
 		hc := cfg.HTTPClient
 		if hc == nil {
-			hc = &http.Client{Timeout: cfg.Timeout}
+			hc = &http.Client{
+				Timeout: cfg.Timeout,
+				CheckRedirect: func(req *http.Request, via []*http.Request) error {
+					if len(via) >= 3 {
+						return fmt.Errorf("LLM request exceeded redirect limit")
+					}
+					if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || !strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme)) {
+						return fmt.Errorf("blocked cross-host/scheme LLM redirect to %s://%s", req.URL.Scheme, req.URL.Host)
+					}
+					return nil
+				},
+			}
 		}
 		return &OpenAICompatibleProvider{
 			cfg:    cfg,
@@ -195,7 +277,7 @@ func (p *OpenAICompatibleProvider) Explain(ctx context.Context, finding diag.Fin
 	}
 	req.Header.Set("Content-Type", "application/json")
 	apiKey := p.cfg.APIKey
-	if apiKey == "" && p.cfg.APIKeyEnv != "" {
+	if apiKey == "" && p.cfg.APIKeyEnv != "" && ValidateAPIKeyEnv(p.cfg.APIKeyEnv) == nil {
 		apiKey = strings.TrimSpace(os.Getenv(p.cfg.APIKeyEnv))
 	}
 	if apiKey != "" {
@@ -241,8 +323,10 @@ func (p *OpenAICompatibleProvider) Explain(ctx context.Context, finding diag.Fin
 		GeneratedAt: time.Now().UTC(),
 	}
 
-	// Persist anonymized response to cache (never persists raw cluster names/IPs when anonymize=true).
-	_ = writeCachedExplanation(p.cfg.CacheDir, cacheKey, rawExp)
+	// Persist anonymized response to cache only when anonymize=true (never write raw cluster data to disk).
+	if p.cfg.Anonymize {
+		_ = writeCachedExplanation(p.cfg.CacheDir, cacheKey, rawExp)
+	}
 
 	return deanonymizeExplanation(rawExp, anon), nil
 }
@@ -332,11 +416,22 @@ func EnrichReport(ctx context.Context, rep *diag.MultiDiagReport, cfg Config) ([
 }
 
 func normalizeChatEndpoint(raw string) string {
-	s := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if strings.HasSuffix(s, "/chat/completions") {
-		return s
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		s := strings.TrimRight(trimmed, "/")
+		if strings.HasSuffix(s, "/chat/completions") {
+			return s
+		}
+		return s + "/chat/completions"
 	}
-	return s + "/chat/completions"
+	p := strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(p, "/chat/completions") {
+		u.Path = p + "/chat/completions"
+	} else {
+		u.Path = p
+	}
+	return u.String()
 }
 
 func parseAssistantContent(content string) (string, []string) {

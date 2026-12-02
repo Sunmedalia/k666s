@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,6 +47,7 @@ func TestFetchDiagSnapshotRBACDegradationAndSecretMetadataOnly(t *testing.T) {
 	expTime := time.Now().Add(72 * time.Hour).UTC().Truncate(time.Second)
 	certPEM := generateTestCertPEM(t, "api.example.com", time.Now().Add(-24*time.Hour), expTime)
 
+	var sawTLSFieldSelector, sawPartialMeta, sawUnfilteredFullSecrets bool
 	client := newMockK8sClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/nodes":
@@ -53,18 +55,49 @@ func TestFetchDiagSnapshotRBACDegradationAndSecretMetadataOnly(t *testing.T) {
 				Items: []corev1.Node{{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}},
 			})
 		case "/api/v1/secrets":
-			writeK8sJSON(w, http.StatusOK, corev1.SecretList{
-				Items: []corev1.Secret{
-					{
-						ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "api-tls"},
-						Type:       corev1.SecretTypeTLS,
-						Data: map[string][]byte{
-							"tls.crt": certPEM,
-							"tls.key": []byte("SUPER-SENSITIVE-PRIVATE-KEY-DO-NOT-STORE"),
+			fs := r.URL.Query().Get("fieldSelector")
+			acc := r.Header.Get("Accept")
+			if fs == "type=kubernetes.io/tls" {
+				sawTLSFieldSelector = true
+				writeK8sJSON(w, http.StatusOK, corev1.SecretList{
+					Items: []corev1.Secret{
+						{
+							ObjectMeta: metav1.ObjectMeta{
+								Namespace: "prod",
+								Name:      "api-tls",
+								Annotations: map[string]string{
+									corev1.LastAppliedConfigAnnotation: `{"data":{"tls.key":"SHOULD-BE-STRIPPED"}}`,
+									"team":                             "platform",
+								},
+							},
+							Type: corev1.SecretTypeTLS,
+							Data: map[string][]byte{
+								"tls.crt": certPEM,
+								"tls.key": []byte("SUPER-SENSITIVE-PRIVATE-KEY-DO-NOT-STORE"),
+							},
 						},
 					},
-				},
-			})
+				})
+			} else if strings.Contains(acc, "PartialObjectMetadataList") {
+				sawPartialMeta = true
+				writeK8sJSON(w, http.StatusOK, metav1.PartialObjectMetadataList{
+					TypeMeta: metav1.TypeMeta{APIVersion: "meta.k8s.io/v1", Kind: "PartialObjectMetadataList"},
+					Items: []metav1.PartialObjectMetadata{
+						{
+							ObjectMeta: metav1.ObjectMeta{
+								Namespace: "prod",
+								Name:      "app-opaque",
+								Annotations: map[string]string{
+									corev1.LastAppliedConfigAnnotation: `{"data":{"password":"SECRET"}}`,
+								},
+							},
+						},
+					},
+				})
+			} else {
+				sawUnfilteredFullSecrets = true
+				writeK8sJSON(w, http.StatusOK, corev1.SecretList{})
+			}
 		case "/api/v1/configmaps":
 			writeK8sJSON(w, http.StatusOK, corev1.ConfigMapList{
 				Items: []corev1.ConfigMap{
@@ -94,10 +127,20 @@ func TestFetchDiagSnapshotRBACDegradationAndSecretMetadataOnly(t *testing.T) {
 	if got := ds.CollectedResources["secrets"]; got != CollectionCollected {
 		t.Fatalf("expected secrets state=%q, got %q", CollectionCollected, got)
 	}
-	if len(ds.Secrets) != 1 {
-		t.Fatalf("expected 1 SecretSummary, got %d", len(ds.Secrets))
+	if !sawTLSFieldSelector || !sawPartialMeta || sawUnfilteredFullSecrets {
+		t.Fatalf("expected TLS fieldSelector + PartialObjectMetadataList and NO unfiltered Secrets.List; tls=%v meta=%v unfiltered=%v",
+			sawTLSFieldSelector, sawPartialMeta, sawUnfilteredFullSecrets)
+	}
+	if len(ds.Secrets) != 2 {
+		t.Fatalf("expected 2 SecretSummaries (1 TLS + 1 metadata-only), got %d", len(ds.Secrets))
 	}
 	sec := ds.Secrets[0]
+	if _, leaked := sec.Annotations[corev1.LastAppliedConfigAnnotation]; leaked {
+		t.Fatalf("last-applied-configuration must be stripped from SecretSummary annotations")
+	}
+	if sec.Annotations["team"] != "platform" {
+		t.Fatalf("expected safe annotations preserved, got %+v", sec.Annotations)
+	}
 	if !sec.HasTLSCert || sec.TLSCertSubject != "api.example.com" || !sec.TLSCertNotAfter.Equal(expTime) {
 		t.Fatalf("unexpected TLS cert metadata: %+v", sec)
 	}

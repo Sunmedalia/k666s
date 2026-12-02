@@ -3,6 +3,7 @@ package diag
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -88,6 +89,50 @@ func collectAuditSubjects(ac *AnalysisContext, includeSystem bool) []auditSubjec
 				Annotations: mergeStringMaps(ds.Annotations, ds.Spec.Template.Annotations),
 				Spec:        &ds.Spec.Template.Spec,
 				IsDaemonSet: true,
+			})
+		}
+	}
+	collectedCronJobs := make(map[string]bool)
+	if ac.Index.Diag != nil && ac.HasResource(ResCronJobs) {
+		for i := range ac.Index.Diag.CronJobs {
+			cj := &ac.Index.Diag.CronJobs[i]
+			if !includeSystem && k8s.IsSystemNamespace(cj.Namespace) {
+				continue
+			}
+			collectedCronJobs[cj.Namespace+"/"+cj.Name] = true
+			subjects = append(subjects, auditSubject{
+				Kind:        k8s.KindCronJobs,
+				Namespace:   cj.Namespace,
+				Name:        cj.Name,
+				Labels:      mergeStringMaps(cj.Labels, cj.Spec.JobTemplate.Spec.Template.Labels),
+				Annotations: mergeStringMaps(cj.Annotations, cj.Spec.JobTemplate.Spec.Template.Annotations),
+				Spec:        &cj.Spec.JobTemplate.Spec.Template.Spec,
+			})
+		}
+	}
+	if ac.Index.Diag != nil && ac.HasResource(ResJobs) {
+		for i := range ac.Index.Diag.Jobs {
+			jb := &ac.Index.Diag.Jobs[i]
+			if !includeSystem && k8s.IsSystemNamespace(jb.Namespace) {
+				continue
+			}
+			ownedByCJ := false
+			for _, ow := range jb.OwnerReferences {
+				if ow.Kind == "CronJob" && collectedCronJobs[jb.Namespace+"/"+ow.Name] {
+					ownedByCJ = true
+					break
+				}
+			}
+			if ownedByCJ {
+				continue
+			}
+			subjects = append(subjects, auditSubject{
+				Kind:        k8s.KindJobs,
+				Namespace:   jb.Namespace,
+				Name:        jb.Name,
+				Labels:      mergeStringMaps(jb.Labels, jb.Spec.Template.Labels),
+				Annotations: mergeStringMaps(jb.Annotations, jb.Spec.Template.Annotations),
+				Spec:        &jb.Spec.Template.Spec,
 			})
 		}
 	}
@@ -404,7 +449,7 @@ func (a *efficiencyAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (An
 				f.Title = "Near Limit (" + strings.Join(issues, ", ") + ")"
 				f.RootCause = fmt.Sprintf("Pod %s/%s live utilization is near configured limits: %s", p.Namespace, p.Name, strings.Join(issues, "; "))
 				f.Suggestion = "Increase container limits or scale replicas horizontally to prevent OOMKill or CPU throttling"
-				f.TUIHint = "Enter: Pod Details | l: Logs"
+				f.TUIHint = "Enter: Pod Details | L: Logs"
 				f.Labels = p.Labels
 				f.Annotations = p.Annotations
 				f.Evidence = issues
@@ -448,7 +493,13 @@ func (a *quotaAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Analyze
 			rq := &ds.ResourceQuotas[i]
 			var hot []string
 			sev := SeverityPass
-			for resName, hard := range rq.Status.Hard {
+			hardKeys := make([]corev1.ResourceName, 0, len(rq.Status.Hard))
+			for resName := range rq.Status.Hard {
+				hardKeys = append(hardKeys, resName)
+			}
+			sort.Slice(hardKeys, func(i, j int) bool { return hardKeys[i] < hardKeys[j] })
+			for _, resName := range hardKeys {
+				hard := rq.Status.Hard[resName]
 				if hard.MilliValue() <= 0 {
 					continue
 				}
@@ -481,8 +532,13 @@ func (a *quotaAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Analyze
 	if ac.IsRuleEnabled(ruleNSNoQuotaOrLimitRange.ID) && ac.HasResource(ResNamespaces) &&
 		(ac.HasResource(ResResourceQuotas) || ac.HasResource(ResLimitRanges)) {
 		evalCount := 0
+		scopeNS := strings.TrimSpace(ac.Namespace)
+		singleNS := scopeNS != "" && scopeNS != "all"
 		for i := range ds.Namespaces {
 			ns := &ds.Namespaces[i]
+			if singleNS && ns.Name != scopeNS {
+				continue
+			}
 			if k8s.IsSystemNamespace(ns.Name) || ns.Status.Phase == corev1.NamespaceTerminating {
 				continue
 			}

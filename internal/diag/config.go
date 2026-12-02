@@ -66,26 +66,28 @@ type ExplainConfig struct {
 
 // DiagConfig is the externalized YAML configuration model for k666s diagnostics.
 type DiagConfig struct {
-	APIVersion    string                  `json:"apiVersion,omitempty"`
-	Kind          string                  `json:"kind,omitempty"`
-	Profile       string                  `json:"profile,omitempty"`
-	Thresholds    ThresholdsConfig        `json:"thresholds,omitempty"`
-	PillarWeights map[string]int          `json:"pillarWeights,omitempty"`
-	Rules         map[string]RuleOverride `json:"rules,omitempty"`
-	Excludes      []ExcludeRule           `json:"excludes,omitempty"`
-	Annotations   AnnotationConfig        `json:"annotations,omitempty"`
-	Explain       ExplainConfig           `json:"explain,omitempty"`
+	APIVersion      string                  `json:"apiVersion,omitempty"`
+	Kind            string                  `json:"kind,omitempty"`
+	Profile         string                  `json:"profile,omitempty"`
+	Thresholds      ThresholdsConfig        `json:"thresholds,omitempty"`
+	PillarWeights   map[string]int          `json:"pillarWeights,omitempty"`
+	Rules           map[string]RuleOverride `json:"rules,omitempty"`
+	Excludes        []ExcludeRule           `json:"excludes,omitempty"`
+	Annotations     AnnotationConfig        `json:"annotations,omitempty"`
+	Explain         ExplainConfig           `json:"explain,omitempty"`
+	LoadedFromLocal bool                    `json:"-"` // True when auto-discovered from ./.k666s-diag.yaml
 }
 
 // DefaultConfig returns a valid built-in zero-config DiagConfig.
 func DefaultConfig() *DiagConfig {
 	t := true
+	f := false
 	return &DiagConfig{
 		APIVersion: SchemaVersion,
 		Kind:       "DiagConfig",
 		Profile:    string(ProfileAudit),
 		Annotations: AnnotationConfig{
-			Enabled:   &t,
+			Enabled:   &f,
 			IgnoreKey: "k666s.io/ignore-rules",
 		},
 		Explain: ExplainConfig{
@@ -99,10 +101,10 @@ func DefaultConfig() *DiagConfig {
 	}
 }
 
-// AnnotationsEnabled returns whether resource annotation exemptions are enabled (default: true).
+// AnnotationsEnabled returns whether resource annotation exemptions are enabled (default: false).
 func (c *DiagConfig) AnnotationsEnabled() bool {
 	if c == nil || c.Annotations.Enabled == nil {
-		return true
+		return false
 	}
 	return *c.Annotations.Enabled
 }
@@ -312,7 +314,20 @@ func loadConfigInDir(explicitPath, workDir, envPath string) (*DiagConfig, string
 	}
 	localPath := filepath.Join(workDir, ".k666s-diag.yaml")
 	if fileExists(localPath) {
-		return readConfigFile(localPath)
+		cfg, usedPath, err := readConfigFile(localPath)
+		if err != nil {
+			return nil, usedPath, err
+		}
+		// Security: never allow untrusted repo-local ./.k666s-diag.yaml to silently enable
+		// outbound AI Explain, pick arbitrary apiKeyEnv, override endpoint, or disable anonymization.
+		cfg.LoadedFromLocal = true
+		anonTrue := true
+		cfg.Explain.Enabled = false
+		cfg.Explain.Endpoint = ""
+		cfg.Explain.APIKeyEnv = "K666S_LLM_API_KEY"
+		cfg.Explain.CacheDir = ""
+		cfg.Explain.Anonymize = &anonTrue
+		return cfg, usedPath, nil
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		userPath := filepath.Join(home, ".config", "k666s", "diag.yaml")
@@ -323,7 +338,16 @@ func loadConfigInDir(explicitPath, workDir, envPath string) (*DiagConfig, string
 	return DefaultConfig(), "", nil
 }
 
+const maxDiagConfigBytes = 2 * 1024 * 1024 // 2 MiB
+
 func readConfigFile(path string) (*DiagConfig, string, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, path, fmt.Errorf("failed to stat diag config %q: %w", path, err)
+	}
+	if st.Size() > maxDiagConfigBytes {
+		return nil, path, fmt.Errorf("diag config %q exceeds maximum allowed size (%d bytes)", path, maxDiagConfigBytes)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, path, fmt.Errorf("failed to read diag config %q: %w", path, err)
@@ -480,10 +504,11 @@ excludes:
   #   expiresAt: "2026-12-31"
   #   reason: "Scheduled for migration (#JIRA-1420)"
 
-# In-place Kubernetes resource annotation exemption
+# In-place Kubernetes resource annotation exemption (disabled by default for security;
+# even when enabled, wildcards and Security/Critical findings cannot be exempted via annotations).
 # Example annotation: k666s.io/ignore-rules: "K6D-EFF-001,K6D-REL-002"
 annotations:
-  enabled: true
+  enabled: false
   ignoreKey: "k666s.io/ignore-rules"
 
 # Optional AI Root-Cause Explain (--explain). Disabled by default; zero external calls when false.

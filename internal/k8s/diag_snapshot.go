@@ -3,6 +3,7 @@ package k8s
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"sort"
@@ -134,181 +135,178 @@ func (c *Client) FetchDiagSnapshot(ctx context.Context, namespace string, base *
 		}()
 	}
 
-	// Tier 2 concurrent collection (19 resource types)
-	wg.Add(19)
-	go func() {
-		defer wg.Done()
-		list, err := cs.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
+	// Tier 2 bounded concurrent collection (19 resource types, max 8 in-flight, watch-cache ResourceVersion="0").
+	listOpts := metav1.ListOptions{ResourceVersion: "0"}
+	sem := make(chan struct{}, 8)
+	runTask := func(fn func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			fn()
+		}()
+	}
+
+	runTask(func() {
+		list, err := cs.CoreV1().Namespaces().List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.Namespaces = list.Items
 			mu.Unlock()
 		}
 		recordResult("namespaces", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.AppsV1().ReplicaSets(ns).List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.AppsV1().ReplicaSets(ns).List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.ReplicaSets = list.Items
 			mu.Unlock()
 		}
 		recordResult("replicasets", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.BatchV1().Jobs(ns).List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.BatchV1().Jobs(ns).List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.Jobs = list.Items
 			mu.Unlock()
 		}
 		recordResult("jobs", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.BatchV1().CronJobs(ns).List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.BatchV1().CronJobs(ns).List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.CronJobs = list.Items
 			mu.Unlock()
 		}
 		recordResult("cronjobs", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.NetworkingV1().Ingresses(ns).List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.NetworkingV1().Ingresses(ns).List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.Ingresses = list.Items
 			mu.Unlock()
 		}
 		recordResult("ingresses", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.NetworkingV1().IngressClasses().List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.NetworkingV1().IngressClasses().List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.IngressClasses = list.Items
 			mu.Unlock()
 		}
 		recordResult("ingressclasses", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.NetworkingV1().NetworkPolicies(ns).List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.NetworkingV1().NetworkPolicies(ns).List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.NetworkPolicies = list.Items
 			mu.Unlock()
 		}
 		recordResult("networkpolicies", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.DiscoveryV1().EndpointSlices(ns).List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.DiscoveryV1().EndpointSlices(ns).List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.EndpointSlices = list.Items
 			mu.Unlock()
 		}
 		recordResult("endpointslices", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.CoreV1().PersistentVolumeClaims(ns).List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.CoreV1().PersistentVolumeClaims(ns).List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.PVCs = list.Items
 			mu.Unlock()
 		}
 		recordResult("pvcs", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.CoreV1().PersistentVolumes().List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.PVs = list.Items
 			mu.Unlock()
 		}
 		recordResult("pvs", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.StorageV1().StorageClasses().List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.StorageClasses = list.Items
 			mu.Unlock()
 		}
 		recordResult("storageclasses", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.AutoscalingV2().HorizontalPodAutoscalers(ns).List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.AutoscalingV2().HorizontalPodAutoscalers(ns).List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.HPAs = list.Items
 			mu.Unlock()
 		}
 		recordResult("hpas", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.PolicyV1().PodDisruptionBudgets(ns).List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.PolicyV1().PodDisruptionBudgets(ns).List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.PDBs = list.Items
 			mu.Unlock()
 		}
 		recordResult("pdbs", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.CoreV1().ResourceQuotas(ns).List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.CoreV1().ResourceQuotas(ns).List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.ResourceQuotas = list.Items
 			mu.Unlock()
 		}
 		recordResult("resourcequotas", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.CoreV1().LimitRanges(ns).List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.CoreV1().LimitRanges(ns).List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.LimitRanges = list.Items
 			mu.Unlock()
 		}
 		recordResult("limitranges", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.MutatingWebhooks = list.Items
 			mu.Unlock()
 		}
 		recordResult("mutatingwebhooks", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().List(ctx, listOpts)
 		if err == nil {
 			mu.Lock()
 			ds.ValidatingWebhooks = list.Items
 			mu.Unlock()
 		}
 		recordResult("validatingwebhooks", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.CoreV1().ConfigMaps(ns).List(ctx, metav1.ListOptions{})
+	})
+	runTask(func() {
+		list, err := cs.CoreV1().ConfigMaps(ns).List(ctx, listOpts)
 		if err == nil {
 			summaries := make([]ConfigMapSummary, 0, len(list.Items))
 			for i := range list.Items {
@@ -319,21 +317,64 @@ func (c *Client) FetchDiagSnapshot(ctx context.Context, namespace string, base *
 			mu.Unlock()
 		}
 		recordResult("configmaps", err)
-	}()
-	go func() {
-		defer wg.Done()
-		list, err := cs.CoreV1().Secrets(ns).List(ctx, metav1.ListOptions{})
-		if err == nil {
-			summaries := make([]SecretSummary, 0, len(list.Items))
-			for i := range list.Items {
-				summaries = append(summaries, SummarizeSecret(&list.Items[i]))
+	})
+	runTask(func() {
+		// Security: NEVER list full cluster Opaque/Docker/SA-token Secret payloads.
+		// 1) Fetch only kubernetes.io/tls secrets to inspect X.509 certificate expiration.
+		// 2) Fetch PartialObjectMetadataList (metadata-only, zero Secret.Data) for existence checks.
+		tlsOpts := metav1.ListOptions{
+			FieldSelector:   "type=kubernetes.io/tls",
+			ResourceVersion: "0",
+		}
+		tlsList, tlsErr := cs.CoreV1().Secrets(ns).List(ctx, tlsOpts)
+		seen := make(map[string]bool)
+		var summaries []SecretSummary
+		if tlsErr == nil {
+			for i := range tlsList.Items {
+				s := &tlsList.Items[i]
+				key := s.Namespace + "/" + s.Name
+				seen[key] = true
+				summaries = append(summaries, SummarizeSecret(s))
 			}
+		}
+
+		req := cs.CoreV1().RESTClient().Get().
+			Resource("secrets").
+			Param("resourceVersion", "0").
+			SetHeader("Accept", "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1")
+		if ns != metav1.NamespaceAll && ns != "" {
+			req = req.Namespace(ns)
+		}
+		rawMeta, metaErr := req.DoRaw(ctx)
+		if metaErr == nil && len(rawMeta) > 0 {
+			var pom metav1.PartialObjectMetadataList
+			if json.Unmarshal(rawMeta, &pom) == nil {
+				for i := range pom.Items {
+					it := &pom.Items[i]
+					key := it.Namespace + "/" + it.Name
+					if seen[key] {
+						continue
+					}
+					seen[key] = true
+					summaries = append(summaries, SecretSummary{
+						Namespace:   it.Namespace,
+						Name:        it.Name,
+						Labels:      it.Labels,
+						Annotations: sanitizeDiagAnnotations(it.Annotations),
+					})
+				}
+			}
+		}
+
+		finalErr := tlsErr
+		if tlsErr == nil || metaErr == nil {
+			finalErr = nil
 			mu.Lock()
 			ds.Secrets = summaries
 			mu.Unlock()
 		}
-		recordResult("secrets", err)
-	}()
+		recordResult("secrets", finalErr)
+	})
 
 	wg.Wait()
 	if baseErr != nil {
@@ -346,6 +387,25 @@ func (c *Client) FetchDiagSnapshot(ctx context.Context, namespace string, base *
 	}
 	ds.DiagWarnings = dedupeSortedStrings(ds.DiagWarnings)
 	return ds, nil
+}
+
+// sanitizeDiagAnnotations clones annotations while stripping sensitive/bloated keys
+// such as kubectl.kubernetes.io/last-applied-configuration (which can embed plaintext Secret payloads).
+func sanitizeDiagAnnotations(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		if k == corev1.LastAppliedConfigAnnotation {
+			continue
+		}
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // SummarizeConfigMap strips payload bytes and retains only metadata + key names.
@@ -361,7 +421,7 @@ func SummarizeConfigMap(cm *corev1.ConfigMap) ConfigMapSummary {
 		Namespace:   cm.Namespace,
 		Name:        cm.Name,
 		Labels:      cm.Labels,
-		Annotations: cm.Annotations,
+		Annotations: sanitizeDiagAnnotations(cm.Annotations),
 		Keys:        keys,
 	}
 }
@@ -377,7 +437,7 @@ func SummarizeSecret(sec *corev1.Secret) SecretSummary {
 		Name:        sec.Name,
 		Type:        sec.Type,
 		Labels:      sec.Labels,
-		Annotations: sec.Annotations,
+		Annotations: sanitizeDiagAnnotations(sec.Annotations),
 		Keys:        keys,
 	}
 	if certPEM, ok := sec.Data["tls.crt"]; ok && len(certPEM) > 0 {

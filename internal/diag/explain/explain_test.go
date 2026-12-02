@@ -108,7 +108,7 @@ func TestAnonymizerZeroLeakageAndRoundTrip(t *testing.T) {
 	cfg := Config{
 		Enabled:     true,
 		Provider:    "openai-compatible",
-		Endpoint:    "http://mock-llm.local/v1",
+		Endpoint:    "https://mock-llm.local/v1",
 		Model:       "qwen2.5:14b",
 		Anonymize:   true,
 		MaxFindings: 5,
@@ -180,7 +180,7 @@ func TestNoopZeroNetworkAndGracefulTimeoutDegradation(t *testing.T) {
 	warns, err := EnrichReport(context.Background(), rep, Config{
 		Enabled:     true,
 		Provider:    "ollama",
-		Endpoint:    "http://slow-llm.local/v1",
+		Endpoint:    "http://127.0.0.1:11434/v1",
 		Model:       "llama3",
 		Anonymize:   true,
 		MaxFindings: 1,
@@ -206,5 +206,75 @@ func TestNoopZeroNetworkAndGracefulTimeoutDegradation(t *testing.T) {
 	}
 	if !strings.Contains(dry, "<NS_1>") || !strings.Contains(dry, "<IP_1>") {
 		t.Fatalf("dry-run preview missing clean anonymized tokens:\n%s", dry)
+	}
+}
+
+func TestExplainSecurityGuardsAndAnonymizerHardening(t *testing.T) {
+	// 1. apiKeyEnv allowlist rejects non-LLM host credentials
+	for _, bad := range []string{"AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "KUBECONFIG", "HOME"} {
+		if err := ValidateAPIKeyEnv(bad); err == nil {
+			t.Errorf("expected ValidateAPIKeyEnv(%q) to fail", bad)
+		}
+	}
+	for _, good := range []string{"", "K666S_LLM_API_KEY", "K666S_LLM_GATEWAY_TOKEN", "OPENAI_API_KEY", "OLLAMA_API_KEY"} {
+		if err := ValidateAPIKeyEnv(good); err != nil {
+			t.Errorf("expected ValidateAPIKeyEnv(%q) to succeed, got %v", good, err)
+		}
+	}
+
+	// 2. Endpoint SSRF validation
+	for _, bad := range []string{
+		"http://169.254.169.254/latest/meta-data",
+		"http://metadata.google.internal/computeMetadata/v1",
+		"http://attacker.tld/v1",
+		"https://user:pass@api.openai.com/v1",
+		"file:///etc/passwd",
+	} {
+		if err := ValidateEndpoint(bad); err == nil {
+			t.Errorf("expected ValidateEndpoint(%q) to reject SSRF/cleartext/userinfo URL", bad)
+		}
+	}
+	for _, good := range []string{
+		"https://api.openai.com/v1",
+		"http://127.0.0.1:11434/v1",
+		"http://localhost:11434/v1",
+		"http://[::1]:11434/v1",
+	} {
+		if err := ValidateEndpoint(good); err != nil {
+			t.Errorf("expected ValidateEndpoint(%q) to succeed, got %v", good, err)
+		}
+	}
+
+	// 3. Azure OpenAI query parameters preserved in normalizeChatEndpoint
+	az := normalizeChatEndpoint("https://my.openai.azure.com/openai/deployments/gpt4o?api-version=2024-02-01")
+	if az != "https://my.openai.azure.com/openai/deployments/gpt4o/chat/completions?api-version=2024-02-01" {
+		t.Fatalf("unexpected normalized Azure endpoint: %q", az)
+	}
+
+	// 4. Anonymizer catches quoted credentials, DB URLs, PEM keys, Basic Auth, AWS/GitHub tokens, IPv6, and .cn/.ai hosts
+	anon := NewAnonymizer()
+	raw := `password="quoted-secret-1" "token": "json-tok-2" Authorization: Basic dXNlcjpwYXNz ` +
+		`postgres://admin:superpass@db.internal.cn:5432/prod?sslmode=require ` +
+		`https://api.corp.ai/v1/hook?api_key=leak123 ` +
+		`aws=AKIAIOSFODNN7EXAMPLE gh=ghp_1234567890abcdefghij1234567890abcd ` +
+		`ipv6=2001:db8::42 host=vault.company.cn ` +
+		"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQE\n-----END PRIVATE KEY-----"
+	scrubbed := anon.ScrubText(raw)
+	for _, leak := range []string{
+		"quoted-secret-1", "json-tok-2", "dXNlcjpwYXNz",
+		"superpass", "leak123", "AKIAIOSFODNN7EXAMPLE",
+		"ghp_1234567890abcdefghij1234567890abcd", "2001:db8::42", "vault.company.cn",
+		"MIIEvQIBADANBgkqhkiG9w0BAQE",
+	} {
+		if strings.Contains(scrubbed, leak) {
+			t.Errorf("anonymizer leaked %q in: %s", leak, scrubbed)
+		}
+	}
+	// Deanonymize must NEVER restore credentials, DB URLs, or URLs with query strings
+	restored := anon.Deanonymize(scrubbed)
+	for _, mustStayRedacted := range []string{"quoted-secret-1", "json-tok-2", "superpass", "leak123", "AKIAIOSFODNN7EXAMPLE", "MIIEvQIBADANBgkqhkiG9w0BAQE"} {
+		if strings.Contains(restored, mustStayRedacted) {
+			t.Errorf("Deanonymize MUST NOT restore credential %q: %s", mustStayRedacted, restored)
+		}
 	}
 }

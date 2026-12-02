@@ -37,6 +37,7 @@ type junitTestCase struct {
 	Name      string        `xml:"name,attr"`
 	Failure   *junitFailure `xml:"failure,omitempty"`
 	Skipped   *junitSkipped `xml:"skipped,omitempty"`
+	SystemOut string        `xml:"system-out,omitempty"`
 }
 
 type junitFailure struct {
@@ -89,16 +90,22 @@ func (f *JUnitFormatter) Format(w io.Writer, rep *diag.MultiDiagReport, _ Format
 			}
 			detail.WriteString("Remediation: " + item.Suggestion + "\n")
 
-			suite.TestCases = append(suite.TestCases, junitTestCase{
+			tc := junitTestCase{
 				ClassName: fmt.Sprintf("k666s.%s.%s", ps.Pillar, item.RuleID),
 				Name:      fmt.Sprintf("%s %s", item.TargetID(), item.Title),
-				Failure: &junitFailure{
+			}
+			// Only emit <failure> for Critical/Warning; keep Info advisories in <system-out> so CI builds aren't broken by informational hints.
+			if item.Severity == diag.SeverityCritical || item.Severity == diag.SeverityWarning {
+				tc.Failure = &junitFailure{
 					Type:    item.Severity.String(),
 					Message: item.Title,
 					Body:    detail.String(),
-				},
-			})
-			suite.Failures++
+				}
+				suite.Failures++
+			} else {
+				tc.SystemOut = detail.String()
+			}
+			suite.TestCases = append(suite.TestCases, tc)
 		}
 		for _, sf := range supps {
 			msg := "Suppressed"

@@ -67,20 +67,23 @@ var (
 )
 
 var dangerousCapabilities = map[string]bool{
-	"ALL":           true,
-	"SYS_ADMIN":     true,
-	"NET_ADMIN":     true,
-	"SYS_PTRACE":    true,
-	"SYS_MODULE":    true,
-	"DAC_OVERRIDE":  true,
-	"NET_RAW":       true,
-	"SYS_RAWIO":     true,
-	"SYS_CHROOT":    true,
-	"SETUID":        true,
-	"SETGID":        true,
-	"CAP_SYS_ADMIN": true,
-	"CAP_NET_ADMIN": true,
-	"CAP_SYS_PTRACE": true,
+	"ALL":             true,
+	"SYS_ADMIN":       true,
+	"NET_ADMIN":       true,
+	"SYS_PTRACE":      true,
+	"SYS_MODULE":      true,
+	"DAC_OVERRIDE":    true,
+	"DAC_READ_SEARCH": true,
+	"NET_RAW":         true,
+	"SYS_RAWIO":       true,
+	"SYS_CHROOT":      true,
+	"SETUID":          true,
+	"SETGID":          true,
+	"BPF":             true,
+	"PERFMON":         true,
+	"SYS_BOOT":        true,
+	"MKNOD":           true,
+	"LINUX_IMMUTABLE": true,
 }
 
 type securityAnalyzer struct{}
@@ -165,7 +168,7 @@ func (a *securityAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Anal
 		podHasSeccomp := podSC != nil && podSC.SeccompProfile != nil &&
 			(podSC.SeccompProfile.Type == corev1.SeccompProfileTypeRuntimeDefault || podSC.SeccompProfile.Type == corev1.SeccompProfileTypeLocalhost)
 
-		for _, c := range spec.Containers {
+		for _, c := range allPodSpecContainers(spec) {
 			sc := c.SecurityContext
 
 			// K6D-SEC-002: Running as root or allowPrivilegeEscalation not false
@@ -173,8 +176,9 @@ func (a *securityAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Anal
 				st.eval(ac, ruleSecRunAsRootOrPrivEsc, sub.Kind, 1)
 				var issues []string
 				contNonRoot := sc != nil && sc.RunAsNonRoot != nil && *sc.RunAsNonRoot
+				contNonZeroUID := sc != nil && sc.RunAsUser != nil && *sc.RunAsUser != 0
 				contExplicitRoot := sc != nil && ((sc.RunAsNonRoot != nil && !*sc.RunAsNonRoot) || (sc.RunAsUser != nil && *sc.RunAsUser == 0))
-				if contExplicitRoot || (podRunAsUserZero && !contNonRoot) {
+				if contExplicitRoot || (podRunAsUserZero && !contNonRoot && !contNonZeroUID) {
 					issues = append(issues, "explicit root UID=0")
 				} else if !contNonRoot && !podNonRoot {
 					issues = append(issues, "runAsNonRoot not set")
@@ -209,7 +213,7 @@ func (a *securityAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Anal
 						}
 					}
 					for _, a := range sc.Capabilities.Add {
-						up := strings.ToUpper(string(a))
+						up := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(string(a))), "CAP_")
 						if dangerousCapabilities[up] {
 							badAdded = append(badAdded, up)
 						}
@@ -288,9 +292,17 @@ func (a *securityAnalyzer) Analyze(_ context.Context, ac *AnalysisContext) (Anal
 }
 
 func allPodSpecContainers(spec *corev1.PodSpec) []corev1.Container {
-	out := make([]corev1.Container, 0, len(spec.InitContainers)+len(spec.Containers))
+	out := make([]corev1.Container, 0, len(spec.InitContainers)+len(spec.Containers)+len(spec.EphemeralContainers))
 	out = append(out, spec.InitContainers...)
 	out = append(out, spec.Containers...)
+	for _, ec := range spec.EphemeralContainers {
+		out = append(out, corev1.Container{
+			Name:            ec.Name,
+			Image:           ec.Image,
+			ImagePullPolicy: ec.ImagePullPolicy,
+			SecurityContext: ec.SecurityContext,
+		})
+	}
 	return out
 }
 

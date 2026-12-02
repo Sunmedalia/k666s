@@ -58,6 +58,19 @@ func (m *MultiDiagReport) Summary() string {
 	if m == nil {
 		return "No diagnostic report"
 	}
+	failed := 0
+	for _, c := range m.Clusters {
+		if c.Error != "" {
+			failed++
+		}
+	}
+	if failed > 0 && len(m.Reports) == 0 {
+		return fmt.Sprintf("Grade %s (%d/100) — Collection failed for %d/%d cluster(s)", m.Scorecard.Grade, m.Scorecard.Overall, failed, len(m.Clusters))
+	}
+	if failed > 0 {
+		return fmt.Sprintf("Grade %s (%d/100) — %d/%d cluster(s) failed collection; Found %d issue(s) (Critical: %d, Warning: %d, Info: %d, Suppressed: %d)",
+			m.Scorecard.Grade, m.Scorecard.Overall, failed, len(m.Clusters), len(m.Findings), m.CriticalCount, m.WarningCount, m.InfoCount, m.SuppressedCount)
+	}
 	if len(m.Findings) == 0 {
 		return fmt.Sprintf("Grade %s (%d/100) — Cluster Healthy: no active issues detected", m.Scorecard.Grade, m.Scorecard.Overall)
 	}
@@ -203,7 +216,13 @@ func RunMultiCluster(ctx context.Context, mc *k8s.MultiClient, namespace string,
 		out.Reports = append(out.Reports, rep)
 		out.Findings = append(out.Findings, rep.Findings...)
 		out.SuppressedFindings = append(out.SuppressedFindings, rep.SuppressedFindings...)
-		out.Correlations = append(out.Correlations, rep.Correlations...)
+		for _, cg := range rep.Correlations {
+			if len(clusterNames) > 1 && cg.GroupKey != "" && !strings.HasPrefix(cg.GroupKey, cname+":") {
+				cg.GroupKey = cname + ":" + cg.GroupKey
+				cg.Title = "[" + cname + "] " + cg.Title
+			}
+			out.Correlations = append(out.Correlations, cg)
+		}
 		allStats = append(allStats, rep.Stats...)
 		for _, w := range rep.Warnings {
 			if len(clusterNames) > 1 {
@@ -234,7 +253,35 @@ func RunMultiCluster(ctx context.Context, mc *k8s.MultiClient, namespace string,
 	}
 	out.SuppressedCount = len(out.SuppressedFindings)
 	out.Stats = mergeStats(allStats)
-	out.Scorecard = ComputeScorecard(out.Findings, out.SuppressedFindings, out.Stats, ro.PillarWeights)
+	// When single-cluster or all clusters ran, preserve pre-MinSeverity scorecards accurately
+	// and never mask cluster collection failures as Grade A (100/100).
+	failedClusters := 0
+	for _, cs := range out.Clusters {
+		if cs.Error != "" {
+			failedClusters++
+		}
+	}
+	if len(out.Reports) == 0 && len(out.Clusters) > 0 {
+		out.Scorecard = Scorecard{
+			Overall:   0,
+			Grade:     "F",
+			Capped:    true,
+			CapReason: fmt.Sprintf("Collection failed for %d/%d cluster(s)", failedClusters, len(out.Clusters)),
+		}
+	} else if len(out.Reports) == 1 && failedClusters == 0 {
+		// Preserve single-cluster scorecard computed before MinSeverity filtering.
+		out.Scorecard = out.Reports[0].Scorecard
+	} else {
+		out.Scorecard = ComputeScorecard(out.Findings, out.SuppressedFindings, out.Stats, ro.PillarWeights)
+		if failedClusters > 0 {
+			if out.Scorecard.Overall > 59 {
+				out.Scorecard.Overall = 59
+				out.Scorecard.Grade = GradeForScore(out.Scorecard.Overall)
+			}
+			out.Scorecard.Capped = true
+			out.Scorecard.CapReason = fmt.Sprintf("Collection failed for %d/%d cluster(s)", failedClusters, len(out.Clusters))
+		}
+	}
 	out.Warnings = dedupeStrings(out.Warnings)
 	out.SkippedRules = dedupeStrings(out.SkippedRules)
 	return out
@@ -242,11 +289,24 @@ func RunMultiCluster(ctx context.Context, mc *k8s.MultiClient, namespace string,
 
 // EvaluateGate checks CI/CD exit gate thresholds and returns the standardized exit code:
 //   - 0: Passed all gates
+//   - 1: Cluster collection failed (unreachable/auth/timeout)
 //   - 2: Failed --fail-on severity threshold
 //   - 3: Failed --min-score threshold
 func EvaluateGate(rep *MultiDiagReport, failOn string, minScore int) (int, string) {
 	if rep == nil {
 		return 0, ""
+	}
+	var failedNames []string
+	for _, cs := range rep.Clusters {
+		if strings.TrimSpace(cs.Error) != "" {
+			failedNames = append(failedNames, cs.Cluster+": "+cs.Error)
+		}
+	}
+	if len(failedNames) > 0 {
+		return 1, fmt.Sprintf("cluster collection failed (%d/%d): %s", len(failedNames), len(rep.Clusters), strings.Join(failedNames, "; "))
+	}
+	if len(rep.Clusters) > 0 && len(rep.Reports) == 0 {
+		return 1, "cluster collection produced no diagnostic reports"
 	}
 	switch strings.ToLower(strings.TrimSpace(failOn)) {
 	case "", "none", "off":

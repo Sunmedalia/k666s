@@ -11,13 +11,26 @@ import (
 )
 
 var (
+	rePEMKey     = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	reJWT        = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}`)
 	reBearer     = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}`)
-	reCredKV     = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)\s*([:=])\s*([^\s,;'"}\]]+)`)
-	reURL        = regexp.MustCompile(`https?://[^\s'"<>)}\]]+`)
+	reBasicAuth  = regexp.MustCompile(`(?i)\bBasic\s+[A-Za-z0-9+/=]{8,}`)
+	reCloudToken = regexp.MustCompile(`\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b`)
+	reCredKV     = regexp.MustCompile(`(?i)(["']?)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)\b(["']?)\s*([:=])\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s,;'"}\]]+))`)
+	reURL        = regexp.MustCompile(`(?i)\b(?:https?|postgres(?:ql)?|mysql|rediss?|mongodb(?:\+srv)?|amqps?|s3|gs|ftps?|ldaps?|nats)://[^\s'"<>)}\]]+`)
 	reIPCIDR     = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?\b`)
-	reDomainHost = regexp.MustCompile(`\b(?:[a-zA-Z0-9-]+\.)+(?:svc\.cluster\.local|cluster\.local|internal|local|corp|lan|intranet|amazonaws\.com|googleusercontent\.com|azure\.com|com|net|org|io|dev|cloud)\b`)
+	reIPv6       = regexp.MustCompile(`(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}(?:/\d{1,3})?\b|\b(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4})?(?::[0-9a-f]{1,4}){0,5}(?:/\d{1,3})?\b|::(?:[0-9a-f]{1,4}:){0,5}[0-9a-f]{1,4}(?:/\d{1,3})?\b`)
+	reDomainHost = regexp.MustCompile(`\b(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,12}\b`)
 )
+
+var nonHostExtensions = map[string]bool{
+	"yaml": true, "yml": true, "json": true, "toml": true, "xml": true,
+	"crt": true, "cer": true, "pem": true, "key": true, "pub": true, "csr": true,
+	"log": true, "txt": true, "md": true, "csv": true, "conf": true, "cfg": true, "ini": true, "env": true,
+	"go": true, "py": true, "js": true, "ts": true, "sh": true, "bash": true, "rb": true, "rs": true, "java": true,
+	"so": true, "bin": true, "exe": true, "gz": true, "tar": true, "zip": true, "tgz": true,
+	"html": true, "htm": true, "css": true, "svg": true, "png": true, "jpg": true, "pdf": true, "sock": true,
+}
 
 // PromptPayload is the structured finding payload prepared for an LLM prompt.
 type PromptPayload struct {
@@ -200,7 +213,10 @@ func (a *Anonymizer) ScrubText(text string) string {
 	}
 	out := text
 
-	// 1. Always scrub credentials / JWT / Bearer tokens first (non-restorable).
+	// 1. Always scrub credentials / PEM keys / JWT / Bearer / Basic / cloud tokens first (non-restorable).
+	out = rePEMKey.ReplaceAllStringFunc(out, func(m string) string {
+		return a.register("PEM_KEY", m, false)
+	})
 	out = reJWT.ReplaceAllStringFunc(out, func(m string) string {
 		return a.register("TOKEN", m, false)
 	})
@@ -211,24 +227,46 @@ func (a *Anonymizer) ScrubText(text string) string {
 		}
 		return a.register("SECRET", m, false)
 	})
+	out = reBasicAuth.ReplaceAllStringFunc(out, func(m string) string {
+		parts := strings.Fields(m)
+		if len(parts) == 2 {
+			return "Basic " + a.register("SECRET", parts[1], false)
+		}
+		return a.register("SECRET", m, false)
+	})
+	out = reCloudToken.ReplaceAllStringFunc(out, func(m string) string {
+		return a.register("TOKEN", m, false)
+	})
 	out = reCredKV.ReplaceAllStringFunc(out, func(m string) string {
 		sub := reCredKV.FindStringSubmatch(m)
-		if len(sub) == 4 {
-			return sub[1] + sub[2] + a.register("SECRET", sub[3], false)
+		if len(sub) == 8 {
+			q1, key, q2, sep := sub[1], sub[2], sub[3], sub[4]
+			switch {
+			case sub[5] != "":
+				return q1 + key + q2 + sep + `"` + a.register("SECRET", sub[5], false) + `"`
+			case sub[6] != "":
+				return q1 + key + q2 + sep + `'` + a.register("SECRET", sub[6], false) + `'`
+			case sub[7] != "":
+				return q1 + key + q2 + sep + a.register("SECRET", sub[7], false)
+			}
 		}
 		return a.register("SECRET", m, false)
 	})
 
-	// 2. Scrub URLs before hostnames/IPs so full URLs become single tokens.
+	// 2. Scrub URLs (HTTP(S) + DB/storage/queue schemes) before hostnames/IPs.
+	// URLs containing embedded userinfo (@), query parameters (?), or non-HTTP schemes are never restored.
 	out = reURL.ReplaceAllStringFunc(out, func(m string) string {
-		return a.register("URL", m, true)
+		lower := strings.ToLower(m)
+		isHTTP := strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+		hasSensitive := strings.Contains(m, "@") || strings.Contains(m, "?")
+		allowRestore := isHTTP && !hasSensitive
+		return a.register("URL", m, allowRestore)
 	})
 
-	// 3. Replace registered Kubernetes identifiers longest-first to avoid partial prefix corruption.
+	// 3. Replace registered Kubernetes identifiers longest-first on ASCII identifier boundaries.
 	keys := make([]string, 0, len(a.origToToken))
 	for orig := range a.origToToken {
-		// Skip single/two-char strings to avoid corrupting normal English words.
-		if len(orig) < 3 {
+		if len(orig) < 2 {
 			continue
 		}
 		keys = append(keys, orig)
@@ -241,18 +279,85 @@ func (a *Anonymizer) ScrubText(text string) string {
 	})
 	for _, orig := range keys {
 		tok := a.origToToken[orig]
-		out = strings.ReplaceAll(out, orig, tok)
+		out = replaceIdentifierBounded(out, orig, tok)
 	}
 
-	// 4. Scrub remaining IP/CIDRs and internal/external hostnames.
+	// 4. Scrub remaining IPv4/CIDR, IPv6, and internal/external hostnames.
 	out = reIPCIDR.ReplaceAllStringFunc(out, func(m string) string {
 		return a.register("IP", m, true)
 	})
+	out = reIPv6.ReplaceAllStringFunc(out, func(m string) string {
+		// Avoid matching plain HH:MM:SS timestamps (exact 2 colons, all 2-digit decimal groups).
+		if looksLikeTimestamp(m) {
+			return m
+		}
+		return a.register("IP", m, true)
+	})
 	out = reDomainHost.ReplaceAllStringFunc(out, func(m string) string {
+		if idx := strings.LastIndex(m, "."); idx >= 0 {
+			tld := strings.ToLower(m[idx+1:])
+			if nonHostExtensions[tld] {
+				return m
+			}
+		}
 		return a.register("HOST", m, true)
 	})
 
 	return out
+}
+
+func isIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+func replaceIdentifierBounded(text, old, repl string) string {
+	if old == "" || !strings.Contains(text, old) {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	i := 0
+	n := len(text)
+	m := len(old)
+	for i < n {
+		idx := strings.Index(text[i:], old)
+		if idx < 0 {
+			b.WriteString(text[i:])
+			break
+		}
+		pos := i + idx
+		leftOK := pos == 0 || !isIdentChar(text[pos-1])
+		rightOK := pos+m == n || !isIdentChar(text[pos+m])
+		b.WriteString(text[i:pos])
+		if leftOK && rightOK {
+			b.WriteString(repl)
+		} else {
+			b.WriteString(old)
+		}
+		i = pos + m
+	}
+	return b.String()
+}
+
+func looksLikeTimestamp(s string) bool {
+	if strings.Contains(s, "::") || strings.Contains(s, "/") {
+		return false
+	}
+	parts := strings.Split(s, ":")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, p := range parts {
+		if len(p) != 2 {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Deanonymize restores registered topology placeholders in LLM output while keeping credentials redacted.

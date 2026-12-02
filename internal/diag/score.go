@@ -53,7 +53,7 @@ func severityPenaltyFactor(sev Severity) float64 {
 func ComputeScorecard(findings []Finding, suppressed []Finding, stats []CheckStat, pillarWeights map[Pillar]int) Scorecard {
 	weights := DefaultPillarWeights()
 	for p, w := range pillarWeights {
-		if w > 0 {
+		if w >= 0 {
 			weights[p] = w
 		}
 	}
@@ -145,6 +145,9 @@ func ComputeScorecard(findings []Finding, suppressed []Finding, stats []CheckSta
 			key := f.GroupKey
 			if key == "" {
 				key = f.RuleID + "|" + string(f.Kind) + "|" + f.TargetID() + "|" + f.Container
+			}
+			if f.Cluster != "" {
+				key = f.Cluster + "|" + key
 			}
 			independentAvailCrit[key] = true
 		}
