@@ -1,0 +1,216 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="k666s — All-in-One Kubernetes Terminal Command Center">
+  <defs>
+    <linearGradient id="cardBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090E1C"/>
+      <stop offset="52%" stop-color="#111930"/>
+      <stop offset="100%" stop-color="#171F3A"/>
+    </linearGradient>
+    <linearGradient id="cardStroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#6366F1" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.55"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="17%" cy="50%" r="34%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#090E1C" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="86%" cy="28%" r="38%">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.20"/>
+      <stop offset="60%" stop-color="#F472B6" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#090E1C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="brandGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#89B4FA"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="hexGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="52%" stop-color="#89B4FA"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="shieldFill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1E294A" stop-opacity="0.94"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.98"/>
+    </linearGradient>
+    <linearGradient id="sweepGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.40"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.02"/>
+    </linearGradient>
+    <pattern id="dotGrid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#475582" opacity="0.28"/>
+    </pattern>
+    <filter id="logoGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="6" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="cardClip">
+      <rect x="4" y="4" width="1192" height="332" rx="22"/>
+    </clipPath>
+  </defs>
+
+  <!-- Main Banner Card -->
+  <rect x="4" y="4" width="1192" height="332" rx="22" fill="url(#cardBg)"/>
+  <g clip-path="url(#cardClip)">
+    <rect x="4" y="4" width="1192" height="332" fill="url(#dotGrid)"/>
+    <rect x="4" y="4" width="1192" height="332" fill="url(#glowLeft)"/>
+    <rect x="4" y="4" width="1192" height="332" fill="url(#glowRight)"/>
+
+    <!-- Subtle Decorative Attack-Path / Cluster Topology Graph on Right Edge -->
+    <g opacity="0.34" stroke-linecap="round">
+      <line x1="935" y1="68"  x2="1040" y2="112" stroke="#38BDF8" stroke-width="1.6" stroke-dasharray="4 5"/>
+      <line x1="1040" y1="112" x2="1128" y2="74"  stroke="#818CF8" stroke-width="1.6"/>
+      <line x1="1040" y1="112" x2="1088" y2="188" stroke="#FB7185" stroke-width="1.8" stroke-dasharray="5 5"/>
+      <line x1="1088" y1="188" x2="1146" y2="236" stroke="#FB7185" stroke-width="1.8"/>
+      <line x1="974"  y1="198" x2="1088" y2="188" stroke="#34D399" stroke-width="1.4"/>
+      <line x1="1128" y1="74"  x2="1160" y2="154" stroke="#38BDF8" stroke-width="1.3" opacity="0.6"/>
+      <circle cx="935"  cy="68"  r="4.5" fill="#38BDF8"/>
+      <circle cx="1040" cy="112" r="6"   fill="#89B4FA"/>
+      <circle cx="1128" cy="74"  r="5"   fill="#A78BFA"/>
+      <circle cx="974"  cy="198" r="4.5" fill="#34D399"/>
+      <circle cx="1088" cy="188" r="6.5" fill="#FB7185"/>
+      <circle cx="1146" cy="236" r="5"   fill="#FBBF24"/>
+      <circle cx="1160" cy="154" r="4"   fill="#38BDF8"/>
+    </g>
+
+    <!-- Subtle Top Accent Line -->
+    <rect x="4" y="4" width="1192" height="3" fill="url(#brandGrad)" opacity="0.85"/>
+  </g>
+  <rect x="5" y="5" width="1190" height="330" rx="21" fill="none" stroke="url(#cardStroke)" stroke-width="2"/>
+
+  <!-- Left Emblem (Scaled k666s Hexagonal Shield) -->
+  <g transform="translate(56, 56) scale(0.445)">
+    <g stroke="#334168" stroke-width="2" opacity="0.45">
+      <circle cx="256" cy="256" r="212" fill="none" stroke-dasharray="7 11"/>
+    </g>
+    <g stroke="#475582" stroke-width="3.5" stroke-linecap="round" opacity="0.8">
+      <line x1="256" y1="58"  x2="256" y2="102"/>
+      <line x1="428" y1="158" x2="390" y2="180"/>
+      <line x1="428" y1="354" x2="390" y2="332"/>
+      <line x1="256" y1="454" x2="256" y2="410"/>
+      <line x1="84"  y1="354" x2="122" y2="332"/>
+      <line x1="84"  y1="158" x2="122" y2="180"/>
+    </g>
+    <circle cx="256" cy="58"  r="12" fill="#38BDF8"/>
+    <circle cx="428" cy="158" r="11" fill="#34D399"/>
+    <circle cx="428" cy="354" r="12" fill="#FB7185"/>
+    <circle cx="256" cy="454" r="11" fill="#A78BFA"/>
+    <circle cx="84"  cy="354" r="11" fill="#FBBF24"/>
+    <circle cx="84"  cy="158" r="12" fill="#89B4FA"/>
+
+    <polygon
+      points="256,94 396,175 396,337 256,418 116,337 116,175"
+      fill="url(#shieldFill)"
+      stroke="url(#hexGrad)"
+      stroke-width="11"
+      stroke-linejoin="round"
+      filter="url(#logoGlow)"
+    />
+    <polygon
+      points="256,118 376,187 376,325 256,394 136,325 136,187"
+      fill="none"
+      stroke="#38BDF8"
+      stroke-opacity="0.25"
+      stroke-width="2.5"
+      stroke-linejoin="round"
+    />
+    <path d="M 256 256 L 256 140 A 116 116 0 0 1 356 198 Z" fill="url(#sweepGrad)"/>
+    <circle cx="192" cy="186" r="5.5" fill="#FB7185"/>
+    <circle cx="211" cy="186" r="5.5" fill="#FBBF24"/>
+    <circle cx="230" cy="186" r="5.5" fill="#34D399"/>
+    <line x1="176" y1="203" x2="336" y2="203" stroke="#334168" stroke-width="2.5" stroke-linecap="round"/>
+    <polyline
+      points="178,236 218,268 178,300"
+      fill="none"
+      stroke="url(#hexGrad)"
+      stroke-width="17"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <text
+      x="234"
+      y="294"
+      font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+      font-size="65"
+      font-weight="800"
+      letter-spacing="-2"
+      fill="#F8FAFC"
+    >666</text>
+    <rect x="178" y="324" width="66" height="10" rx="5" fill="#34D399"/>
+    <rect x="256" y="324" width="42" height="10" rx="5" fill="#38BDF8" opacity="0.88"/>
+    <rect x="308" y="324" width="26" height="10" rx="5" fill="#FB7185"/>
+  </g>
+
+  <!-- Right Copy Block -->
+  <!-- Eyebrow Pill -->
+  <g transform="translate(318, 52)">
+    <rect x="0" y="0" width="382" height="28" rx="14" fill="#172342" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="1.2"/>
+    <circle cx="17" cy="14" r="4" fill="#34D399"/>
+    <text
+      x="30"
+      y="18.5"
+      font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+      font-size="11.5"
+      font-weight="600"
+      letter-spacing="0.6"
+      fill="#93C5FD"
+    >v0.1.0 · SINGLE GO BINARY · ZERO KUBECTL</text>
+  </g>
+
+  <!-- Main Wordmark -->
+  <text
+    x="316"
+    y="152"
+    font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif"
+    font-size="76"
+    font-weight="800"
+    letter-spacing="-2"
+    fill="#F8FAFC"
+  >k<tspan fill="url(#brandGrad)">666</tspan>s</text>
+
+  <!-- Subtitle -->
+  <text
+    x="318"
+    y="194"
+    font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif"
+    font-size="22"
+    font-weight="600"
+    fill="#E2E8F0"
+  >All-in-One Kubernetes Terminal Command Center</text>
+
+  <!-- Sub-description -->
+  <text
+    x="318"
+    y="224"
+    font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif"
+    font-size="15"
+    font-weight="400"
+    fill="#94A3B8"
+  >Real-Time TUI  •  51-Rule Diagnostics  •  RBAC Attack Path Graph  •  IR &amp; eBPF Forensics</text>
+
+  <!-- 4 Feature Highlight Pills -->
+  <g transform="translate(318, 254)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">
+    <!-- Pill 1: TUI & Logs -->
+    <rect x="0" y="0" width="214" height="34" rx="10" fill="#131E3A" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="1.2"/>
+    <circle cx="16" cy="17" r="4.5" fill="#38BDF8"/>
+    <text x="29" y="21.5" fill="#E0F2FE">Watch TUI · Stern Logs</text>
+
+    <!-- Pill 2: Diagnostics -->
+    <rect x="226" y="0" width="204" height="34" rx="10" fill="#131E3A" stroke="#34D399" stroke-opacity="0.45" stroke-width="1.2"/>
+    <circle cx="242" cy="17" r="4.5" fill="#34D399"/>
+    <text x="255" y="21.5" fill="#D1FAE5">51 Doctor Rules · AI</text>
+
+    <!-- Pill 3: RBAC Graph -->
+    <rect x="442" y="0" width="192" height="34" rx="10" fill="#131E3A" stroke="#FB7185" stroke-opacity="0.45" stroke-width="1.2"/>
+    <circle cx="458" cy="17" r="4.5" fill="#FB7185"/>
+    <text x="471" y="21.5" fill="#FFE4E6">RBAC Attack Graph</text>
+
+    <!-- Pill 4: IR & eBPF -->
+    <rect x="646" y="0" width="198" height="34" rx="10" fill="#131E3A" stroke="#A78BFA" stroke-opacity="0.45" stroke-width="1.2"/>
+    <circle cx="662" cy="17" r="4.5" fill="#A78BFA"/>
+    <text x="675" y="21.5" fill="#EDE9FE">IR Forensics · eBPF</text>
+  </g>
+</svg>
