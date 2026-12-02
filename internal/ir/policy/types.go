@@ -151,11 +151,11 @@ type ExceptionSpec struct {
 	MatchLabels map[string]string `json:"matchLabels,omitempty" yaml:"matchLabels,omitempty"`
 }
 
-// ControlScore reports pass/fail/excepted status for one framework control.
+// ControlScore reports pass/fail/excepted/skipped status for one framework control.
 type ControlScore struct {
 	ControlID string   `json:"controlID"`
 	Name      string   `json:"name"`
-	Status    string   `json:"status"` // "PASSED", "FAILED", "EXCEPTED"
+	Status    string   `json:"status"` // "PASSED", "FAILED", "EXCEPTED", "SKIPPED"
 	Failed    int      `json:"failedCount"`
 	Excepted  int      `json:"exceptedCount"`
 	RuleIDs   []string `json:"ruleIDs,omitempty"`
@@ -170,6 +170,7 @@ type FrameworkScore struct {
 	Passed        int            `json:"passed"`
 	Failed        int            `json:"failed"`
 	Excepted      int            `json:"excepted"`
+	Skipped       int            `json:"skipped,omitempty"`
 	ScorePercent  float64        `json:"scorePercent"`
 	Controls      []ControlScore `json:"controls,omitempty"`
 }

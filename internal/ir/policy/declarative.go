@@ -46,7 +46,10 @@ func (d *DeclarativeEvaluator) Supports(rule *SecurityRule) bool {
 }
 
 func (d *DeclarativeEvaluator) Compile(rule *SecurityRule) error {
-	if rule == nil || rule.Spec.Match.Declarative == nil {
+	if rule == nil {
+		return fmt.Errorf("declarative rule is nil")
+	}
+	if rule.Spec.Match.Declarative == nil {
 		return fmt.Errorf("declarative rule %q missing declarative matcher", rule.Metadata.ID)
 	}
 	return validateDeclarativeMatcher(rule.Spec.Match.Declarative)
@@ -144,87 +147,120 @@ func evalGenericMatcher(m *DeclarativeMatcher, obj map[string]any) bool {
 	if m == nil {
 		return false
 	}
+	// Evaluate ALL populated clauses with strict AND semantics (never short-circuit-return true on the first clause).
+	hasClause := false
+
 	if len(m.AllOf) > 0 {
+		hasClause = true
 		for _, sub := range m.AllOf {
 			if !evalGenericMatcher(sub, obj) {
 				return false
 			}
 		}
-		return true
 	}
 	if len(m.AnyOf) > 0 {
+		hasClause = true
+		matched := false
 		for _, sub := range m.AnyOf {
 			if evalGenericMatcher(sub, obj) {
-				return true
+				matched = true
+				break
 			}
 		}
-		return false
+		if !matched {
+			return false
+		}
 	}
 	if m.Not != nil {
-		return !evalGenericMatcher(m.Not, obj)
+		hasClause = true
+		if evalGenericMatcher(m.Not, obj) {
+			return false
+		}
 	}
 	if m.AnyContainer != nil {
+		hasClause = true
 		ps := findPodSpecMap(obj)
 		if ps == nil {
 			return false
 		}
+		matched := false
 		for _, f := range []string{"initContainers", "containers", "ephemeralContainers"} {
 			for _, rawC := range extractSlice(ps[f]) {
 				if cm := extractMap(rawC); cm != nil && evalGenericMatcher(m.AnyContainer, cm) {
-					return true
+					matched = true
+					break
 				}
 			}
+			if matched {
+				break
+			}
 		}
-		return false
+		if !matched {
+			return false
+		}
 	}
 	if m.AnyVolume != nil {
+		hasClause = true
 		ps := findPodSpecMap(obj)
 		if ps == nil {
 			return false
 		}
+		matched := false
 		for _, rawV := range extractSlice(ps["volumes"]) {
 			if vm := extractMap(rawV); vm != nil && evalGenericMatcher(m.AnyVolume, vm) {
-				return true
+				matched = true
+				break
 			}
 		}
-		return false
-	}
-	if m.Field == "" {
-		return false
-	}
-	val, found := lookupFieldPath(obj, m.Field)
-	if m.Exists != nil {
-		return found == *m.Exists
-	}
-	if !found {
-		return false
-	}
-	if m.Equals != nil {
-		return fmt.Sprintf("%v", val) == fmt.Sprintf("%v", m.Equals)
-	}
-	if m.NotEquals != nil {
-		return fmt.Sprintf("%v", val) != fmt.Sprintf("%v", m.NotEquals)
-	}
-	if m.Contains != "" {
-		return strings.Contains(fmt.Sprintf("%v", val), m.Contains)
-	}
-	if m.Regex != "" {
-		re, err := getCachedRegex(m.Regex)
-		if err != nil {
+		if !matched {
 			return false
 		}
-		return re.MatchString(fmt.Sprintf("%v", val))
 	}
-	if len(m.In) > 0 {
-		s := fmt.Sprintf("%v", val)
-		for _, candidate := range m.In {
-			if s == candidate {
+	if m.Field != "" {
+		hasClause = true
+		val, found := lookupFieldPath(obj, m.Field)
+		hasValueOp := m.Equals != nil || m.NotEquals != nil || m.Contains != "" || m.Regex != "" || len(m.In) > 0
+		if m.Exists != nil {
+			if found != *m.Exists {
+				return false
+			}
+			if !*m.Exists && !hasValueOp {
 				return true
 			}
 		}
-		return false
+		if !found {
+			return false
+		}
+		if m.Equals != nil && fmt.Sprintf("%v", val) != fmt.Sprintf("%v", m.Equals) {
+			return false
+		}
+		if m.NotEquals != nil && fmt.Sprintf("%v", val) == fmt.Sprintf("%v", m.NotEquals) {
+			return false
+		}
+		if m.Contains != "" && !strings.Contains(fmt.Sprintf("%v", val), m.Contains) {
+			return false
+		}
+		if m.Regex != "" {
+			re, err := getCachedRegex(m.Regex)
+			if err != nil || !re.MatchString(fmt.Sprintf("%v", val)) {
+				return false
+			}
+		}
+		if len(m.In) > 0 {
+			s := fmt.Sprintf("%v", val)
+			inMatch := false
+			for _, candidate := range m.In {
+				if s == candidate {
+					inMatch = true
+					break
+				}
+			}
+			if !inMatch {
+				return false
+			}
+		}
 	}
-	return true
+	return hasClause
 }
 
 func lookupFieldPath(obj map[string]any, fieldPath string) (any, bool) {

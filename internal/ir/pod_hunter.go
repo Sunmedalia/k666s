@@ -10,6 +10,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k666s/internal/ir/policy"
 	"k666s/internal/k8s"
 )
 
@@ -21,6 +22,7 @@ type PodHuntOptions struct {
 	SuspiciousOnly    bool     // Only hunt Pods flagged in SuspiciousSet
 	SuspiciousSet     map[string]bool
 	IOC               *IOCQuery
+	RuntimePack       *policy.RuntimeSignaturePack
 	Concurrency       int
 	PerPodTimeout     time.Duration
 	ExecMode          string // "exec" (default read-only) or "ephemeral" (explicit opt-in)
@@ -51,10 +53,12 @@ func buildCollectorScript(fsPrefix string, useHostProcDirectly bool, customPaths
 	var b strings.Builder
 	b.WriteString("set +e\n")
 	b.WriteString("echo '" + markerProcs + "'\n")
-	b.WriteString(fmt.Sprintf(`meta_buf=""
+	b.WriteString(fmt.Sprintf(`self_pid="$$"
+meta_buf=""
 for p in %s/[0-9]*; do
   [ -d "$p" ] || continue
   pid="${p##*/}"
+  [ "$pid" = "$self_pid" ] && continue
   ppid="" ; uid="" ; capeff="" ; nnp="" ; seccomp=""
   if [ -r "$p/status" ]; then
     while IFS= read -r line; do
@@ -67,6 +71,7 @@ for p in %s/[0-9]*; do
       esac
     done < "$p/status"
   fi
+  [ "$ppid" = "$self_pid" ] && continue
   exe=""
   if command -v readlink >/dev/null 2>&1; then
     exe=$(readlink "$p/exe" 2>/dev/null | tr '\r\n|' '   ')
@@ -220,7 +225,7 @@ head -n 80 %s/modules 2>/dev/null || true
 		b.WriteString("echo '" + markerCustomPaths + "'\n")
 		for _, cp := range customPaths {
 			cp = strings.TrimSpace(cp)
-			if cp == "" || !strings.HasPrefix(cp, "/") || strings.ContainsAny(cp, "'\"`$;&|\r\n") {
+			if cp == "" || !strings.HasPrefix(cp, "/") || strings.ContainsAny(cp, "'\"`$;&|\\\r\n") {
 				continue
 			}
 			full := fsPrefix + cp
@@ -234,6 +239,8 @@ head -n 80 %s/modules 2>/dev/null || true
 // inside a cdebug-style EphemeralContainer sharing the target container's PID namespace.
 // It locates the target workload's main PID and traverses /proc/<target-pid>/root read-only
 // so distroless/scratch containers without /bin/sh can be inspected thoroughly.
+// If /proc/<target-pid>/root is unreadable (e.g. UID mismatch under PSA restricted), it emits
+// an explicit error marker rather than silently scanning the debug container's own rootfs.
 func buildEphemeralTargetCollectorScript(customPaths []string) string {
 	var b strings.Builder
 	b.WriteString("set +e\n")
@@ -243,16 +250,19 @@ for p in /proc/[0-9]*; do
   [ -d "$p" ] || continue
   pid="${p##*/}"
   [ "$pid" = "$self_pid" ] && continue
-  cmd=$(tr '\0\r\n' '   ' < "$p/cmdline" 2>/dev/null | cut -c1-120)
-  case "$cmd" in *K666S_PROCS*) continue ;; esac
-  if [ -r "$p/root" ]; then
+  if [ -r "$p/root" ] && [ -d "$p/root" ]; then
     if [ -z "$target_pid" ] || [ "$pid" -lt "$target_pid" ] 2>/dev/null; then
       target_pid="$pid"
     fi
   fi
 done
 fs_prefix=""
-[ -n "$target_pid" ] && [ -d "/proc/$target_pid/root" ] && fs_prefix="/proc/$target_pid/root"
+if [ -n "$target_pid" ] && [ -r "/proc/$target_pid/root" ] && [ -d "/proc/$target_pid/root" ]; then
+  fs_prefix="/proc/$target_pid/root"
+else
+  echo '` + markerEphemeralErr + `'
+  echo 'target container /proc/<pid>/root unreadable (UID mismatch or PSA restricted); re-run with --debug-profile=forensic or --deep-node'
+fi
 `)
 	// Delegate to the standard collector logic using $fs_prefix dynamically for files/persistence
 	// while reading /proc directly from the shared PID/net namespace.
@@ -269,6 +279,11 @@ fs_prefix=""
 		} else {
 			body = body[:idx]
 		}
+	}
+	// Guard filesystem / hashes / persistence / custom-path inspection on [ -n "$fs_prefix" ] so we
+	// NEVER silently scan the busybox debug container's own rootfs when /proc/<pid>/root is unreadable.
+	if idx := strings.Index(body, "echo '"+markerFiles+"'"); idx >= 0 {
+		body = body[:idx] + "if [ -n \"$fs_prefix\" ]; then\n" + body[idx:] + "fi\n"
 	}
 	b.WriteString(body)
 	return b.String()
@@ -549,9 +564,19 @@ func executePodTargetsWithOptions(ctx context.Context, targets []podTarget, opts
 			res.FileHashes = parsed.FileHashes
 			res.Persistence = parsed.Persistence
 			res.KernelModules = parsed.KernelModules
-			res.Alerts = EvaluateRuntimeArtifacts(&res, ioc)
+			if len(parsed.CollectorErrors) > 0 {
+				note := strings.Join(parsed.CollectorErrors, "; ")
+				if res.Error != "" {
+					res.Error = res.Error + "; " + note
+				} else {
+					res.Error = note
+				}
+			}
+			res.Alerts = EvaluateRuntimeArtifactsWithPack(&res, ioc, opts.RuntimePack)
 			if len(res.Alerts) > 0 {
 				res.Status = fmt.Sprintf("ALERTS (%d)", len(res.Alerts))
+			} else if len(parsed.CollectorErrors) > 0 {
+				res.Status = "Partial (rootfs unreadable)"
 			} else if res.CollectionMode == "ephemeral" {
 				res.Status = "OK (ephemeral)"
 			} else {

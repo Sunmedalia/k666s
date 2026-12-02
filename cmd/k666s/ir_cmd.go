@@ -4,8 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -14,6 +18,22 @@ import (
 	"k666s/internal/ir/policy"
 	"k666s/internal/k8s"
 )
+
+func irSignalContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := context.WithTimeout(sigCtx, timeout)
+	return ctx, func() {
+		cancel()
+		stop()
+	}
+}
+
+func shortHex(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
 
 func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra.Command {
 	var (
@@ -73,7 +93,7 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 			if err != nil {
 				return err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := irSignalContext(30 * time.Second)
 			defer cancel()
 
 			rep := ir.ScanMultiClusterWithOptions(ctx, mc, *namespace, ir.ScanOptions{
@@ -119,6 +139,8 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 		huntDuration          time.Duration
 		huntEBPFImage         string
 		huntStrictEBPF        bool
+		huntAllowPrivFallback bool
+		huntPolicyDir         string
 		huntProbeImage        string
 		huntProbeNS           string
 		huntIOCIPs            []string
@@ -137,19 +159,42 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 		Use:   "hunt",
 		Short: "Run concurrent Multi-Pod runtime triage and/or Multi-Node deep host probe with IOC matching",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			needsMutate := huntDeepNode || huntEphemeralFallback || strings.EqualFold(strings.TrimSpace(huntExecMode), "ephemeral")
+			usesEphemeral := huntEphemeralFallback || strings.EqualFold(strings.TrimSpace(huntExecMode), "ephemeral")
+			needsMutate := huntDeepNode || usesEphemeral
 			if needsMutate && *readOnly {
 				return k8s.ErrReadOnly
+			}
+			if usesEphemeral {
+				fmt.Fprintln(os.Stderr, "WARN: Kubernetes ephemeral containers are permanently recorded in pod.spec.ephemeralContainers and cannot be deleted without recreating the Pod.")
 			}
 			cfg, err := ir.LoadIRConfig(irConfigPath)
 			if err != nil {
 				return err
 			}
+			var runtimePack *policy.RuntimeSignaturePack
+			polDir := huntPolicyDir
+			if polDir == "" {
+				polDir = cfg.PolicyDir
+			}
+			if polDir != "" {
+				rp, rperr := policy.LoadBuiltinRuntimePack(polDir)
+				if rperr != nil {
+					return fmt.Errorf("load runtime signatures from %q: %w", polDir, rperr)
+				}
+				runtimePack = rp
+			}
 			mc, err := buildMC(*readOnly && !needsMutate)
 			if err != nil {
 				return err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			overallTimeout := 120 * time.Second
+			if huntDeepNode && huntDuration > 30*time.Second {
+				scaled := huntDuration*3 + 60*time.Second
+				if scaled > overallTimeout {
+					overallTimeout = scaled
+				}
+			}
+			ctx, cancel := irSignalContext(overallTimeout)
 			defer cancel()
 
 			cliIOC := &ir.IOCQuery{
@@ -198,16 +243,18 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 				probeImg := cfg.ResolveProbeImage(huntProbeImage, cmd.Flags().Changed("probe-image"))
 				ebpfImg := cfg.ResolveEBPFImage(huntEBPFImage, cmd.Flags().Changed("ebpf-image"))
 				nodeRes := ir.HuntNodesDeep(ctx, mc, ir.NodeHuntOptions{
-					NodeNames:      huntNodes,
-					ProbeNamespace: probeNS,
-					ProbeImage:     probeImg,
-					Mode:           huntNodeMode,
-					Duration:       huntDuration,
-					EBPFImage:      ebpfImg,
-					StrictEBPF:     huntStrictEBPF,
-					IOC:            ioc,
-					Concurrency:    nodeConc,
-					PerNodeTimeout: nodeTimeout,
+					NodeNames:               huntNodes,
+					ProbeNamespace:          probeNS,
+					ProbeImage:              probeImg,
+					Mode:                    huntNodeMode,
+					Duration:                huntDuration,
+					EBPFImage:               ebpfImg,
+					StrictEBPF:              huntStrictEBPF,
+					AllowPrivilegedFallback: huntAllowPrivFallback,
+					IOC:                     ioc,
+					RuntimePack:             runtimePack,
+					Concurrency:             nodeConc,
+					PerNodeTimeout:          nodeTimeout,
 				})
 				allResults = append(allResults, nodeRes...)
 			} else {
@@ -224,6 +271,7 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 					SuspiciousOnly:    huntSuspiciousOnly,
 					SuspiciousSet:     suspSet,
 					IOC:               ioc,
+					RuntimePack:       runtimePack,
 					Concurrency:       huntConcurrency,
 					PerPodTimeout:     huntTimeout,
 					ExecMode:          huntExecMode,
@@ -251,10 +299,12 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 	huntCmd.Flags().StringVar(&huntDebugProfile, "debug-profile", k8s.DebugProfileAuto, "Ephemeral debug SecurityContext profile: auto (PSA restricted-safe) or forensic (adds SYS_PTRACE if allowed)")
 	huntCmd.Flags().StringSliceVar(&huntNodes, "nodes", nil, "Target Node names for --deep-node probe (default: all nodes)")
 	huntCmd.Flags().BoolVar(&huntDeepNode, "deep-node", false, "Opt-in: launch ephemeral read-only /host or CO-RE eBPF probe pods on Nodes (auto-deleted)")
-	huntCmd.Flags().StringVar(&huntNodeMode, "node-mode", "static", "Deep node probe mode: static (default RO /host /proc) or ebpf (short-window CO-RE eBPF with auto-fallback)")
+	huntCmd.Flags().StringVar(&huntNodeMode, "node-mode", "static", "Deep node probe mode: static (default RO /host /proc) or ebpf (short-window CO-RE eBPF)")
 	huntCmd.Flags().DurationVar(&huntDuration, "duration", 20*time.Second, "Short-lived observation window for --node-mode=ebpf")
 	huntCmd.Flags().StringVar(&huntEBPFImage, "ebpf-image", ir.DefaultEBPFImage, "CO-RE eBPF collector image for --node-mode=ebpf (private registry supported via ir.yaml)")
-	huntCmd.Flags().BoolVar(&huntStrictEBPF, "strict-ebpf", false, "Fail explicitly instead of degrading to static /proc probe if kernel < 5.8 or BTF unavailable")
+	huntCmd.Flags().BoolVar(&huntStrictEBPF, "strict-ebpf", false, "Fail explicitly if kernel < 5.8 or BTF unavailable")
+	huntCmd.Flags().BoolVar(&huntAllowPrivFallback, "allow-privileged-fallback", false, "Opt-in: allow --node-mode=ebpf to fall back to a privileged:true static /host probe when eBPF/BTF is unavailable")
+	huntCmd.Flags().StringVar(&huntPolicyDir, "policy-dir", "", "Directory or YAML file of custom RuntimeSignaturePack rules")
 	huntCmd.Flags().StringVar(&huntProbeImage, "probe-image", ir.DefaultProbeImage, "Container image for --deep-node static probe (use a node-cached image in air-gapped clusters)")
 	huntCmd.Flags().StringVar(&huntProbeNS, "probe-namespace", ir.DefaultProbeNamespace, "Namespace for ephemeral --deep-node probe pods")
 	huntCmd.Flags().StringSliceVar(&huntIOCIPs, "ioc-ip", nil, "IOC IP addresses or CIDRs to match in active sockets")
@@ -291,12 +341,14 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 				if err != nil {
 					return err
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				ctx, cancel := irSignalContext(25 * time.Second)
 				defer cancel()
 
-				rep := ir.ScanMultiCluster(ctx, mc, *namespace, tlSince)
+				rep := ir.ScanMultiClusterWithOptions(ctx, mc, *namespace, ir.ScanOptions{
+					Window:              tlSince,
+					IncludeNormalEvents: tlNormalEvents,
+				})
 				snapEvents = rep.Timeline
-				_ = tlNormalEvents // reserved for extended live snapshot options
 			}
 
 			var auditEvents []ir.TimelineEvent
@@ -396,6 +448,9 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 			if needsMutate && *readOnly {
 				return k8s.ErrReadOnly
 			}
+			if collectEphemeralFallback {
+				fmt.Fprintln(os.Stderr, "WARN: --ephemeral-fallback permanently appends an ephemeralContainer entry to pod.spec if fallback is triggered.")
+			}
 			ns, pod, err := splitNSTarget(args[0], *namespace)
 			if err != nil {
 				return err
@@ -422,20 +477,23 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 				Archive:           collectArchive,
 			}
 
+			var outMu sync.Mutex
 			printManifest := func(man *ir.EvidenceManifest) {
+				outMu.Lock()
+				defer outMu.Unlock()
 				fmt.Printf("OK: [%s] Collected %d evidence artifact(s) with SHA256SUMS -> %s\n", man.Cluster, len(man.Files), man.BundleDir)
 				if man.ArchivePath != "" {
-					fmt.Printf("  ARCHIVE: %s (sha256=%s...)\n", man.ArchivePath, man.ArchiveSHA256[:16])
+					fmt.Printf("  ARCHIVE: %s (sha256=%s...)\n", man.ArchivePath, shortHex(man.ArchiveSHA256, 16))
 				}
 				for f, h := range man.Files {
-					fmt.Printf("  %s  %s\n", h[:16]+"...", f)
+					fmt.Printf("  %s  %s\n", shortHex(h, 16)+"...", f)
 				}
 				for _, w := range man.Warnings {
 					fmt.Printf("  WARN: %s\n", w)
 				}
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			ctx, cancel := irSignalContext(60 * time.Second)
 			defer cancel()
 
 			if allContexts || len(contexts) > 0 {
@@ -535,7 +593,10 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 				DetachFromServices: quarDetachLabels,
 				CNINativeDeny:      quarCNINativeDeny,
 			}
+			var outMu sync.Mutex
 			printQuarResult := func(cluster string, res *k8s.QuarantineResult) {
+				outMu.Lock()
+				defer outMu.Unlock()
 				verifyTag := "UNVERIFIED (review warnings)"
 				if res.Verified {
 					verifyTag = "VERIFIED"
@@ -566,7 +627,7 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 				}
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			ctx, cancel := irSignalContext(25 * time.Second)
 			defer cancel()
 
 			if allContexts || len(contexts) > 0 {
@@ -616,7 +677,7 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 			if err != nil {
 				return err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := irSignalContext(20 * time.Second)
 			defer cancel()
 
 			if allContexts || len(contexts) > 0 {
@@ -624,11 +685,14 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 				if err != nil {
 					return err
 				}
+				var outMu sync.Mutex
 				errs := mc.ForEachCluster(ctx, 4, 15*time.Second, func(cctx context.Context, cluster string, cl *k8s.Client) error {
 					if uerr := cl.UnquarantinePod(cctx, ns, pod); uerr != nil {
 						return uerr
 					}
+					outMu.Lock()
 					fmt.Printf("OK: [%s] Unquarantined %s/%s\n", cluster, ns, pod)
+					outMu.Unlock()
 					return nil
 				})
 				if len(errs) > 0 {
@@ -662,7 +726,7 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 			if err != nil {
 				return err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := irSignalContext(20 * time.Second)
 			defer cancel()
 
 			if allContexts || len(contexts) > 0 {
@@ -670,11 +734,14 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 				if err != nil {
 					return err
 				}
+				var outMu sync.Mutex
 				errs := mc.ForEachCluster(ctx, 4, 15*time.Second, func(cctx context.Context, cluster string, cl *k8s.Client) error {
 					if serr := cl.SuspendCronJob(cctx, ns, name, true); serr != nil {
 						return serr
 					}
+					outMu.Lock()
 					fmt.Printf("OK: [%s] Suspended CronJob %s/%s\n", cluster, ns, name)
+					outMu.Unlock()
 					return nil
 				})
 				if len(errs) > 0 {
@@ -707,17 +774,20 @@ func newIRCommand(kubeconfig, ctxName, namespace *string, readOnly *bool) *cobra
 			if err != nil {
 				return err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := irSignalContext(20 * time.Second)
 			defer cancel()
 
 			var total atomic.Int64
+			var outMu sync.Mutex
 			errs := mc.ForEachCluster(ctx, 4, 15*time.Second, func(cctx context.Context, cluster string, cl *k8s.Client) error {
 				n, cerr := cl.CleanupProbePods(cctx, "all")
 				if cerr != nil {
 					return cerr
 				}
 				total.Add(int64(n))
+				outMu.Lock()
 				fmt.Printf("  [%s] cleaned up %d probe pod(s)\n", cluster, n)
+				outMu.Unlock()
 				return nil
 			})
 			for _, e := range errs {

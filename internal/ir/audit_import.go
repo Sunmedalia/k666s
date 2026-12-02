@@ -27,8 +27,15 @@ type AuditImportOptions struct {
 	Since        time.Time // exclude events older than Since when non-zero
 	HighRiskOnly bool      // only retain medium/high/critical security-relevant audit actions
 	CaptureRaw   bool      // retain matched raw JSON lines (capped) for forensic bundle export
-	MaxEvents    int       // optional event cap (0 = unlimited)
+	MaxEvents    int       // event cap (<= 0 defaults to 100,000 to prevent OOM on huge audit logs)
 }
+
+const (
+	defaultMaxAuditEvents     = 100000
+	maxAuditDecompressedBytes = 256 * 1024 * 1024 // 256 MiB decompressed cap per audit file (anti gzip-bomb)
+	maxForbiddenTrackerKeys   = 10000
+	maxForbiddenTargetsPerKey = 32
+)
 
 // AuditImportStats reports streaming ingestion metrics.
 type AuditImportStats struct {
@@ -82,16 +89,26 @@ func ImportAuditLogs(path string, opts AuditImportOptions) ([]TimelineEvent, [][
 	}
 
 	var files []string
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, nil, AuditImportStats{}, fmt.Errorf("stat audit log %q: %w", path, err)
 	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, AuditImportStats{}, fmt.Errorf("refusing to import symlink audit log path %q", path)
+	}
 	if !info.IsDir() {
+		if !info.Mode().IsRegular() {
+			return nil, nil, AuditImportStats{}, fmt.Errorf("audit log path %q is not a regular file", path)
+		}
 		files = []string{path}
 	} else {
 		if err := filepath.WalkDir(path, func(p string, d fs.DirEntry, werr error) error {
 			if werr != nil || d.IsDir() {
 				return werr
+			}
+			// Skip symlinks, FIFOs, sockets, and device files safely.
+			if !d.Type().IsRegular() {
+				return nil
 			}
 			lower := strings.ToLower(p)
 			if strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".jsonl") ||
@@ -103,6 +120,11 @@ func ImportAuditLogs(path string, opts AuditImportOptions) ([]TimelineEvent, [][
 			return nil, nil, AuditImportStats{}, err
 		}
 		sort.Strings(files)
+	}
+
+	maxEvents := opts.MaxEvents
+	if maxEvents <= 0 {
+		maxEvents = defaultMaxAuditEvents
 	}
 
 	var (
@@ -163,28 +185,8 @@ func ImportAuditLogs(path string, opts AuditImportOptions) ([]TimelineEvent, [][
 				statusCode = ev.ResponseStatus.Code
 			}
 
-			// Track 403 Forbidden RBAC enumeration bursts even before HighRiskOnly filtering
-			if statusCode == 403 {
-				stats.Forbidden403++
-				key := actor + "|" + srcIP
-				st, ok := forbiddenTracker[key]
-				if !ok {
-					st = &stormTrack{actor: actor, sourceIP: srcIP, firstTime: ts, lastTime: ts, targets: map[string]bool{}}
-					forbiddenTracker[key] = st
-				}
-				st.count++
-				if ts.After(st.lastTime) {
-					st.lastTime = ts
-				}
-				if ts.Before(st.firstTime) {
-					st.firstTime = ts
-				}
-				if resType != "" {
-					st.targets[resType] = true
-				}
-			}
-
-			// Apply caller scope filters
+			// Apply caller scope filters BEFORE tracking 403 storms so unrelated cluster-wide 403s
+			// never leak into single-namespace or single-pod forensic bundles.
 			if opts.Namespace != "" && opts.Namespace != "all" && ns != "" && ns != opts.Namespace {
 				return nil
 			}
@@ -198,13 +200,38 @@ func ImportAuditLogs(path string, opts AuditImportOptions) ([]TimelineEvent, [][
 				return nil
 			}
 
+			// Track scoped 403 Forbidden RBAC enumeration bursts (bounded map size) even before HighRiskOnly filtering
+			if statusCode == 403 {
+				stats.Forbidden403++
+				key := actor + "|" + srcIP
+				st, ok := forbiddenTracker[key]
+				if !ok {
+					if len(forbiddenTracker) < maxForbiddenTrackerKeys {
+						st = &stormTrack{actor: actor, sourceIP: srcIP, firstTime: ts, lastTime: ts, targets: map[string]bool{}}
+						forbiddenTracker[key] = st
+					}
+				}
+				if st != nil {
+					st.count++
+					if ts.After(st.lastTime) {
+						st.lastTime = ts
+					}
+					if ts.Before(st.firstTime) {
+						st.firstTime = ts
+					}
+					if resType != "" && len(st.targets) < maxForbiddenTargetsPerKey {
+						st.targets[resType] = true
+					}
+				}
+			}
+
 			sev, mitre, actionLabel, tags := classifyAuditEvent(&ev, actor, resType, subRes, statusCode)
 			if opts.HighRiskOnly && sev >= SeverityLow {
 				return nil
 			}
 
 			stats.Matched++
-			if opts.MaxEvents > 0 && len(events) >= opts.MaxEvents {
+			if len(events) >= maxEvents {
 				return nil
 			}
 
@@ -302,7 +329,14 @@ func streamAuditFile(path string, handle func(line []byte) error) error {
 	}
 	defer f.Close()
 
+	if finfo, serr := f.Stat(); serr != nil {
+		return fmt.Errorf("stat open audit log %q: %w", path, serr)
+	} else if !finfo.Mode().IsRegular() {
+		return fmt.Errorf("audit log %q is not a regular file", path)
+	}
+
 	var reader io.Reader = f
+	var limited *io.LimitedReader
 	// Detect gzip either by .gz suffix or magic header 0x1f 0x8b
 	br := bufio.NewReaderSize(f, 64*1024)
 	if hdr, err := br.Peek(2); err == nil && len(hdr) == 2 && hdr[0] == 0x1f && hdr[1] == 0x8b {
@@ -311,9 +345,11 @@ func streamAuditFile(path string, handle func(line []byte) error) error {
 			return fmt.Errorf("open gzip audit log %q: %w", path, gerr)
 		}
 		defer gz.Close()
-		reader = gz
+		limited = &io.LimitedReader{R: gz, N: maxAuditDecompressedBytes + 1}
+		reader = limited
 	} else {
-		reader = br
+		limited = &io.LimitedReader{R: br, N: maxAuditDecompressedBytes + 1}
+		reader = limited
 	}
 
 	lineReader := bufio.NewReaderSize(reader, 64*1024)
@@ -322,6 +358,9 @@ func streamAuditFile(path string, handle func(line []byte) error) error {
 		line, isPrefix, err := lineReader.ReadLine()
 		if err != nil && err != io.EOF {
 			return fmt.Errorf("read audit log %q: %w", path, err)
+		}
+		if limited != nil && limited.N == 0 {
+			return fmt.Errorf("audit log %q exceeds maximum size limit (%d MiB)", path, maxAuditDecompressedBytes/(1024*1024))
 		}
 		if len(line) > 0 || isPrefix {
 			var buf []byte

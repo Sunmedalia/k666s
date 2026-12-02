@@ -202,7 +202,7 @@ func (c *Client) PreviewQuarantineImpact(ctx context.Context, namespace, podName
 		return nil, fmt.Errorf("failed to get pod %s/%s: %w", namespace, podName, err)
 	}
 	cni := c.DetectCNICapabilities(ctx)
-	conflicts := c.FindConflictingNetworkPolicies(ctx, pod)
+	conflicts, conflictErr := c.findConflictingNetworkPoliciesChecked(ctx, namespace, pod.Labels)
 
 	var warnings []string
 	if pod.Spec.HostNetwork {
@@ -211,7 +211,9 @@ func (c *Client) PreviewQuarantineImpact(ctx context.Context, namespace, podName
 	if cni.Warning != "" {
 		warnings = append(warnings, cni.Warning)
 	}
-	if len(conflicts) > 0 {
+	if conflictErr != nil {
+		warnings = append(warnings, fmt.Sprintf("Unable to list NetworkPolicies in namespace %s to verify additive allow conflicts: %v", namespace, conflictErr))
+	} else if len(conflicts) > 0 {
 		warnings = append(warnings, fmt.Sprintf("Additive NetworkPolicy conflict: %s also select this Pod and allow traffic; use --detach-from-services or --cni-native-deny for strict isolation", strings.Join(conflicts, ", ")))
 	}
 	ownerWarn := buildOwnerDetachWarning(pod)
@@ -225,7 +227,7 @@ func (c *Client) PreviewQuarantineImpact(ctx context.Context, namespace, podName
 		OwnerWarning:          ownerWarn,
 		ConntrackWarning:      "Note: pre-existing established TCP/conntrack connections may remain open until flushed or process exits",
 		CNIWarning:            strings.Join(warnings, "; "),
-		Verified:              cni.EnforcesNetworkPolicy && !pod.Spec.HostNetwork && len(conflicts) == 0,
+		Verified:              cni.EnforcesNetworkPolicy && !pod.Spec.HostNetwork && conflictErr == nil && len(conflicts) == 0,
 	}, nil
 }
 
@@ -249,18 +251,17 @@ func (c *Client) QuarantinePodWithOptions(ctx context.Context, namespace, podNam
 		hostNetWarn = "Pod uses hostNetwork=true; NetworkPolicy cannot isolate host-network traffic (cordon node or collect & delete pod)"
 	}
 
-	// Preflight Additive NetworkPolicy conflict detection BEFORE stripping labels
-	conflicts := c.FindConflictingNetworkPolicies(ctx, pod)
-
+	podLabelVal := uniqueLabelValue(podName)
 	var detachedLabels map[string]string
 	var ownerWarn string
 	labelPatch := map[string]any{
 		LabelIRQuarantined:   "true",
-		LabelIRQuarantinePod: uniqueLabelValue(podName),
+		LabelIRQuarantinePod: podLabelVal,
 	}
 	annPatch := map[string]any{
 		"k666s.io/quarantined-at": now.Format(time.RFC3339),
 	}
+	alreadyBackedUp := pod.Annotations[AnnotationQuarantineOrigLabels] != ""
 	if opts.DetachFromServices {
 		ownerWarn = buildOwnerDetachWarning(pod)
 		origLabels := make(map[string]string)
@@ -273,13 +274,31 @@ func (c *Client) QuarantinePodWithOptions(ctx context.Context, namespace, podNam
 		}
 		if len(origLabels) > 0 {
 			detachedLabels = origLabels
-			if rawOrig, merr := json.Marshal(origLabels); merr == nil {
-				annPatch[AnnotationQuarantineOrigLabels] = string(rawOrig)
+			// Preserve existing original-label backup on repeat quarantine rather than overwriting it.
+			if !alreadyBackedUp {
+				if rawOrig, merr := json.Marshal(origLabels); merr == nil {
+					annPatch[AnnotationQuarantineOrigLabels] = string(rawOrig)
+				}
 			}
 		}
 	}
 
-	podLabelVal := uniqueLabelValue(podName)
+	// Compute the Pod's effective labels AFTER our quarantine/detach patch so conflict detection
+	// accurately catches namespace-wide podSelector: {} allow policies that still match detached Pods.
+	postLabels := map[string]string{
+		LabelIRQuarantined:   "true",
+		LabelIRQuarantinePod: podLabelVal,
+	}
+	if !opts.DetachFromServices {
+		for k, v := range pod.Labels {
+			if k == LabelIRQuarantined || k == LabelIRQuarantinePod {
+				continue
+			}
+			postLabels[k] = v
+		}
+	}
+	conflicts, conflictErr := c.findConflictingNetworkPoliciesChecked(ctx, namespace, postLabels)
+
 	patchObj := map[string]any{
 		"metadata": map[string]any{
 			"labels":      labelPatch,
@@ -305,7 +324,7 @@ func (c *Client) QuarantinePodWithOptions(ctx context.Context, namespace, podNam
 		rbAnns := map[string]any{
 			"k666s.io/quarantined-at": nil,
 		}
-		if len(detachedLabels) > 0 {
+		if len(detachedLabels) > 0 && !alreadyBackedUp {
 			rbAnns[AnnotationQuarantineOrigLabels] = nil
 		}
 		rbPatch, merr := json.Marshal(map[string]any{
@@ -380,18 +399,30 @@ func (c *Client) QuarantinePodWithOptions(ctx context.Context, namespace, podNam
 			warnings = append(warnings, "CNI native deny skipped: "+nerr.Error())
 		} else if nativeName != "" {
 			cniNativePol = nativeName
+			if strings.HasPrefix(nativeName, "CalicoNetworkPolicy/") {
+				warnings = append(warnings, "Calico explicit deny policy applied in tier 'default' at order 0; verify no higher-priority Calico tier or negative-order policy overrides it")
+			}
 		}
 	}
 
-	if len(conflicts) > 0 && !opts.DetachFromServices && cniNativePol == "" {
-		warnings = append(warnings, fmt.Sprintf(
-			"Additive NetworkPolicy trap: existing policy %q also selects this Pod and permits traffic; native NetworkPolicy cannot override allow rules — re-run with --detach-from-services or --cni-native-deny",
-			strings.Join(conflicts, ", "),
-		))
+	if conflictErr != nil {
+		warnings = append(warnings, fmt.Sprintf("Unable to list NetworkPolicies in namespace %s to verify additive allow conflicts: %v", namespace, conflictErr))
+	} else if len(conflicts) > 0 && cniNativePol == "" {
+		if opts.DetachFromServices {
+			warnings = append(warnings, fmt.Sprintf(
+				"Additive NetworkPolicy trap: existing policy %q STILL selects this Pod after label detachment (e.g. podSelector: {}) and permits traffic; native NetworkPolicy cannot override allow rules — re-run with --cni-native-deny, narrow the allow policy, or cordon/delete Pod",
+				strings.Join(conflicts, ", "),
+			))
+		} else {
+			warnings = append(warnings, fmt.Sprintf(
+				"Additive NetworkPolicy trap: existing policy %q also selects this Pod and permits traffic; native NetworkPolicy cannot override allow rules — re-run with --detach-from-services or --cni-native-deny",
+				strings.Join(conflicts, ", "),
+			))
+		}
 	}
 
-	verified := cni.EnforcesNetworkPolicy && !pod.Spec.HostNetwork &&
-		(len(conflicts) == 0 || opts.DetachFromServices || cniNativePol != "")
+	verified := cni.EnforcesNetworkPolicy && !pod.Spec.HostNetwork && conflictErr == nil &&
+		(len(conflicts) == 0 || cniNativePol != "")
 
 	res := &QuarantineResult{
 		Namespace:             namespace,
@@ -461,23 +492,43 @@ func (c *Client) UnquarantinePod(ctx context.Context, namespace, podName string)
 
 	// Best-effort cleanup of any CNI-native explicit deny policies created with --cni-native-deny.
 	if dyn := c.DynamicClient(); dyn != nil {
+		_ = dyn.Resource(calicoNetPolGVR).Namespace(namespace).Delete(ctx, calicoTieredPolicyName(polName), metav1.DeleteOptions{})
 		_ = dyn.Resource(calicoNetPolGVR).Namespace(namespace).Delete(ctx, polName, metav1.DeleteOptions{})
 		_ = dyn.Resource(ciliumNetPolGVR).Namespace(namespace).Delete(ctx, polName, metav1.DeleteOptions{})
 	}
 	return nil
 }
 
+func calicoTieredPolicyName(polName string) string {
+	const prefix = "default."
+	if strings.HasPrefix(polName, prefix) {
+		return polName
+	}
+	return prefix + polName
+}
+
 // FindConflictingNetworkPolicies identifies existing same-namespace NetworkPolicies whose PodSelector
 // matches pod.Labels and that contain non-empty Ingress or Egress allow rules (the Kubernetes Additive NetworkPolicy trap).
 func (c *Client) FindConflictingNetworkPolicies(ctx context.Context, pod *corev1.Pod) []string {
-	if pod == nil || c.Clientset() == nil {
+	if pod == nil {
 		return nil
 	}
-	list, err := c.Clientset().NetworkingV1().NetworkPolicies(pod.Namespace).List(ctx, metav1.ListOptions{})
-	if err != nil || list == nil {
-		return nil
+	conflicts, _ := c.findConflictingNetworkPoliciesChecked(ctx, pod.Namespace, pod.Labels)
+	return conflicts
+}
+
+func (c *Client) findConflictingNetworkPoliciesChecked(ctx context.Context, namespace string, podLabelMap map[string]string) ([]string, error) {
+	if c.Clientset() == nil {
+		return nil, fmt.Errorf("kubernetes clientset unavailable")
 	}
-	podLabels := labels.Set(pod.Labels)
+	list, err := c.Clientset().NetworkingV1().NetworkPolicies(namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if list == nil {
+		return nil, nil
+	}
+	podLabels := labels.Set(podLabelMap)
 	var conflicts []string
 	for _, np := range list.Items {
 		if strings.HasPrefix(np.Name, "k666s-quarantine-") || np.Labels[LabelIRQuarantined] == "true" {
@@ -492,7 +543,7 @@ func (c *Client) FindConflictingNetworkPolicies(ctx context.Context, pod *corev1
 		}
 	}
 	sort.Strings(conflicts)
-	return conflicts
+	return conflicts, nil
 }
 
 func buildOwnerDetachWarning(pod *corev1.Pod) string {
@@ -512,19 +563,22 @@ func (c *Client) applyCNINativeDeny(ctx context.Context, namespace, polName, pod
 		return "", fmt.Errorf("dynamic client unavailable")
 	}
 	if cni.HasCalicoCRD || cni.PrimaryCNI == "calico" {
+		calicoName := calicoTieredPolicyName(polName)
 		obj := &unstructured.Unstructured{
 			Object: map[string]any{
 				"apiVersion": "crd.projectcalico.org/v1",
 				"kind":       "NetworkPolicy",
 				"metadata": map[string]any{
-					"name":      polName,
+					"name":      calicoName,
 					"namespace": namespace,
 					"labels": map[string]any{
 						"app.kubernetes.io/managed-by": "k666s-ir",
+						"projectcalico.org/tier":       "default",
 						LabelIRQuarantined:             "true",
 					},
 				},
 				"spec": map[string]any{
+					"tier":     "default",
 					"order":    float64(0),
 					"selector": fmt.Sprintf("%s == 'true' && %s == '%s'", LabelIRQuarantined, LabelIRQuarantinePod, podLabelVal),
 					"types":    []any{"Ingress", "Egress"},
@@ -533,7 +587,7 @@ func (c *Client) applyCNINativeDeny(ctx context.Context, namespace, polName, pod
 				},
 			},
 		}
-		if existing, err := dyn.Resource(calicoNetPolGVR).Namespace(namespace).Get(ctx, polName, metav1.GetOptions{}); err == nil && existing != nil {
+		if existing, err := dyn.Resource(calicoNetPolGVR).Namespace(namespace).Get(ctx, calicoName, metav1.GetOptions{}); err == nil && existing != nil {
 			obj.SetResourceVersion(existing.GetResourceVersion())
 			if _, err := dyn.Resource(calicoNetPolGVR).Namespace(namespace).Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
 				return "", err
@@ -543,7 +597,7 @@ func (c *Client) applyCNINativeDeny(ctx context.Context, namespace, polName, pod
 				return "", err
 			}
 		}
-		return "CalicoNetworkPolicy/" + polName, nil
+		return "CalicoNetworkPolicy/" + calicoName, nil
 	}
 	if cni.HasCiliumCRD || cni.PrimaryCNI == "cilium" {
 		obj := &unstructured.Unstructured{
@@ -645,12 +699,19 @@ func BuildNodeProbePodSpec(podName string, opts NodeProbePodOptions) *corev1.Pod
 
 	if mode == "ebpf" {
 		// Least-privilege CO-RE eBPF capability set — avoids blind privileged:true!
+		// Note: Kubernetes RuntimeDefault seccomp blocks the bpf() syscall, so Unconfined seccomp is
+		// paired with Privileged=false, AllowPrivilegeEscalation=false, ReadOnlyRootFilesystem=true,
+		// Drop ALL + minimal 4 capabilities, and read-only host mounts.
 		privFalse := false
 		roFS := true
 		dirOrCreate := corev1.HostPathDirectoryOrCreate
 		sc = &corev1.SecurityContext{
-			Privileged:             &privFalse,
-			ReadOnlyRootFilesystem: &roFS,
+			Privileged:               &privFalse,
+			AllowPrivilegeEscalation: &privFalse,
+			ReadOnlyRootFilesystem:   &roFS,
+			SeccompProfile: &corev1.SeccompProfile{
+				Type: corev1.SeccompProfileTypeUnconfined,
+			},
 			Capabilities: &corev1.Capabilities{
 				Drop: []corev1.Capability{"ALL"},
 				Add: []corev1.Capability{
@@ -663,13 +724,15 @@ func BuildNodeProbePodSpec(podName string, opts NodeProbePodOptions) *corev1.Pod
 		}
 		mounts = []corev1.VolumeMount{
 			{Name: "btf", MountPath: "/sys/kernel/btf", ReadOnly: true},
-			{Name: "bpffs", MountPath: "/sys/fs/bpf", ReadOnly: false},
+			{Name: "bpffs", MountPath: "/sys/fs/bpf", ReadOnly: true},
+			{Name: "tracefs", MountPath: "/sys/kernel/tracing", ReadOnly: true},
 			{Name: "debugfs", MountPath: "/sys/kernel/debug", ReadOnly: true},
 			{Name: "cgroup", MountPath: "/sys/fs/cgroup", ReadOnly: true},
 		}
 		volumes = []corev1.Volume{
 			{Name: "btf", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/sys/kernel/btf", Type: &dirOrCreate}}},
 			{Name: "bpffs", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/sys/fs/bpf", Type: &dirOrCreate}}},
+			{Name: "tracefs", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/sys/kernel/tracing", Type: &dirOrCreate}}},
 			{Name: "debugfs", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/sys/kernel/debug", Type: &dirOrCreate}}},
 			{Name: "cgroup", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/sys/fs/cgroup", Type: &dirOrCreate}}},
 		}
@@ -793,12 +856,17 @@ func (c *Client) RunNodeProbePodWithOptions(ctx context.Context, opts NodeProbeP
 				return "", fmt.Errorf("failed to poll probe pod %s: %w", created.Name, gerr)
 			}
 			for _, st := range p.Status.ContainerStatuses {
-				if st.State.Waiting != nil && (st.State.Waiting.Reason == "ErrImagePull" || st.State.Waiting.Reason == "ImagePullBackOff") {
-					flagHint := "--probe-image"
-					if strings.EqualFold(opts.Mode, "ebpf") {
-						flagHint = "--ebpf-image"
+				if st.State.Waiting != nil {
+					switch st.State.Waiting.Reason {
+					case "ErrImagePull", "ImagePullBackOff", "InvalidImageName":
+						flagHint := "--probe-image"
+						if strings.EqualFold(opts.Mode, "ebpf") {
+							flagHint = "--ebpf-image"
+						}
+						return "", fmt.Errorf("probe image pull failed (%s): %s; pass %s with a node-cached image", opts.ProbeImage, st.State.Waiting.Message, flagHint)
+					case "CreateContainerConfigError", "CreateContainerError", "RunContainerError":
+						return "", fmt.Errorf("probe container start failed (%s): %s", st.State.Waiting.Reason, st.State.Waiting.Message)
 					}
-					return "", fmt.Errorf("probe image pull failed (%s): %s; pass %s with a node-cached image", opts.ProbeImage, st.State.Waiting.Message, flagHint)
 				}
 			}
 			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
@@ -935,12 +1003,14 @@ func sanitizeLabelValue(v string) string {
 
 // DetectCNICapabilities inspects CNI pods and CRDs to determine NetworkPolicy enforcement
 // and whether Calico/Cilium native explicit-deny policies are supported.
+// Fail-closed: unknown or unreadable CNI state sets EnforcesNetworkPolicy=false with a warning.
 func (c *Client) DetectCNICapabilities(ctx context.Context) CNICapabilities {
 	caps := CNICapabilities{
 		PrimaryCNI:            "unknown",
-		EnforcesNetworkPolicy: true, // assume enforcing unless a known non-enforcing CNI is detected
+		EnforcesNetworkPolicy: false,
 	}
 	if c.Clientset() == nil {
+		caps.Warning = "Kubernetes clientset unavailable; CNI NetworkPolicy enforcement cannot be verified"
 		return caps
 	}
 
@@ -948,12 +1018,19 @@ func (c *Client) DetectCNICapabilities(ctx context.Context) CNICapabilities {
 	found := make(map[string]bool)
 	hasAWSNetPolAgent := false
 	hasAzureNPM := false
+	listSuccesses := 0
+	var listErrs []string
 
 	for _, ns := range cniNamespaces {
 		pods, err := c.Clientset().CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
-		if err != nil || pods == nil {
+		if err != nil {
+			listErrs = append(listErrs, ns+": "+err.Error())
 			continue
 		}
+		if pods == nil {
+			continue
+		}
+		listSuccesses++
 		for _, p := range pods.Items {
 			lower := strings.ToLower(p.Name)
 			switch {
@@ -1064,6 +1141,14 @@ func (c *Client) DetectCNICapabilities(ctx context.Context) CNICapabilities {
 	case found["azure-npm"]:
 		caps.PrimaryCNI = "azure-npm"
 		caps.EnforcesNetworkPolicy = true
+	default:
+		caps.PrimaryCNI = "unknown"
+		caps.EnforcesNetworkPolicy = false
+		if listSuccesses == 0 && len(listErrs) > 0 {
+			caps.Warning = "Unable to inspect CNI pods in system namespaces (RBAC/API error); NetworkPolicy enforcement cannot be verified — verify CNI manually or use --detach-from-services"
+		} else {
+			caps.Warning = "Unable to identify a NetworkPolicy-enforcing CNI in system namespaces; isolation is unverified — verify CNI manually or use --detach-from-services"
+		}
 	}
 	return caps
 }

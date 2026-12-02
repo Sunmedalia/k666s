@@ -28,18 +28,20 @@ const (
 	markerFiles       = "===K666S_FILES==="
 	markerFileHashes  = "===K666S_HASHES==="
 	markerPersistence = "===K666S_PERSIST==="
-	markerModules     = "===K666S_MODULES==="
-	markerCustomPaths = "===K666S_CUSTOM==="
+	markerModules      = "===K666S_MODULES==="
+	markerCustomPaths  = "===K666S_CUSTOM==="
+	markerEphemeralErr = "===K666S_EPHEMERAL_ERR==="
 )
 
 // ParsedCollectorData holds full parsed runtime snapshot output from a container or node probe.
 type ParsedCollectorData struct {
-	Processes     []ProcEntry
-	Connections   []NetConn
-	Files         []string
-	FileHashes    map[string]string
-	Persistence   []string
-	KernelModules []string
+	Processes       []ProcEntry
+	Connections     []NetConn
+	Files           []string
+	FileHashes      map[string]string
+	Persistence     []string
+	KernelModules   []string
+	CollectorErrors []string
 }
 
 var (
@@ -512,7 +514,7 @@ func ParseCollectorOutputFull(raw string) ParsedCollectorData {
 		trimmed := strings.TrimRight(line, "\r")
 		switch trimmed {
 		case markerProcs, markerProcMeta, markerTCP4, markerTCP6, markerUDP4, markerUDP6, markerRAW4,
-			markerFiles, markerFileHashes, markerPersistence, markerModules, markerCustomPaths:
+			markerFiles, markerFileHashes, markerPersistence, markerModules, markerCustomPaths, markerEphemeralErr:
 			section = trimmed
 			continue
 		}
@@ -520,6 +522,8 @@ func ParseCollectorOutputFull(raw string) ParsedCollectorData {
 			continue
 		}
 		switch section {
+		case markerEphemeralErr:
+			data.CollectorErrors = append(data.CollectorErrors, strings.TrimSpace(trimmed))
 		case markerProcs:
 			// Format: pid|ppid|uid|exe|cmdline
 			parts := strings.SplitN(trimmed, "|", 5)
@@ -529,10 +533,8 @@ func ParseCollectorOutputFull(raw string) ParsedCollectorData {
 			pid := strings.TrimSpace(parts[0])
 			exe := strings.TrimSpace(parts[3])
 			cmd := strings.TrimSpace(parts[4])
-			// Ignore the transient collector shell itself
-			if strings.Contains(cmd, markerProcs) || strings.Contains(cmd, "K666S_PROCS") {
-				continue
-			}
+			// Note: collector shell PID is filtered by $$ inside the shell script itself;
+			// NEVER filter by cmdline substring (e.g. "K666S_PROCS") because attackers can spoof argv!
 			memfd := isMemFDPath(exe)
 			deleted := strings.Contains(exe, "(deleted)")
 			procIdxByPID[pid] = len(data.Processes)
@@ -645,8 +647,14 @@ func splitNonEmptyCSV(raw string) []string {
 }
 
 // EvaluateRuntimeArtifacts runs Falco/Tracee-inspired 6-class intrusion detection and
-// 6-dimensional IOC matching on collected runtime data.
+// 6-dimensional IOC matching on collected runtime data using the built-in RuntimeSignaturePack.
 func EvaluateRuntimeArtifacts(res *RuntimeTargetResult, ioc *IOCQuery) []IRFinding {
+	return EvaluateRuntimeArtifactsWithPack(res, ioc, nil)
+}
+
+// EvaluateRuntimeArtifactsWithPack runs runtime intrusion detection using an optional custom
+// RuntimeSignaturePack loaded from --policy-dir (falling back to the built-in pack when nil).
+func EvaluateRuntimeArtifactsWithPack(res *RuntimeTargetResult, ioc *IOCQuery, customPack *policy.RuntimeSignaturePack) []IRFinding {
 	if res == nil {
 		return nil
 	}
@@ -655,6 +663,9 @@ func EvaluateRuntimeArtifacts(res *RuntimeTargetResult, ioc *IOCQuery) []IRFindi
 	}
 
 	pack := getRuntimeSignaturePack()
+	if customPack != nil {
+		pack = compileRuntimePack(customPack)
+	}
 	// Work on shallow local copies so EvaluateRuntimeArtifacts never mutates caller's slices
 	// and remains 100% safe for concurrent evaluation on a shared RuntimeTargetResult.
 	procs := make([]ProcEntry, len(res.Processes))

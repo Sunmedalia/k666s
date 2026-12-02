@@ -33,7 +33,9 @@ type Event struct {
 	QType        string    `json:"qtype,omitempty"`
 	Path         string    `json:"path,omitempty"`
 	Flags        string    `json:"flags,omitempty"`
+	Mode         string    `json:"mode,omitempty"`
 	BTFAvailable *bool     `json:"btfAvailable,omitempty"`
+	Warning      string    `json:"warning,omitempty"`
 	Error        string    `json:"error,omitempty"`
 }
 

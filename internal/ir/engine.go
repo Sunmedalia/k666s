@@ -14,12 +14,13 @@ import (
 
 // ScanOptions configures policy-engine control-plane scanning and compliance scoring.
 type ScanOptions struct {
-	Window            time.Duration
-	Frameworks        []string // e.g. ["mitre", "nsa", "cis"]
-	PolicyDir         string
-	ExceptionFiles    []string
-	IncludeSuppressed bool
-	Engine            *policy.Engine // optional pre-compiled policy engine
+	Window              time.Duration
+	Frameworks          []string // e.g. ["mitre", "nsa", "cis"]
+	PolicyDir           string
+	ExceptionFiles      []string
+	IncludeSuppressed   bool
+	IncludeNormalEvents bool
+	Engine              *policy.Engine // optional pre-compiled policy engine
 }
 
 // AnalyzeSnapshot runs all control-plane IR rules, compliance frameworks, timeline extraction,
@@ -105,7 +106,10 @@ func AnalyzeSnapshotWithOptions(snap *k8s.IRSnapshot, opts ScanOptions) *MultiIR
 
 	rep.Clusters = []ClusterStatus{cs}
 	rep.Findings = findings
-	rep.Timeline = BuildTimeline(snap, opts.Window)
+	rep.Timeline = BuildTimelineWithOptions(snap, TimelineOptions{
+		Window:              opts.Window,
+		IncludeNormalEvents: opts.IncludeNormalEvents,
+	})
 	rep.NodeRisks = AnalyzeNodeRisks(snap)
 	rep.QuarantinedPods = collectQuarantinedPods(snap)
 	for _, w := range snap.Warnings {
@@ -283,6 +287,8 @@ func mergeComplianceScores(sets [][]policy.FrameworkScore) []policy.FrameworkSco
 					ac.ctrl.Status = "FAILED"
 				} else if ac.ctrl.Excepted > 0 {
 					ac.ctrl.Status = "EXCEPTED"
+				} else if ac.ctrl.Status == "SKIPPED" || c.Status == "SKIPPED" {
+					ac.ctrl.Status = "SKIPPED"
 				} else {
 					ac.ctrl.Status = "PASSED"
 				}
@@ -303,13 +309,18 @@ func mergeComplianceScores(sets [][]policy.FrameworkScore) []policy.FrameworkSco
 				fs.Failed++
 			case "EXCEPTED":
 				fs.Excepted++
+			case "SKIPPED":
+				fs.Skipped++
 			default:
 				fs.Passed++
 			}
 			fs.Controls = append(fs.Controls, c)
 		}
-		if fs.TotalControls > 0 {
-			fs.ScorePercent = math.Round((float64(fs.Passed+fs.Excepted)/float64(fs.TotalControls))*1000) / 10
+		evaluated := fs.TotalControls - fs.Skipped
+		if evaluated > 0 {
+			fs.ScorePercent = math.Round((float64(fs.Passed+fs.Excepted)/float64(evaluated))*1000) / 10
+		} else if fs.Skipped > 0 {
+			fs.ScorePercent = 0.0
 		} else {
 			fs.ScorePercent = 100.0
 		}

@@ -11,6 +11,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k666s/internal/ir/policy"
 	"k666s/internal/k8s"
 )
 
@@ -129,18 +130,20 @@ func AnalyzeNodeRisks(snap *k8s.IRSnapshot) []NodeRisk {
 // NodeHuntOptions configures Tier 2 opt-in ephemeral host-probe execution across Nodes
 // (Tier 2A enhanced static /proc probe, or Tier 2B CO-RE eBPF short-window collector with automatic graceful fallback).
 type NodeHuntOptions struct {
-	NodeNames      []string
-	ProbeNamespace string
-	ProbeImage     string
-	Mode           string        // "static" (default) or "ebpf"
-	Duration       time.Duration // eBPF capture window (default 20s)
-	EBPFImage      string        // CO-RE eBPF collector image (default k666s-ebpf-probe:latest)
-	StrictEBPF     bool          // When true, return explicit error instead of degrading to static probe
-	EBPFBackend    string        // "probe" (default standalone CO-RE probe) or "ig" (Inspektor Gadget compatibility check)
-	IOC            *IOCQuery
-	Concurrency    int
-	PerNodeTimeout time.Duration
-	PollInterval   time.Duration // optional override for unit tests
+	NodeNames               []string
+	ProbeNamespace          string
+	ProbeImage              string
+	Mode                    string        // "static" (default) or "ebpf"
+	Duration                time.Duration // eBPF capture window (default 20s)
+	EBPFImage               string        // CO-RE eBPF collector image (default k666s-ebpf-probe:latest)
+	StrictEBPF              bool          // When true, return explicit error instead of degrading to static probe
+	AllowPrivilegedFallback bool          // Explicit opt-in required before eBPF failure may escalate to privileged:true static probe
+	EBPFBackend             string        // "probe" (default standalone CO-RE probe) or "ig" (Inspektor Gadget compatibility check)
+	IOC                     *IOCQuery
+	RuntimePack             *policy.RuntimeSignaturePack
+	Concurrency             int
+	PerNodeTimeout          time.Duration
+	PollInterval            time.Duration // optional override for unit tests
 }
 
 type nodeTarget struct {
@@ -409,7 +412,7 @@ func HuntNodesDeep(ctx context.Context, mc *k8s.MultiClient, opts NodeHuntOption
 				res.Persistence = parsed.Persistence
 				res.KernelModules = parsed.KernelModules
 				EnrichNodeResultWithPods(&res, nodePods)
-				res.Alerts = EvaluateRuntimeArtifacts(&res, opts.IOC)
+				res.Alerts = EvaluateRuntimeArtifactsWithPack(&res, opts.IOC, opts.RuntimePack)
 				if len(res.Alerts) > 0 {
 					res.Status = fmt.Sprintf("ALERTS (%d)", len(res.Alerts))
 				} else if res.DegradationReason != "" {
@@ -419,19 +422,30 @@ func HuntNodesDeep(ctx context.Context, mc *k8s.MultiClient, opts NodeHuntOption
 				}
 			}
 
+			handleEBPFFailure := func(reason string) {
+				if opts.StrictEBPF {
+					res.CollectionMode = "node-ebpf"
+					res.DegradationReason = reason
+					res.DurationMs = time.Since(start).Milliseconds()
+					res.Status = "Error"
+					res.Error = truncateEvidence("strict eBPF mode failed: "+reason, 200)
+					return
+				}
+				if !opts.AllowPrivilegedFallback {
+					res.CollectionMode = "node-ebpf"
+					res.DegradationReason = reason
+					res.DurationMs = time.Since(start).Milliseconds()
+					res.Status = "Error"
+					res.Error = truncateEvidence("eBPF probe failed (refusing silent escalation to privileged static probe; pass --allow-privileged-fallback or --node-mode=static): "+reason, 220)
+					return
+				}
+				runStaticFallback(reason)
+			}
+
 			if mode == "ebpf" {
 				// Step 1: Kernel version preflight (>= 5.8 required for CO-RE BTF + CAP_BPF)
 				if ok, reason := CheckEBPFKernelSupport(t.kernelVersion); !ok {
-					if opts.StrictEBPF {
-						res.CollectionMode = "node-ebpf"
-						res.DegradationReason = reason
-						res.DurationMs = time.Since(start).Milliseconds()
-						res.Status = "Error"
-						res.Error = "strict eBPF mode failed: " + reason
-						results[idx] = res
-						return
-					}
-					runStaticFallback(reason)
+					handleEBPFFailure(reason)
 					results[idx] = res
 					return
 				}
@@ -459,43 +473,29 @@ func HuntNodesDeep(ctx context.Context, mc *k8s.MultiClient, opts NodeHuntOption
 						results[idx] = res
 						return
 					}
-					reason := "eBPF probe execution failed: " + err.Error()
-					if opts.StrictEBPF {
-						res.CollectionMode = "node-ebpf"
-						res.DegradationReason = reason
-						res.DurationMs = time.Since(start).Milliseconds()
-						res.Status = "Error"
-						res.Error = truncateEvidence("strict eBPF mode failed: "+reason, 180)
-						results[idx] = res
-						return
-					}
-					runStaticFallback(reason)
+					handleEBPFFailure("eBPF probe execution failed: " + err.Error())
 					results[idx] = res
 					return
 				}
 
-				events, btfErr := ParseEBPFStream(stdout)
+				events, btfErr, ebpfWarns := ParseEBPFStreamWithWarnings(stdout)
 				if btfErr != "" {
-					if opts.StrictEBPF {
-						res.CollectionMode = "node-ebpf"
-						res.DegradationReason = btfErr
-						res.DurationMs = time.Since(start).Milliseconds()
-						res.Status = "Error"
-						res.Error = "strict eBPF mode failed: " + btfErr
-						results[idx] = res
-						return
-					}
-					runStaticFallback(btfErr)
+					handleEBPFFailure(btfErr)
 					results[idx] = res
 					return
 				}
 
 				res.CollectionMode = "node-ebpf"
 				res.DurationMs = time.Since(start).Milliseconds()
+				if len(ebpfWarns) > 0 {
+					res.DegradationReason = strings.Join(ebpfWarns, "; ")
+				}
 				ApplyEBPFEventsToResult(&res, events, nodePods)
-				res.Alerts = EvaluateRuntimeArtifacts(&res, opts.IOC)
+				res.Alerts = EvaluateRuntimeArtifactsWithPack(&res, opts.IOC, opts.RuntimePack)
 				if len(res.Alerts) > 0 {
 					res.Status = fmt.Sprintf("ALERTS (%d) [eBPF]", len(res.Alerts))
+				} else if len(ebpfWarns) > 0 {
+					res.Status = fmt.Sprintf("OK [eBPF fallback %d ev]", len(events))
 				} else {
 					res.Status = fmt.Sprintf("OK [eBPF %d ev]", len(events))
 				}

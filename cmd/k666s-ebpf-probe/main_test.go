@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -56,5 +58,34 @@ func TestDNSWireDecoderAndContainerIDExtraction(t *testing.T) {
 	cg := "0::/kubepods.slice/kubepods-burstable.slice/cri-containerd-" + cid + ".scope"
 	if got := extractContainerID(cg); got != cid {
 		t.Fatalf("extractContainerID got %q, want %q", got, cid)
+	}
+}
+
+func TestProcPollFallbackEmitsExplicitModeDisclosureStatus(t *testing.T) {
+	tmp := t.TempDir()
+	fakeBTF := filepath.Join(tmp, "vmlinux")
+	if err := os.WriteFile(fakeBTF, []byte("btf"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	if err := runCollector(ctx, probeConfig{
+		Duration: 50 * time.Millisecond,
+		BTFPath:  fakeBTF,
+		WantExec: false,
+		WantTCP:  false,
+		WantOpen: false,
+	}, &buf); err != nil {
+		t.Fatalf("runCollector returned error: %v", err)
+	}
+	firstLine := strings.Split(strings.TrimSpace(buf.String()), "\n")[0]
+	var ev Event
+	if err := json.Unmarshal([]byte(firstLine), &ev); err != nil {
+		t.Fatalf("expected valid NDJSON status line, got %q: %v", firstLine, err)
+	}
+	if ev.Type != "status" || ev.Mode != "proc-poll-fallback" || !strings.Contains(ev.Warning, "without -tags ebpf_core") {
+		t.Fatalf("expected explicit proc-poll-fallback mode disclosure status event, got %+v", ev)
 	}
 }

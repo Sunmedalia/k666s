@@ -40,7 +40,7 @@ func LoadBundle(opts LoadOptions) (*Bundle, error) {
 	fwByID := make(map[string]*FrameworkSpec)
 	excByName := make(map[string]*ExceptionPolicy)
 
-	addDoc := func(source string, raw []byte) error {
+	addDoc := func(source string, raw []byte, exceptionsOnly bool) error {
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) == 0 {
 			return nil
@@ -54,6 +54,9 @@ func LoadBundle(opts LoadOptions) (*Bundle, error) {
 		}
 		if header.Kind == "" {
 			return nil
+		}
+		if exceptionsOnly && header.Kind != "ExceptionPolicy" {
+			return fmt.Errorf("%s: --exceptions file only permits kind ExceptionPolicy, got %q (cannot override rules or redlines via exceptions)", source, header.Kind)
 		}
 		switch header.Kind {
 		case "SecurityRule":
@@ -99,14 +102,14 @@ func LoadBundle(opts LoadOptions) (*Bundle, error) {
 		return nil
 	}
 
-	parseFileBytes := func(source string, data []byte) error {
+	parseFileBytes := func(source string, data []byte, exceptionsOnly bool) error {
 		docs := splitYAMLDocuments(data)
 		for i, doc := range docs {
 			docSrc := source
 			if len(docs) > 1 {
 				docSrc = fmt.Sprintf("%s#%d", source, i+1)
 			}
-			if err := addDoc(docSrc, doc); err != nil {
+			if err := addDoc(docSrc, doc, exceptionsOnly); err != nil {
 				return err
 			}
 		}
@@ -122,7 +125,7 @@ func LoadBundle(opts LoadOptions) (*Bundle, error) {
 		if rerr != nil {
 			return rerr
 		}
-		return parseFileBytes("builtin:"+p, data)
+		return parseFileBytes("builtin:"+p, data, false)
 	}); err != nil {
 		return nil, fmt.Errorf("load builtin policy library: %w", err)
 	}
@@ -139,7 +142,7 @@ func LoadBundle(opts LoadOptions) (*Bundle, error) {
 			if rerr != nil {
 				return nil, fmt.Errorf("read policy file %q: %w", dir, rerr)
 			}
-			if err := parseFileBytes(dir, data); err != nil {
+			if err := parseFileBytes(dir, data, false); err != nil {
 				return nil, err
 			}
 		} else {
@@ -155,14 +158,14 @@ func LoadBundle(opts LoadOptions) (*Bundle, error) {
 				if rerr != nil {
 					return rerr
 				}
-				return parseFileBytes(p, data)
+				return parseFileBytes(p, data, false)
 			}); err != nil {
 				return nil, err
 			}
 		}
 	}
 
-	// 3. Overlay explicit --exceptions files
+	// 3. Overlay explicit --exceptions files (strictly restricted to kind: ExceptionPolicy)
 	for _, ef := range opts.ExceptionFiles {
 		ef = expandTilde(strings.TrimSpace(ef))
 		if ef == "" {
@@ -172,7 +175,7 @@ func LoadBundle(opts LoadOptions) (*Bundle, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read exceptions file %q: %w", ef, err)
 		}
-		if err := parseFileBytes(ef, data); err != nil {
+		if err := parseFileBytes(ef, data, true); err != nil {
 			return nil, err
 		}
 	}
@@ -328,7 +331,8 @@ func splitYAMLDocuments(data []byte) [][]byte {
 		cur = nil
 	}
 	for _, l := range lines {
-		if strings.TrimSpace(l) == "---" {
+		// Only treat column-0 "---" as a YAML document separator (never split indented "---" inside block scalars).
+		if strings.TrimRight(l, " \t\r") == "---" {
 			flush()
 			continue
 		}

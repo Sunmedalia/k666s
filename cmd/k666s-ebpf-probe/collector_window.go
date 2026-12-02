@@ -24,12 +24,23 @@ func runCollector(ctx context.Context, cfg probeConfig, out io.Writer) error {
 			btfFalse := false
 			return emitEvent(out, Event{
 				Type:         "status",
+				Mode:         "proc-poll-fallback",
 				BTFAvailable: &btfFalse,
 				Error:        reason,
 			})
 		}
 	}
 
+	// Explicitly disclose non-eBPF build mode so k666s never misreports /proc polling as kernel CO-RE eBPF.
+	btfOK, _ := checkBTFAvailable(cfg.BTFPath)
+	_ = emitEvent(out, Event{
+		Type:         "status",
+		Mode:         "proc-poll-fallback",
+		BTFAvailable: &btfOK,
+		Warning:      "collector binary built without -tags ebpf_core; running /proc polling fallback (no DNS or sub-150ms exec capture)",
+	})
+
+	selfPID := strconv.Itoa(os.Getpid())
 	seenPIDs := make(map[string]bool)
 	seenSockets := make(map[string]bool)
 	seenOpens := make(map[string]bool)
@@ -43,7 +54,7 @@ func runCollector(ctx context.Context, cfg probeConfig, out io.Writer) error {
 			return
 		}
 		for _, de := range entries {
-			if !de.IsDir() {
+			if !de.IsDir() || de.Name() == selfPID {
 				continue
 			}
 			pidNum, perr := strconv.ParseUint(de.Name(), 10, 32)

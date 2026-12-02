@@ -48,6 +48,21 @@ func TestEBPFKernelPreflightAndLeastPrivilegePodSpec(t *testing.T) {
 	if sc.Capabilities == nil || len(sc.Capabilities.Add) != 4 {
 		t.Fatalf("expected 4 minimal eBPF capabilities (BPF/PERFMON/SYS_RESOURCE/DAC_READ_SEARCH), got %+v", sc.Capabilities)
 	}
+	if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+		t.Fatalf("eBPF probe pod MUST set AllowPrivilegeEscalation=false")
+	}
+	hasTracing, hasROBPF := false, false
+	for _, vm := range pod.Spec.Containers[0].VolumeMounts {
+		if vm.MountPath == "/sys/kernel/tracing" && vm.ReadOnly {
+			hasTracing = true
+		}
+		if vm.MountPath == "/sys/fs/bpf" && vm.ReadOnly {
+			hasROBPF = true
+		}
+	}
+	if !hasTracing || !hasROBPF {
+		t.Fatalf("expected RO /sys/kernel/tracing and RO /sys/fs/bpf mounts, got %+v", pod.Spec.Containers[0].VolumeMounts)
+	}
 }
 
 func TestEBPFDegradationOnOldKernelAndMissingBTF(t *testing.T) {
@@ -93,12 +108,24 @@ func TestEBPFDegradationOnOldKernelAndMissingBTF(t *testing.T) {
 	}, false)
 
 	mcOld := k8s.NewMultiClientFromSingle(clOld, nil)
-	// Graceful degradation (default)
-	resFallback := HuntNodesDeep(context.Background(), mcOld, NodeHuntOptions{
+	// Default (AllowPrivilegedFallback=false) MUST refuse silent escalation to privileged:true static probe
+	resNoEsc := HuntNodesDeep(context.Background(), mcOld, NodeHuntOptions{
 		Mode:         "ebpf",
 		Duration:     5 * time.Second,
 		StrictEBPF:   false,
 		PollInterval: 5 * time.Millisecond,
+	})
+	if len(resNoEsc) != 1 || resNoEsc[0].Status != "Error" || !strings.Contains(resNoEsc[0].Error, "allow-privileged-fallback") || len(createdModes) != 0 {
+		t.Fatalf("expected default ebpf mode to refuse silent escalation to privileged static probe, got res=%+v modes=%v", resNoEsc, createdModes)
+	}
+
+	// Explicit opt-in graceful degradation (AllowPrivilegedFallback=true)
+	resFallback := HuntNodesDeep(context.Background(), mcOld, NodeHuntOptions{
+		Mode:                    "ebpf",
+		Duration:                5 * time.Second,
+		StrictEBPF:              false,
+		AllowPrivilegedFallback: true,
+		PollInterval:            5 * time.Millisecond,
 	})
 	if len(resFallback) != 1 || resFallback[0].CollectionMode != "node-static (fallback)" || !strings.Contains(resFallback[0].DegradationReason, "4.19") {
 		t.Fatalf("expected graceful degradation to static probe on 4.19 kernel, got %+v", resFallback)
@@ -171,10 +198,11 @@ func TestEBPFDegradationOnOldKernelAndMissingBTF(t *testing.T) {
 
 	mcNoBTF := k8s.NewMultiClientFromSingle(clNoBTF, nil)
 	resNoBTF := HuntNodesDeep(context.Background(), mcNoBTF, NodeHuntOptions{
-		Mode:         "ebpf",
-		Duration:     5 * time.Second,
-		StrictEBPF:   false,
-		PollInterval: 5 * time.Millisecond,
+		Mode:                    "ebpf",
+		Duration:                5 * time.Second,
+		StrictEBPF:              false,
+		AllowPrivilegedFallback: true,
+		PollInterval:            5 * time.Millisecond,
 	})
 	if len(resNoBTF) != 1 || resNoBTF[0].CollectionMode != "node-static (fallback)" || !strings.Contains(resNoBTF[0].DegradationReason, "BTF unavailable") {
 		t.Fatalf("expected BTF missing degradation fallback, got %+v", resNoBTF)

@@ -2,12 +2,15 @@ package policy
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"text/template"
+	"time"
 
 	"github.com/google/cel-go/cel"
 	"github.com/google/cel-go/common/types"
@@ -59,7 +62,25 @@ var (
 
 	SuspiciousEnvNameRe   = regexp.MustCompile(`(?i)^(LD_PRELOAD|LD_LIBRARY_PATH|BASH_ENV|ENV|PROMPT_COMMAND|PYTHONSTARTUP|NODE_OPTIONS)$`)
 	HardcodedSecretNameRe = regexp.MustCompile(`(?i)(PASSWORD|PASSWD|SECRET|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?TOKEN|DB_PASS|AWS_SECRET_ACCESS_KEY)`)
+	sortedSensitiveHostPathPrefixes []string
 )
+
+func init() {
+	sortedSensitiveHostPathPrefixes = make([]string, 0, len(SensitiveHostPaths))
+	for prefix := range SensitiveHostPaths {
+		if prefix == "/" {
+			continue
+		}
+		sortedSensitiveHostPathPrefixes = append(sortedSensitiveHostPathPrefixes, prefix)
+	}
+	// Longest prefix first (tie-break lexicographically) so /etc/kubernetes always wins over /etc deterministically.
+	sort.Slice(sortedSensitiveHostPathPrefixes, func(i, j int) bool {
+		if len(sortedSensitiveHostPathPrefixes[i]) != len(sortedSensitiveHostPathPrefixes[j]) {
+			return len(sortedSensitiveHostPathPrefixes[i]) > len(sortedSensitiveHostPathPrefixes[j])
+		}
+		return sortedSensitiveHostPathPrefixes[i] < sortedSensitiveHostPathPrefixes[j]
+	})
+}
 
 // ClassifyHostPath normalizes path traversal and double slashes before checking SensitiveHostPaths.
 func ClassifyHostPath(p string) (string, string, bool) {
@@ -74,11 +95,9 @@ func ClassifyHostPath(p string) (string, string, bool) {
 	if info, ok := SensitiveHostPaths[cleaned]; ok {
 		return info.Severity, info.Desc, true
 	}
-	for prefix, info := range SensitiveHostPaths {
-		if prefix == "/" {
-			continue
-		}
+	for _, prefix := range sortedSensitiveHostPathPrefixes {
 		if strings.HasPrefix(cleaned, prefix+"/") {
+			info := SensitiveHostPaths[prefix]
 			return info.Severity, info.Desc, true
 		}
 	}
@@ -93,12 +112,22 @@ type CELEvaluator struct {
 	tmpls    map[string]*template.Template
 }
 
+const (
+	maxRegexCacheEntries = 1024
+	maxRegexPatternLen   = 4096
+	celEvalCostLimit     = 100000
+	celEvalTimeout       = 250 * time.Millisecond
+)
+
 var (
 	regexCacheMu sync.RWMutex
 	regexCache   = make(map[string]*regexp.Regexp)
 )
 
 func getCachedRegex(pattern string) (*regexp.Regexp, error) {
+	if len(pattern) > maxRegexPatternLen {
+		return nil, fmt.Errorf("regex pattern exceeds maximum length (%d bytes)", maxRegexPatternLen)
+	}
 	regexCacheMu.RLock()
 	re, ok := regexCache[pattern]
 	regexCacheMu.RUnlock()
@@ -110,7 +139,9 @@ func getCachedRegex(pattern string) (*regexp.Regexp, error) {
 		return nil, err
 	}
 	regexCacheMu.Lock()
-	regexCache[pattern] = compiled
+	if len(regexCache) < maxRegexCacheEntries {
+		regexCache[pattern] = compiled
+	}
 	regexCacheMu.Unlock()
 	return compiled, nil
 }
@@ -225,7 +256,10 @@ func (e *CELEvaluator) Supports(rule *SecurityRule) bool {
 }
 
 func (e *CELEvaluator) Compile(rule *SecurityRule) error {
-	if rule == nil || strings.TrimSpace(rule.Spec.Match.CEL) == "" {
+	if rule == nil {
+		return fmt.Errorf("CEL rule is nil")
+	}
+	if strings.TrimSpace(rule.Spec.Match.CEL) == "" {
 		return fmt.Errorf("CEL rule %q has empty expression", rule.Metadata.ID)
 	}
 	ast, iss := e.env.Compile(rule.Spec.Match.CEL)
@@ -235,7 +269,11 @@ func (e *CELEvaluator) Compile(rule *SecurityRule) error {
 	if ast.OutputType() != cel.BoolType && ast.OutputType() != cel.DynType {
 		return fmt.Errorf("CEL rule %s must evaluate to bool, got %s", rule.Metadata.ID, ast.OutputType())
 	}
-	prg, err := e.env.Program(ast)
+	prg, err := e.env.Program(
+		ast,
+		cel.CostLimit(celEvalCostLimit),
+		cel.InterruptCheckFrequency(100),
+	)
 	if err != nil {
 		return fmt.Errorf("CEL program error for rule %s: %w", rule.Metadata.ID, err)
 	}
@@ -277,7 +315,10 @@ func (e *CELEvaluator) Evaluate(rule *SecurityRule, input *EvalInput) ([]RuleMat
 	if obj == nil {
 		obj = map[string]any{}
 	}
-	out, _, err := prg.Eval(map[string]any{
+	evalCtx, cancel := context.WithTimeout(context.Background(), celEvalTimeout)
+	defer cancel()
+
+	out, _, err := prg.ContextEval(evalCtx, map[string]any{
 		"object":           obj,
 		"cluster":          input.Cluster,
 		"namespace":        input.Namespace,
@@ -287,10 +328,6 @@ func (e *CELEvaluator) Evaluate(rule *SecurityRule, input *EvalInput) ([]RuleMat
 		"isKnownSystemPod": input.IsKnownSystemPod,
 	})
 	if err != nil {
-		// Missing optional nested fields in K8s objects (e.g. unset securityContext) should evaluate cleanly as non-match
-		if strings.Contains(err.Error(), "no such key") {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("CEL eval error for rule %s on %s/%s: %w", rule.Metadata.ID, input.Namespace, input.Name, err)
 	}
 	matched, ok := out.Value().(bool)

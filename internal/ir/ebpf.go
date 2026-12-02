@@ -35,7 +35,9 @@ type EBPFEvent struct {
 	QType        string    `json:"qtype,omitempty"`
 	Path         string    `json:"path,omitempty"`
 	Flags        string    `json:"flags,omitempty"`
+	Mode         string    `json:"mode,omitempty"`
 	BTFAvailable *bool     `json:"btfAvailable,omitempty"`
+	Warning      string    `json:"warning,omitempty"`
 	Error        string    `json:"error,omitempty"`
 }
 
@@ -66,8 +68,16 @@ func CheckEBPFKernelSupport(kernelVersion string) (bool, string) {
 // ParseEBPFStream parses newline-delimited JSON (NDJSON) output from k666s-ebpf-probe.
 // Returns captured events and a non-empty btfOrProbeErr if the probe reported BTF/kernel unavailability.
 func ParseEBPFStream(raw string) ([]EBPFEvent, string) {
+	events, btfErr, _ := ParseEBPFStreamWithWarnings(raw)
+	return events, btfErr
+}
+
+// ParseEBPFStreamWithWarnings parses NDJSON output from k666s-ebpf-probe and also returns any
+// non-fatal status warnings (e.g. proc-poll fallback mode or partial hook attachment).
+func ParseEBPFStreamWithWarnings(raw string) ([]EBPFEvent, string, []string) {
 	var events []EBPFEvent
 	var btfErr string
+	var warnings []string
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || line[0] != '{' {
@@ -86,6 +96,8 @@ func ParseEBPFStream(raw string) ([]EBPFEvent, string) {
 				}
 			} else if ev.Error != "" {
 				btfErr = ev.Error
+			} else if ev.Warning != "" {
+				warnings = append(warnings, ev.Warning)
 			}
 			continue
 		}
@@ -97,7 +109,7 @@ func ParseEBPFStream(raw string) ([]EBPFEvent, string) {
 		}
 		events = append(events, ev)
 	}
-	return events, btfErr
+	return events, btfErr, warnings
 }
 
 // ApplyEBPFEventsToResult enriches captured CO-RE eBPF events with client-side Kubernetes Pod metadata

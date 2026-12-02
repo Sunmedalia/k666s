@@ -294,19 +294,83 @@ func (e *Engine) EvaluateSnapshot(snap *k8s.IRSnapshot, opts EvalOptions) *EvalO
 		}
 	}
 
+	// Track resource kinds skipped due to RBAC 403 / collection warnings so unevaluated controls are NOT falsely marked PASSED.
+	skippedKinds := detectSkippedTargetKinds(snap.Warnings)
+	skippedRules := make(map[string]bool)
+	for _, r := range e.bundle.Rules {
+		if !r.IsEnabled() || len(r.Spec.TargetKinds) == 0 {
+			continue
+		}
+		allTargetsSkipped := true
+		for _, tk := range r.Spec.TargetKinds {
+			if !skippedKinds[tk] {
+				allTargetsSkipped = false
+				break
+			}
+		}
+		if allTargetsSkipped {
+			skippedRules[r.Metadata.ID] = true
+			continue
+		}
+		if r.Spec.Match.Declarative != nil && r.Spec.Match.Declarative.BuiltinCheck == "namespace_no_netpol" && skippedKinds["NetworkPolicy"] {
+			skippedRules[r.Metadata.ID] = true
+		}
+	}
+
 	// Compute compliance framework scores
 	for _, fw := range e.bundle.Frameworks {
 		id := normalizeFrameworkID(fw.Metadata.ID)
 		if len(fwFilter) > 0 && !fwFilter[id] {
 			continue
 		}
-		out.Compliance = append(out.Compliance, computeFrameworkScore(fw, failedByRule, exceptedByRule))
+		out.Compliance = append(out.Compliance, computeFrameworkScore(fw, failedByRule, exceptedByRule, skippedRules))
 	}
 
 	return out
 }
 
-func computeFrameworkScore(fw *FrameworkSpec, failedByRule, exceptedByRule map[string]int) FrameworkScore {
+func detectSkippedTargetKinds(warnings []string) map[string]bool {
+	skipped := make(map[string]bool)
+	resToKind := map[string]string{
+		"pods":                           "Pod",
+		"nodes":                          "Node",
+		"namespaces":                     "Namespace",
+		"cronjobs":                       "CronJob",
+		"jobs":                           "Job",
+		"daemonsets":                     "DaemonSet",
+		"deployments":                    "Deployment",
+		"statefulsets":                   "StatefulSet",
+		"services":                       "Service",
+		"ingresses":                      "Ingress",
+		"networkpolicies":                "NetworkPolicy",
+		"roles":                          "Role",
+		"rolebindings":                   "RoleBinding",
+		"clusterroles":                   "ClusterRole",
+		"clusterrolebindings":            "ClusterRoleBinding",
+		"mutatingwebhookconfigurations":  "MutatingWebhookConfiguration",
+		"validatingwebhookconfigurations": "ValidatingWebhookConfiguration",
+		"validatingadmissionpolicies":    "ValidatingAdmissionPolicy",
+	}
+	for _, w := range warnings {
+		lw := strings.ToLower(strings.TrimSpace(w))
+		if lw == "" {
+			continue
+		}
+		if idx := strings.Index(lw, ":"); idx > 0 {
+			prefix := strings.TrimSpace(lw[:idx])
+			// Strip optional "[cluster] " prefix if present.
+			if b := strings.LastIndex(prefix, "]"); b >= 0 {
+				prefix = strings.TrimSpace(prefix[b+1:])
+			}
+			if kind, ok := resToKind[prefix]; ok {
+				skipped[kind] = true
+			}
+		}
+	}
+	return skipped
+}
+
+func computeFrameworkScore(fw *FrameworkSpec, failedByRule, exceptedByRule map[string]int, skippedRules map[string]bool) FrameworkScore {
 	score := FrameworkScore{
 		FrameworkID:   strings.ToLower(fw.Metadata.ID),
 		FrameworkName: fw.Metadata.Name,
@@ -319,24 +383,34 @@ func computeFrameworkScore(fw *FrameworkSpec, failedByRule, exceptedByRule map[s
 		if w <= 0 {
 			w = 1.0
 		}
-		totalWeight += w
 
 		failCnt := 0
 		excCnt := 0
+		skipCnt := 0
 		for _, rid := range ctrl.RuleIDs {
 			failCnt += failedByRule[rid]
 			excCnt += exceptedByRule[rid]
+			if skippedRules[rid] {
+				skipCnt++
+			}
 		}
 		status := "PASSED"
 		if failCnt > 0 {
 			status = "FAILED"
 			score.Failed++
+			totalWeight += w
+		} else if skipCnt > 0 && excCnt == 0 {
+			// Do not falsely mark controls PASSED when underlying resources were unreadable (e.g. RBAC 403).
+			status = "SKIPPED"
+			score.Skipped++
 		} else if excCnt > 0 {
 			status = "EXCEPTED"
 			score.Excepted++
+			totalWeight += w
 			passedWeight += w
 		} else {
 			score.Passed++
+			totalWeight += w
 			passedWeight += w
 		}
 		score.Controls = append(score.Controls, ControlScore{
@@ -350,6 +424,8 @@ func computeFrameworkScore(fw *FrameworkSpec, failedByRule, exceptedByRule map[s
 	}
 	if totalWeight > 0 {
 		score.ScorePercent = math.Round((passedWeight/totalWeight)*1000) / 10
+	} else if score.Skipped > 0 {
+		score.ScorePercent = 0.0
 	} else {
 		score.ScorePercent = 100.0
 	}

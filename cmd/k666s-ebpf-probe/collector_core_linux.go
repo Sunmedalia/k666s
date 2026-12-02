@@ -19,7 +19,7 @@ import (
 	"github.com/cilium/ebpf/rlimit"
 )
 
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -cflags "-O2 -g -Wall" -target bpfel probe ./bpf/probe.bpf.c
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -cflags "-O2 -g -Wall" -target amd64,arm64 probe ./bpf/probe.bpf.c
 
 const (
 	bpfEventExec = 1
@@ -74,7 +74,14 @@ func runCollector(ctx context.Context, cfg probeConfig, out io.Writer) error {
 	}
 	defer objs.Close()
 
+	// Register probe's own PID in kernel probe_cfg map so tracepoints/kprobes skip self-events.
+	selfPID := uint32(os.Getpid())
+	if objs.ProbeCfg != nil {
+		_ = objs.ProbeCfg.Put(uint32(0), selfPID)
+	}
+
 	var links []link.Link
+	var attachErrs []string
 	defer func() {
 		for _, l := range links {
 			_ = l.Close()
@@ -84,22 +91,53 @@ func runCollector(ctx context.Context, cfg probeConfig, out io.Writer) error {
 	if cfg.WantExec {
 		if l, err := link.Tracepoint("sched", "sched_process_exec", objs.HandleExec, nil); err == nil {
 			links = append(links, l)
+		} else {
+			attachErrs = append(attachErrs, fmt.Sprintf("sched_process_exec: %v", err))
 		}
 	}
 	if cfg.WantTCP {
 		if l, err := link.Kprobe("tcp_v4_connect", objs.HandleTcpV4Connect, nil); err == nil {
 			links = append(links, l)
+		} else {
+			attachErrs = append(attachErrs, fmt.Sprintf("tcp_v4_connect: %v", err))
 		}
 	}
 	if cfg.WantDNS {
 		if l, err := link.Kprobe("udp_sendmsg", objs.HandleUdpSendmsg, nil); err == nil {
 			links = append(links, l)
+		} else {
+			attachErrs = append(attachErrs, fmt.Sprintf("udp_sendmsg: %v", err))
 		}
 	}
 	if cfg.WantOpen {
 		if l, err := link.Tracepoint("syscalls", "sys_enter_openat", objs.HandleOpenat, nil); err == nil {
 			links = append(links, l)
+		} else {
+			attachErrs = append(attachErrs, fmt.Sprintf("sys_enter_openat: %v", err))
 		}
+	}
+
+	if len(links) == 0 {
+		btfFalse := false
+		errDetail := "no eBPF hooks selected"
+		if len(attachErrs) > 0 {
+			errDetail = "failed to attach CO-RE eBPF probes: " + strings.Join(attachErrs, "; ")
+		}
+		return emitEvent(out, Event{
+			Type:         "status",
+			Mode:         "ebpf-core",
+			BTFAvailable: &btfFalse,
+			Error:        errDetail,
+		})
+	}
+	if len(attachErrs) > 0 {
+		btfTrue := true
+		_ = emitEvent(out, Event{
+			Type:         "status",
+			Mode:         "ebpf-partial",
+			BTFAvailable: &btfTrue,
+			Warning:      "some CO-RE eBPF probes failed to attach: " + strings.Join(attachErrs, "; "),
+		})
 	}
 
 	rd, err := ringbuf.NewReader(objs.Events)
@@ -130,13 +168,17 @@ func runCollector(ctx context.Context, cfg probeConfig, out io.Writer) error {
 		if err := binary.Read(bytes.NewReader(rec.RawSample), binary.LittleEndian, &raw); err != nil {
 			continue
 		}
+		// Defense-in-depth: skip any event originating from the probe process itself.
+		if raw.PID == selfPID {
+			continue
+		}
 		comm := cStr(raw.Comm[:])
 		dataStr := cStr(raw.Data[:])
-		cg := readCgroup(raw.PID)
-		cid := extractContainerID(cg)
 
 		switch raw.EventType {
 		case bpfEventExec:
+			cg := readCgroup(raw.PID)
+			cid := extractContainerID(cg)
 			cmd := readCmdline(raw.PID)
 			if cmd == "" {
 				cmd = dataStr
@@ -153,6 +195,8 @@ func runCollector(ctx context.Context, cfg probeConfig, out io.Writer) error {
 				ContainerID: cid,
 			})
 		case bpfEventTCP:
+			cg := readCgroup(raw.PID)
+			cid := extractContainerID(cg)
 			_ = emitEvent(out, Event{
 				Type:        "tcp",
 				Proto:       "tcp",
@@ -169,6 +213,8 @@ func runCollector(ctx context.Context, cfg probeConfig, out io.Writer) error {
 		case bpfEventDNS:
 			dom, qtype := parseDNSQueryName(raw.Data[:])
 			if dom != "" {
+				cg := readCgroup(raw.PID)
+				cid := extractContainerID(cg)
 				_ = emitEvent(out, Event{
 					Type:        "dns",
 					PID:         raw.PID,
@@ -181,17 +227,21 @@ func runCollector(ctx context.Context, cfg probeConfig, out io.Writer) error {
 				})
 			}
 		case bpfEventOpen:
-			if isSensitiveOpenPath(dataStr) {
-				_ = emitEvent(out, Event{
-					Type:        "open",
-					PID:         raw.PID,
-					UID:         raw.UID,
-					Comm:        comm,
-					Path:        dataStr,
-					Cgroup:      cg,
-					ContainerID: cid,
-				})
+			// Filter BEFORE reading /proc/<pid>/cgroup so openat never triggers a self-feedback loop.
+			if !isSensitiveOpenPath(dataStr) {
+				continue
 			}
+			cg := readCgroup(raw.PID)
+			cid := extractContainerID(cg)
+			_ = emitEvent(out, Event{
+				Type:        "open",
+				PID:         raw.PID,
+				UID:         raw.UID,
+				Comm:        comm,
+				Path:        dataStr,
+				Cgroup:      cg,
+				ContainerID: cid,
+			})
 		}
 	}
 }

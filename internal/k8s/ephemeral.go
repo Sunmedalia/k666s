@@ -123,9 +123,17 @@ func BuildAdaptedSecurityContext(pod *corev1.Pod, targetContainer string, nsLabe
 			prof = DebugProfileAuto
 			note = "PSA restricted blocked CAP_SYS_PTRACE; downgraded to restricted auto profile (use --deep-node for full cross-UID inspection)"
 		}
-	} else if prof == DebugProfileForensic {
-		sc.Capabilities.Add = []corev1.Capability{"SYS_PTRACE"}
-		note = "Forensic profile added CAP_SYS_PTRACE for cross-UID /proc/<target-pid>/root inspection"
+	} else {
+		// Prevent CreateContainerConfigError when target sets runAsNonRoot=true without explicit runAsUser
+		// and the debug image (e.g. busybox:1.36) defaults to UID 0.
+		if sc.RunAsNonRoot != nil && *sc.RunAsNonRoot && sc.RunAsUser == nil {
+			uid := int64(65534)
+			sc.RunAsUser = &uid
+		}
+		if prof == DebugProfileForensic {
+			sc.Capabilities.Add = []corev1.Capability{"SYS_PTRACE"}
+			note = "Forensic profile added CAP_SYS_PTRACE for cross-UID /proc/<target-pid>/root inspection"
+		}
 	}
 
 	return sc, prof, note
@@ -155,35 +163,55 @@ func (c *Client) RunEphemeralDebugCollector(ctx context.Context, opts EphemeralC
 	}
 
 	cs := c.Clientset()
-	pod, err := cs.CoreV1().Pods(opts.Namespace).Get(ctx, opts.PodName, metav1.GetOptions{})
-	if err != nil {
-		return "", nil, fmt.Errorf("get target pod %s/%s: %w", opts.Namespace, opts.PodName, err)
-	}
-	if pod.Status.Phase != corev1.PodRunning {
-		return "", nil, fmt.Errorf("pod %s/%s is not Running (phase=%s)", opts.Namespace, opts.PodName, pod.Status.Phase)
-	}
-
 	var nsLabels map[string]string
 	if nsObj, nerr := cs.CoreV1().Namespaces().Get(ctx, opts.Namespace, metav1.GetOptions{}); nerr == nil && nsObj != nil {
 		nsLabels = nsObj.Labels
 	}
 	psaLevel := strings.ToLower(strings.TrimSpace(nsLabels["pod-security.kubernetes.io/enforce"]))
-	sc, appliedProfile, secNote := BuildAdaptedSecurityContext(pod, opts.TargetContainer, nsLabels, opts.Profile)
 
-	ephemName := ephemeralContainerName(opts.TargetContainer, time.Now().UnixNano())
-	podCopy := pod.DeepCopy()
-	podCopy.Spec.EphemeralContainers = append(podCopy.Spec.EphemeralContainers, corev1.EphemeralContainer{
-		EphemeralContainerCommon: corev1.EphemeralContainerCommon{
-			Name:            ephemName,
-			Image:           opts.DebugImage,
-			ImagePullPolicy: corev1.PullIfNotPresent,
-			Command:         opts.Command,
-			SecurityContext: sc,
-		},
-		TargetContainerName: opts.TargetContainer,
-	})
+	var (
+		ephemName      string
+		appliedProfile string
+		secNote        string
+	)
+	const maxAttachAttempts = 3
+	for attempt := 1; attempt <= maxAttachAttempts; attempt++ {
+		pod, err := cs.CoreV1().Pods(opts.Namespace).Get(ctx, opts.PodName, metav1.GetOptions{})
+		if err != nil {
+			return "", nil, fmt.Errorf("get target pod %s/%s: %w", opts.Namespace, opts.PodName, err)
+		}
+		if pod.Status.Phase != corev1.PodRunning {
+			return "", nil, fmt.Errorf("pod %s/%s is not Running (phase=%s)", opts.Namespace, opts.PodName, pod.Status.Phase)
+		}
 
-	if _, err := cs.CoreV1().Pods(opts.Namespace).UpdateEphemeralContainers(ctx, opts.PodName, podCopy, metav1.UpdateOptions{}); err != nil {
+		sc, prof, note := BuildAdaptedSecurityContext(pod, opts.TargetContainer, nsLabels, opts.Profile)
+		appliedProfile = prof
+		secNote = note
+		ephemName = ephemeralContainerName(opts.TargetContainer, time.Now().UnixNano()+int64(attempt))
+		podCopy := pod.DeepCopy()
+		podCopy.Spec.EphemeralContainers = append(podCopy.Spec.EphemeralContainers, corev1.EphemeralContainer{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+				Name:            ephemName,
+				Image:           opts.DebugImage,
+				ImagePullPolicy: corev1.PullIfNotPresent,
+				Command:         opts.Command,
+				SecurityContext: sc,
+			},
+			TargetContainerName: opts.TargetContainer,
+		})
+
+		_, err = cs.CoreV1().Pods(opts.Namespace).UpdateEphemeralContainers(ctx, opts.PodName, podCopy, metav1.UpdateOptions{})
+		if err == nil {
+			break
+		}
+		if apierrors.IsConflict(err) && attempt < maxAttachAttempts {
+			select {
+			case <-ctx.Done():
+				return "", nil, fmt.Errorf("attach ephemeral debug container to %s/%s cancelled: %w", opts.Namespace, opts.PodName, ctx.Err())
+			case <-time.After(100 * time.Millisecond):
+				continue
+			}
+		}
 		return "", nil, classifyEphemeralAttachError(err, opts.Namespace, opts.PodName, psaLevel)
 	}
 
@@ -207,8 +235,13 @@ func (c *Client) RunEphemeralDebugCollector(ctx context.Context, opts EphemeralC
 			if st.Name != ephemName {
 				continue
 			}
-			if st.State.Waiting != nil && (st.State.Waiting.Reason == "ErrImagePull" || st.State.Waiting.Reason == "ImagePullBackOff") {
-				return "", res, fmt.Errorf("debug image pull failed (%s): %s; pass --debug-image with a node-cached or private registry image", opts.DebugImage, st.State.Waiting.Message)
+			if st.State.Waiting != nil {
+				switch st.State.Waiting.Reason {
+				case "ErrImagePull", "ImagePullBackOff", "InvalidImageName":
+					return "", res, fmt.Errorf("debug image pull failed (%s): %s; pass --debug-image with a node-cached or private registry image", opts.DebugImage, st.State.Waiting.Message)
+				case "CreateContainerConfigError", "CreateContainerError", "RunContainerError":
+					return "", res, fmt.Errorf("ephemeral debug container failed to start (%s): %s; try --debug-profile=auto or --deep-node", st.State.Waiting.Reason, st.State.Waiting.Message)
+				}
 			}
 			if st.State.Terminated != nil {
 				res.ExitCode = st.State.Terminated.ExitCode

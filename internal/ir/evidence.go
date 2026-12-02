@@ -569,15 +569,24 @@ func CollectPodEvidenceWithOptions(ctx context.Context, client *k8s.Client, name
 		}
 	}
 
-	// 13. Finalize SHA256SUMS + manifest.json
+	// 13. Finalize manifest.json + SHA256SUMS (include manifest.json hash in SHA256SUMS so tampering
+	// CaseID, Collector, ImageDigests, or Warnings is cryptographically detected during offline verification!)
 	manifest.CompletedAt = time.Now().UTC()
-	if err := WriteSHA256Sums(bundleDir, manifest.Files); err != nil {
-		return nil, err
+	manBytes, jerr := json.MarshalIndent(manifest, "", "  ")
+	if jerr != nil {
+		return nil, fmt.Errorf("failed to marshal manifest.json: %w", jerr)
 	}
-	if b, jerr := json.MarshalIndent(manifest, "", "  "); jerr == nil {
-		if werr := os.WriteFile(filepath.Join(bundleDir, "manifest.json"), b, 0o600); werr != nil {
-			return nil, fmt.Errorf("failed to write manifest.json: %w", werr)
-		}
+	if werr := os.WriteFile(filepath.Join(bundleDir, "manifest.json"), manBytes, 0o600); werr != nil {
+		return nil, fmt.Errorf("failed to write manifest.json: %w", werr)
+	}
+	allSums := make(map[string]string, len(manifest.Files)+1)
+	for k, v := range manifest.Files {
+		allSums[k] = v
+	}
+	manHash := sha256.Sum256(manBytes)
+	allSums["manifest.json"] = hex.EncodeToString(manHash[:])
+	if err := WriteSHA256Sums(bundleDir, allSums); err != nil {
+		return nil, err
 	}
 
 	// 14. Optional immutable .tar.gz + .tar.gz.sha256 archive
@@ -661,15 +670,23 @@ func VerifyPodImageDigests(pod *corev1.Pod) []ImageDigestCheck {
 }
 
 // VerifyEvidenceBundle offline-verifies a Chain-of-Custody evidence bundle directory OR .tar.gz archive.
-// Detects missing files, single-byte tampering, manifest/SHA256SUMS discrepancies, and injected extra files.
+// Detects missing files, single-byte tampering (including manifest.json metadata), symlink/non-regular
+// entry injection, duplicate tar entries, manifest/SHA256SUMS discrepancies, and injected extra files.
+// Uses streaming SHA256 hashing so arbitrarily large bundles never OOM or silently truncate.
 func VerifyEvidenceBundle(bundlePath string) (*VerifyResult, error) {
 	bundlePath = expandHomePath(strings.TrimSpace(bundlePath))
 	if bundlePath == "" {
 		return nil, fmt.Errorf("empty bundle path")
 	}
-	info, err := os.Stat(bundlePath)
+	info, err := os.Lstat(bundlePath)
 	if err != nil {
 		return nil, fmt.Errorf("stat bundle %q: %w", bundlePath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to verify symlink bundle path %q", bundlePath)
+	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("bundle path %q is neither a directory nor a regular file", bundlePath)
 	}
 
 	res := &VerifyResult{
@@ -677,49 +694,79 @@ func VerifyEvidenceBundle(bundlePath string) (*VerifyResult, error) {
 		IsArchive:  !info.IsDir(),
 	}
 
+	const maxMetadataBytes = 16 * 1024 * 1024 // 16 MiB cap for SHA256SUMS and manifest.json
 	actualHashes := make(map[string]string)
 	var sumsBytes, manifestBytes []byte
+	var manifestActualHex string
 
 	if info.IsDir() {
 		if err := filepath.WalkDir(bundlePath, func(p string, d fs.DirEntry, werr error) error {
-			if werr != nil || d.IsDir() {
+			if werr != nil {
 				return werr
+			}
+			if p == bundlePath {
+				return nil
 			}
 			rel, rerr := filepath.Rel(bundlePath, p)
 			if rerr != nil {
 				return rerr
 			}
 			rel = filepath.ToSlash(rel)
-			content, rerr := os.ReadFile(p)
-			if rerr != nil {
-				return rerr
+			if d.Type()&os.ModeSymlink != 0 {
+				res.Errors = append(res.Errors, fmt.Sprintf("disallowed symlink %q in evidence bundle", rel))
+				return nil
+			}
+			if d.IsDir() {
+				return nil
+			}
+			linfo, lerr := os.Lstat(p)
+			if lerr != nil {
+				return lerr
+			}
+			if !linfo.Mode().IsRegular() {
+				res.Errors = append(res.Errors, fmt.Sprintf("disallowed non-regular file %q in evidence bundle", rel))
+				return nil
 			}
 			switch rel {
 			case "SHA256SUMS":
+				content, cerr := readBoundedRegularFile(p, maxMetadataBytes)
+				if cerr != nil {
+					res.Errors = append(res.Errors, "read SHA256SUMS: "+cerr.Error())
+					return nil
+				}
 				sumsBytes = content
 			case "manifest.json":
+				content, cerr := readBoundedRegularFile(p, maxMetadataBytes)
+				if cerr != nil {
+					res.Errors = append(res.Errors, "read manifest.json: "+cerr.Error())
+					return nil
+				}
 				manifestBytes = content
-			default:
 				sum := sha256.Sum256(content)
-				actualHashes[rel] = hex.EncodeToString(sum[:])
+				manifestActualHex = hex.EncodeToString(sum[:])
+			default:
+				h, herr := hashFileStreaming(p)
+				if herr != nil {
+					return herr
+				}
+				actualHashes[rel] = h
 			}
 			return nil
 		}); err != nil {
 			return nil, err
 		}
 	} else {
-		// Verify adjacent .sha256 sidecar if present
-		if sidecar, serr := os.ReadFile(bundlePath + ".sha256"); serr == nil {
+		// Verify adjacent .sha256 sidecar using streaming hash (no full-archive os.ReadFile OOM)
+		if sidecar, serr := readBoundedRegularFile(bundlePath+".sha256", 64*1024); serr == nil {
 			expectedHex := ""
 			if fields := strings.Fields(strings.TrimSpace(string(sidecar))); len(fields) >= 1 {
 				expectedHex = strings.ToLower(fields[0])
 			}
-			archData, rerr := os.ReadFile(bundlePath)
-			if rerr != nil {
-				return nil, rerr
+			archHex, herr := hashFileStreaming(bundlePath)
+			if herr != nil {
+				return nil, herr
 			}
-			sum := sha256.Sum256(archData)
-			ok := hex.EncodeToString(sum[:]) == expectedHex
+			ok := archHex == expectedHex
 			res.ArchiveSHA256OK = &ok
 			if !ok {
 				res.Errors = append(res.Errors, fmt.Sprintf("archive SHA256 mismatch against %s.sha256", filepath.Base(bundlePath)))
@@ -737,6 +784,7 @@ func VerifyEvidenceBundle(bundlePath string) (*VerifyResult, error) {
 		}
 		defer gz.Close()
 		tr := tar.NewReader(gz)
+		seenEntries := make(map[string]bool)
 		for {
 			hdr, terr := tr.Next()
 			if terr == io.EOF {
@@ -745,26 +793,49 @@ func VerifyEvidenceBundle(bundlePath string) (*VerifyResult, error) {
 			if terr != nil {
 				return nil, fmt.Errorf("read tar entry: %w", terr)
 			}
-			if hdr.Typeflag != tar.TypeReg {
+			switch hdr.Typeflag {
+			case tar.TypeDir, tar.TypeXHeader, tar.TypeXGlobalHeader:
+				continue
+			case tar.TypeReg, tar.TypeRegA:
+				// Allowed regular file entry
+			default:
+				res.Errors = append(res.Errors, fmt.Sprintf("disallowed non-regular tar entry %q (type=%q)", hdr.Name, string(hdr.Typeflag)))
 				continue
 			}
 			clean := filepath.ToSlash(filepath.Clean(hdr.Name))
-			if strings.HasPrefix(clean, "..") || strings.HasPrefix(clean, "/") {
+			if clean == "." || strings.HasPrefix(clean, "..") || strings.HasPrefix(clean, "/") {
 				res.Errors = append(res.Errors, fmt.Sprintf("unsafe tar entry path %q", hdr.Name))
 				continue
 			}
-			content, rerr := io.ReadAll(io.LimitReader(tr, 64*1024*1024))
-			if rerr != nil {
-				return nil, rerr
+			if seenEntries[clean] {
+				res.Errors = append(res.Errors, fmt.Sprintf("duplicate tar entry path %q", clean))
+				continue
 			}
+			seenEntries[clean] = true
+
 			switch clean {
 			case "SHA256SUMS":
+				content, rerr := readBoundedStream(tr, maxMetadataBytes)
+				if rerr != nil {
+					res.Errors = append(res.Errors, "read SHA256SUMS from archive: "+rerr.Error())
+					continue
+				}
 				sumsBytes = content
 			case "manifest.json":
+				content, rerr := readBoundedStream(tr, maxMetadataBytes)
+				if rerr != nil {
+					res.Errors = append(res.Errors, "read manifest.json from archive: "+rerr.Error())
+					continue
+				}
 				manifestBytes = content
-			default:
 				sum := sha256.Sum256(content)
-				actualHashes[clean] = hex.EncodeToString(sum[:])
+				manifestActualHex = hex.EncodeToString(sum[:])
+			default:
+				hasher := sha256.New()
+				if _, cerr := io.Copy(hasher, tr); cerr != nil {
+					return nil, fmt.Errorf("hash tar entry %q: %w", clean, cerr)
+				}
+				actualHashes[clean] = hex.EncodeToString(hasher.Sum(nil))
 			}
 		}
 	}
@@ -774,10 +845,18 @@ func VerifyEvidenceBundle(bundlePath string) (*VerifyResult, error) {
 	}
 	expectedSums := parseSHA256Sums(sumsBytes)
 
-	// Cross-check manifest.json consistency with SHA256SUMS
+	// Cross-check manifest.json integrity and consistency with SHA256SUMS
 	if len(manifestBytes) == 0 {
 		res.Errors = append(res.Errors, "missing manifest.json file")
 	} else {
+		if expManHex, hasManSum := expectedSums["manifest.json"]; hasManSum {
+			res.CheckedFiles++
+			if !strings.EqualFold(manifestActualHex, expManHex) {
+				res.TamperedFiles = append(res.TamperedFiles, "manifest.json")
+			}
+		} else if len(expectedSums) > 0 {
+			res.Errors = append(res.Errors, "SHA256SUMS missing integrity hash for manifest.json")
+		}
 		var man EvidenceManifest
 		if uerr := json.Unmarshal(manifestBytes, &man); uerr != nil {
 			res.Errors = append(res.Errors, "corrupted manifest.json: "+uerr.Error())
@@ -790,6 +869,9 @@ func VerifyEvidenceBundle(bundlePath string) (*VerifyResult, error) {
 				}
 			}
 			for k := range expectedSums {
+				if k == "manifest.json" {
+					continue
+				}
 				if _, ok := man.Files[k]; !ok {
 					res.Errors = append(res.Errors, fmt.Sprintf("SHA256SUMS lists %q missing from manifest.json", k))
 				}
@@ -797,8 +879,11 @@ func VerifyEvidenceBundle(bundlePath string) (*VerifyResult, error) {
 		}
 	}
 
-	// Verify every expected file against actual bytes
+	// Verify every expected artifact file against actual bytes
 	for rel, expHex := range expectedSums {
+		if rel == "manifest.json" {
+			continue
+		}
 		actHex, exists := actualHashes[rel]
 		if !exists {
 			res.MissingFiles = append(res.MissingFiles, rel)
@@ -821,6 +906,46 @@ func VerifyEvidenceBundle(bundlePath string) (*VerifyResult, error) {
 	sort.Strings(res.ExtraFiles)
 	res.Valid = len(res.Errors) == 0 && len(res.MissingFiles) == 0 && len(res.TamperedFiles) == 0 && len(res.ExtraFiles) == 0 && len(expectedSums) > 0
 	return res, nil
+}
+
+func hashFileStreaming(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return readBoundedStream(f, maxBytes)
+}
+
+func readBoundedStream(r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("exceeds maximum allowed size (%d bytes)", maxBytes)
+	}
+	return data, nil
 }
 
 func parseSHA256Sums(data []byte) map[string]string {
@@ -1114,19 +1239,23 @@ done
 if [ -n "$target_pid" ] && [ -r "/proc/$target_pid/mountinfo" ]; then
   upper=$(grep 'overlay' "/proc/$target_pid/mountinfo" 2>/dev/null | tr ',' '\n' | grep '^upperdir=' | head -n 1 | sed 's/^upperdir=//')
   if [ -n "$upper" ] && [ -d "/host$upper" ]; then
+    clean_upper=$(printf '%%s' "$upper" | tr '\r\n|' '   ')
     find "/host$upper" -maxdepth 6 -type f 2>/dev/null | head -n 200 | while IFS= read -r fp; do
       rel="${fp#/host$upper}"
+      clean_rel=$(printf '%%s' "$rel" | tr '\r\n|' '   ')
       sum=""
       if command -v sha256sum >/dev/null 2>&1; then
         sum=$(sha256sum "$fp" 2>/dev/null | cut -d' ' -f1)
       fi
-      meta=$(ls -ld "$fp" 2>/dev/null)
+      meta=$(ls -ld -- "$fp" 2>/dev/null)
+      set -f
       set -- $meta
-      printf 'FSDIFF|%s|%s|%s|%s|%s|%s|%s\n' '%s' '%s' "$upper" "$rel" "$1" "$5" "$sum"
+      set +f
+      printf 'FSDIFF|%%s|%%s|%%s|%%s|%%s|%%s|%%s\n' '%s' '%s' "$clean_upper" "$clean_rel" "$1" "$5" "$sum"
     done
   fi
 fi
-`, cid, "%s", "%s", "%s", "%s", "%s", "%s", "%s", cname, cid))
+`, cid, cname, cid))
 	}
 	return b.String()
 }
