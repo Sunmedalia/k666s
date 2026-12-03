@@ -647,7 +647,7 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		return nil
 
 	case appctx.FocusSidebarMsg:
-		if !a.sidebar.Collapsed() {
+		if a.isSidebarVisible() {
 			a.focus.SetBase(focus.AreaSidebar)
 		}
 		return nil
@@ -708,7 +708,7 @@ func (a *App) handleDomainMsg(msg tea.Msg) tea.Cmd {
 		return a.toggleQuickPane()
 
 	case appctx.CloseQuickPaneMsg:
-		if a.quick.IsOpen() {
+		if a.quick.IsOpen() || a.focus.Base() == focus.AreaQuick {
 			a.quick.Close()
 			a.tasks.Cancel("quick-inspect")
 			if a.focus.Base() == focus.AreaQuick {

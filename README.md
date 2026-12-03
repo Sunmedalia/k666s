@@ -19,14 +19,14 @@
 </p>
 
 <p align="center">
-  <a href="#-quick-start">Quick Start</a> ·
-  <a href="#-what-you-get">Features</a> ·
-  <a href="#-installation">Install</a> ·
-  <a href="#-cli-cookbook">CLI Cookbook</a> ·
-  <a href="#-cicd-integration">CI/CD</a> ·
-  <a href="#%EF%B8%8F-keyboard-shortcuts">Shortcuts</a> ·
-  <a href="#%EF%B8%8F-configuration">Config</a> ·
-  <a href="#-safety-model">Safety</a>
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#cookbook">CLI Cookbook</a> ·
+  <a href="#cicd">CI/CD</a> ·
+  <a href="#shortcuts">Shortcuts</a> ·
+  <a href="#config">Config</a> ·
+  <a href="#safety">Safety</a>
 </p>
 
 ---
@@ -41,6 +41,8 @@
 │  k666s ir         →  29 YAML+CEL rules · live hunt · forensics · quarantine   │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
+
+<a id="quick-start"></a>
 
 ## ⚡ Quick Start
 
@@ -62,6 +64,8 @@ k666s ir scan                # MITRE / NSA-CISA / CIS compliance scan
 > Press <kbd>?</kbd> anywhere in the TUI for the live shortcut overlay, and <kbd>:</kbd> for the fuzzy command palette.
 
 ---
+
+<a id="features"></a>
 
 ## ✨ What You Get
 
@@ -160,6 +164,8 @@ flowchart LR
 
 ---
 
+<a id="install"></a>
+
 ## 📦 Installation
 
 <details open>
@@ -175,7 +181,7 @@ BASE=https://github.com/Sunmedalia/k666s/releases/download/$VERSION
 curl -fsSLO "$BASE/k666s_${VERSION}_${PLATFORM}.tar.gz"
 curl -fsSLO "$BASE/SHA256SUMS.txt"
 
-# Verify the checksum (use `sha256sum -c` on Linux)
+# Verify the checksum (use `sha256sum -c --ignore-missing` on Linux)
 shasum -a 256 -c --ignore-missing SHA256SUMS.txt
 
 tar -xzf "k666s_${VERSION}_${PLATFORM}.tar.gz"
@@ -245,6 +251,8 @@ k666s --no-watch --refresh 10s                     # polling mode for restricted
 
 ---
 
+<a id="cookbook"></a>
+
 ## 📖 CLI Cookbook
 
 <details open>
@@ -313,7 +321,7 @@ k666s ir timeline --audit-log ./audit/ --audit-only --format timesketch -o timel
 
 # Preserve evidence
 k666s ir collect production/suspicious-pod-abc12 --case-id INC-1042 --archive -o ./evidence/
-k666s ir verify ./evidence/suspicious-pod-abc12.tar.gz
+k666s ir verify ./evidence/<context>_production_suspicious-pod-abc12_<timestamp>.tar.gz
 
 # Contain (reversible; leaves the pod running so volatile evidence survives)
 k666s ir quarantine   production/suspicious-pod-abc12 --detach-from-services
@@ -325,6 +333,8 @@ k666s ir cleanup                                     # remove leftover probe pod
 </details>
 
 ---
+
+<a id="cicd"></a>
 
 ## 🔁 CI/CD Integration
 
@@ -356,6 +366,8 @@ Every engine returns a non-zero exit code when its gate trips, so it can fail a 
 
 ---
 
+<a id="shortcuts"></a>
+
 ## ⌨️ Keyboard Shortcuts
 
 Press <kbd>?</kbd> in the TUI for the full, context-aware list.
@@ -369,7 +381,7 @@ Press <kbd>?</kbd> in the TUI for the full, context-aware list.
 | <kbd>:</kbd> | Command palette (`:pods`, `:crds`, `:rbac`, `:ns`, `:ctx`, `:logs`, `:skin`) |
 | <kbd>j</kbd>/<kbd>k</kbd> · <kbd>g</kbd>/<kbd>G</kbd> · <kbd>PgUp</kbd>/<kbd>PgDn</kbd> | Move · top/bottom · page |
 | <kbd>h</kbd>/<kbd>l</kbd> | Switch tabs / panes |
-| <kbd>Tab</kbd> · <kbd>[</kbd> | Cycle focus · collapse sidebar |
+| <kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> · <kbd>[</kbd> | Cycle focus (Main / Quick Left / Quick Right / Sidebar) · collapse sidebar |
 | <kbd>n</kbd> · <kbd>c</kbd> · <kbd>r</kbd> | Namespace · context · refresh |
 | <kbd>?</kbd> · <kbd>q</kbd> · <kbd>Ctrl</kbd>+<kbd>C</kbd> | Help · back · quit |
 
@@ -382,7 +394,7 @@ Press <kbd>?</kbd> in the TUI for the full, context-aware list.
 | :--- | :--- |
 | <kbd>/</kbd> · <kbd>!</kbd> | Filter · show only unhealthy |
 | <kbd>S</kbd> · <kbd>O</kbd> | Sort mode · flip order |
-| <kbd>Space</kbd> · <kbd>Enter</kbd>/<kbd>d</kbd> · <kbd>y</kbd> | Quick Inspect · detail · YAML |
+| <kbd>Space</kbd> · <kbd>Enter</kbd>/<kbd>d</kbd> · <kbd>y</kbd> | Quick Inspect (<kbd>Tab</kbd> or <kbd>h</kbd>/<kbd>l</kbd> switch panes) · detail · YAML |
 | <kbd>l</kbd>/<kbd>L</kbd> | Open logs for the selection |
 | <kbd>x</kbd> · <kbd>s</kbd> · <kbd>R</kbd> · <kbd>o</kbd> | Exec shell · scale · rollout restart · cordon/uncordon |
 | <kbd>Ctrl</kbd>+<kbd>D</kbd> | Delete (with confirmation) |
@@ -419,6 +431,8 @@ Press <kbd>?</kbd> in the TUI for the full, context-aware list.
 
 ---
 
+<a id="config"></a>
+
 ## ⚙️ Configuration
 
 k666s needs no configuration. Optional files live in `$XDG_CONFIG_HOME/k666s` (default `~/.config/k666s`):
@@ -427,7 +441,7 @@ k666s needs no configuration. Optional files live in `$XDG_CONFIG_HOME/k666s` (d
 ~/.config/k666s/
 ├── config.yaml        # skin, watch/refresh, log buffer limits
 ├── views.yaml         # per-resource columns and default sort
-├── plugins.yaml       # key-bound external commands (disabled under --readonly)
+├── plugins.yaml       # key-bound external commands (write plugins disabled under --readonly)
 ├── skins/<name>.yaml  # custom color palettes
 ├── diag.yaml          # doctor exclusions (or ./.k666s-diag.yaml per project)
 └── ir.yaml            # custom IR rules, exceptions, registry / probe images
@@ -446,12 +460,14 @@ logs:
 
 ---
 
+<a id="safety"></a>
+
 ## 🛡️ Safety Model
 
 k666s is designed to be pointed at production.
 
-- **`--readonly` is enforced in the client**, not just hidden in the UI: TUI actions, plugins and mutating CLI commands are all refused.
-- **Secret values are never read.** RBAC, diagnostics and forensics collect Secret metadata only (or TLS expiry for certificates).
+- **`--readonly` is enforced in the client**, not just hidden in the UI: TUI actions, write plugins and mutating CLI commands are all refused.
+- **Secret values are never written to reports or bundles.** RBAC and diagnostics use metadata-only listings (plus TLS expiry for `kubernetes.io/tls` Secrets); `ir collect` hashes referenced Secret keys in memory without persisting raw values (TUI reads a Secret only when explicitly opened).
 - **Anything that writes to the cluster is opt-in and named explicitly**: `--deep-node`, `--ephemeral-fallback`, `--include-fs-diff`, `quarantine`, `suspend`. Probe pods are labelled `k666s.io/ir-probe=true` and removed automatically (or with `ir cleanup`).
 - **Containment is reversible.** `quarantine` keeps the pod running so memory and filesystem evidence survive; `unquarantine` restores labels and removes the policies.
 - **Critical controls can't be silenced.** Redline rules such as `K6S-RBAC-001`/`K6S-RBAC-002` are `NonSuppressible`.

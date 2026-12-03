@@ -232,6 +232,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.ctx.Height = msg.Height
 		a.modal.SetSize(msg.Width, msg.Height)
 		a.palette.SetSize(msg.Width, msg.Height)
+		if a.focus.Base() == focus.AreaSidebar && !a.isSidebarVisible() {
+			a.focus.SetBase(focus.AreaMain)
+		}
+		if a.focus.Base() == focus.AreaQuick && !a.isQuickPaneVisible() {
+			a.focus.SetBase(focus.AreaMain)
+			a.quick.SetActiveSide(0)
+		}
 		a.syncPageSizes()
 		return a, nil
 	case tea.KeyMsg:
@@ -339,7 +346,13 @@ func (a *App) handleRootGlobalKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 		a.syncPageSizes()
 		return true, nil
 	case key.Matches(msg, a.keys.FocusCycle):
-		a.cycleBaseFocus()
+		a.cycleBaseFocus(1)
+		return true, nil
+	case key.Matches(msg, a.keys.FocusCyclePrev):
+		if a.activeKind == k8s.KindIR && a.focus.Base() == focus.AreaMain {
+			return false, nil
+		}
+		a.cycleBaseFocus(-1)
 		return true, nil
 	case key.Matches(msg, a.keys.SwitchNS):
 		opts := append([]string{"all"}, a.ctx.Namespaces...)
@@ -392,22 +405,67 @@ func (a *App) handleRootGlobalKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 	return false, nil
 }
 
-func (a *App) cycleBaseFocus() {
-	switch a.focus.Base() {
-	case focus.AreaMain:
-		if a.quick.IsOpen() && a.activeKind != k8s.KindOverview && a.activeKind != k8s.KindIR && a.activeKind != k8s.KindRBACAudit {
-			a.focus.SetBase(focus.AreaQuick)
-		} else if !a.sidebar.Collapsed() {
-			a.focus.SetBase(focus.AreaSidebar)
-		}
-	case focus.AreaQuick:
-		if !a.sidebar.Collapsed() {
-			a.focus.SetBase(focus.AreaSidebar)
-		} else {
-			a.focus.SetBase(focus.AreaMain)
-		}
-	default:
+type focusSlot struct {
+	area      focus.Area
+	quickSide int
+}
+
+func (a *App) isSidebarVisible() bool {
+	sideW, _, _ := a.mainPaneDims()
+	return sideW > 0
+}
+
+func (a *App) isQuickPaneVisible() bool {
+	_, _, bodyH := a.mainPaneDims()
+	_, bottomH := a.mainSplitHeights(bodyH)
+	return bottomH > 0
+}
+
+func (a *App) focusRing() []focusSlot {
+	slots := []focusSlot{{area: focus.AreaMain}}
+	if a.isQuickPaneVisible() {
+		slots = append(slots,
+			focusSlot{area: focus.AreaQuick, quickSide: 0},
+			focusSlot{area: focus.AreaQuick, quickSide: 1},
+		)
+	}
+	if a.isSidebarVisible() {
+		slots = append(slots, focusSlot{area: focus.AreaSidebar})
+	}
+	return slots
+}
+
+func (a *App) cycleBaseFocus(delta int) {
+	slots := a.focusRing()
+	if len(slots) <= 1 {
 		a.focus.SetBase(focus.AreaMain)
+		a.quick.SetActiveSide(0)
+		return
+	}
+	curArea := a.focus.Base()
+	curSide := 0
+	if curArea == focus.AreaQuick {
+		curSide = a.quick.ActiveSide()
+	}
+	curIdx := -1
+	for i, s := range slots {
+		if s.area == curArea && (curArea != focus.AreaQuick || s.quickSide == curSide) {
+			curIdx = i
+			break
+		}
+	}
+	var next focusSlot
+	if curIdx < 0 {
+		next = slots[0]
+	} else {
+		nextIdx := (curIdx + delta + len(slots)) % len(slots)
+		next = slots[nextIdx]
+	}
+	a.focus.SetBase(next.area)
+	if next.area == focus.AreaQuick {
+		a.quick.SetActiveSide(next.quickSide)
+	} else {
+		a.quick.SetActiveSide(0)
 	}
 }
 
@@ -723,7 +781,9 @@ func (a *App) View() string {
 	}
 
 	var bindings []key.Binding
-	if cur := a.router.Current(); cur != nil {
+	if a.isRootView() && a.focus.Top() == focus.AreaQuick {
+		bindings = a.quick.HelpBindings()
+	} else if cur := a.router.Current(); cur != nil {
 		bindings = cur.HelpBindings(a.ctx.IsReadOnly())
 	}
 	hints := keys.RenderBindings(bindings, a.ctx.Width-4)

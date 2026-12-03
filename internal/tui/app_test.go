@@ -1690,3 +1690,212 @@ func TestHealthWorkspaceFourTabsFiltersProfileAndModals(t *testing.T) {
 		t.Fatalf("expected preferred container 'pay' pre-selected in LogPage, got page=%s container=%q", app.Router().Current().ID(), app.LogPage().CurrentContainer())
 	}
 }
+
+func TestQuickPaneTabCyclesLeftAndRightAsSeparateBlocks(t *testing.T) {
+	app := NewApp(nil, "all", 4*time.Second)
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	app.Update(appctx.ListLoadedMsg{Kind: k8s.KindPods, List: samplePodList()})
+
+	// With QuickPane closed, Tab cycles Main <-> Sidebar only.
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.Focus().Top() != focus.AreaSidebar {
+		t.Fatalf("expected Tab with closed QuickPane to focus Sidebar, got %v", app.Focus().Top())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.Focus().Top() != focus.AreaMain {
+		t.Fatalf("expected second Tab to return to Main, got %v", app.Focus().Top())
+	}
+
+	// Open bottom Quick Inspect pane with Space and populate Images/Command + Relations.
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	app.Update(appctx.DetailLoadedMsg{
+		QuickInspect: true,
+		Detail: &k8s.ResourceDetail{
+			Kind:      k8s.KindPods,
+			Namespace: "kube-system",
+			Name:      "coredns-1",
+			Status:    "Running",
+			Health:    k8s.HealthOK,
+			Containers: []k8s.ContainerInfo{
+				{
+					Name:    "coredns",
+					Image:   "registry.k8s.io/coredns/coredns:v1.11.1",
+					Command: []string{"/coredns", "-conf", "/etc/coredns/Corefile"},
+					State:   "Running",
+					Health:  k8s.HealthOK,
+				},
+			},
+			Relations: []k8s.ResourceRef{
+				{Relation: "Node", Kind: k8s.KindNodes, Name: "k8s-node1"},
+				{Relation: "Owner Deployment", Kind: k8s.KindDeployments, Namespace: "kube-system", Name: "coredns"},
+			},
+		},
+	})
+
+	// Forward Tab cycle: Main -> Quick Left (Images & Command) -> Quick Right (Relations) -> Sidebar -> Main.
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.Focus().Top() != focus.AreaQuick || app.QuickPane().ActiveSide() != 0 {
+		t.Fatalf("Tab #1 expected Quick Left (side=0), got focus=%v side=%d", app.Focus().Top(), app.QuickPane().ActiveSide())
+	}
+	vLeft := app.View()
+	assertNoCJK(t, vLeft)
+	if !strings.Contains(vLeft, "CMD/IMAGE") || !strings.Contains(vLeft, "Relations") {
+		t.Errorf("Quick Left focused view missing expected CMD/IMAGE pill or hints")
+	}
+
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.Focus().Top() != focus.AreaQuick || app.QuickPane().ActiveSide() != 1 {
+		t.Fatalf("Tab #2 expected Quick Right (side=1), got focus=%v side=%d", app.Focus().Top(), app.QuickPane().ActiveSide())
+	}
+	vRight := app.View()
+	assertNoCJK(t, vRight)
+	if !strings.Contains(vRight, "RELATIONS") || !strings.Contains(vRight, "Jump") {
+		t.Errorf("Quick Right focused view missing expected RELATIONS pill or Jump hint")
+	}
+	// Up/Down inside Quick Right navigates relations directly after Tabbing into it.
+	app.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if app.QuickPane().RelCursor() != 1 {
+		t.Fatalf("expected Down in Tab-focused Relations block to move relCursor to 1, got %d", app.QuickPane().RelCursor())
+	}
+
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.Focus().Top() != focus.AreaSidebar {
+		t.Fatalf("Tab #3 expected Sidebar, got focus=%v", app.Focus().Top())
+	}
+
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.Focus().Top() != focus.AreaMain {
+		t.Fatalf("Tab #4 expected Main, got focus=%v", app.Focus().Top())
+	}
+
+	// Reverse Shift+Tab cycle: Main -> Sidebar -> Quick Right -> Quick Left -> Main.
+	app.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	if app.Focus().Top() != focus.AreaSidebar {
+		t.Fatalf("Shift+Tab #1 expected Sidebar, got focus=%v", app.Focus().Top())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	if app.Focus().Top() != focus.AreaQuick || app.QuickPane().ActiveSide() != 1 {
+		t.Fatalf("Shift+Tab #2 expected Quick Right (side=1), got focus=%v side=%d", app.Focus().Top(), app.QuickPane().ActiveSide())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	if app.Focus().Top() != focus.AreaQuick || app.QuickPane().ActiveSide() != 0 {
+		t.Fatalf("Shift+Tab #3 expected Quick Left (side=0), got focus=%v side=%d", app.Focus().Top(), app.QuickPane().ActiveSide())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	if app.Focus().Top() != focus.AreaMain {
+		t.Fatalf("Shift+Tab #4 expected Main, got focus=%v", app.Focus().Top())
+	}
+
+	// Interop between h/l and Tab: Tab -> Left, l -> Right, Tab -> Sidebar.
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.Focus().Top() != focus.AreaQuick || app.QuickPane().ActiveSide() != 1 {
+		t.Fatalf("expected 'l' to switch to Quick Right, got focus=%v side=%d", app.Focus().Top(), app.QuickPane().ActiveSide())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.Focus().Top() != focus.AreaSidebar {
+		t.Fatalf("expected Tab after 'l' on Quick Right to advance to Sidebar, got focus=%v", app.Focus().Top())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyTab}) // back to Main
+
+	// Collapse sidebar ('['): Tab cycles Main -> Quick Left -> Quick Right -> Main.
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'['}})
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.Focus().Top() != focus.AreaQuick || app.QuickPane().ActiveSide() != 0 {
+		t.Fatalf("collapsed sidebar Tab #1 expected Quick Left, got focus=%v side=%d", app.Focus().Top(), app.QuickPane().ActiveSide())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.Focus().Top() != focus.AreaQuick || app.QuickPane().ActiveSide() != 1 {
+		t.Fatalf("collapsed sidebar Tab #2 expected Quick Right, got focus=%v side=%d", app.Focus().Top(), app.QuickPane().ActiveSide())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.Focus().Top() != focus.AreaMain {
+		t.Fatalf("collapsed sidebar Tab #3 expected Main, got focus=%v", app.Focus().Top())
+	}
+
+	// Pressing Esc while focused on Quick Right closes QuickPane AND returns focus to Main.
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.QuickPane().IsOpen() || app.Focus().Top() != focus.AreaMain {
+		t.Fatalf("expected Esc inside Quick Right to close QuickPane and restore Main focus, got open=%v focus=%v", app.QuickPane().IsOpen(), app.Focus().Top())
+	}
+
+	// Pressing Space while focused on Quick Left closes QuickPane AND returns focus to Main.
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	if app.QuickPane().IsOpen() || app.Focus().Top() != focus.AreaMain {
+		t.Fatalf("expected Space inside Quick Left to close QuickPane and restore Main focus, got open=%v focus=%v", app.QuickPane().IsOpen(), app.Focus().Top())
+	}
+
+	// Re-expand sidebar and verify compact 120x36 rendering + resize safety when height shrinks below split threshold.
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'['}})
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	assertNoCJK(t, app.View())
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 16}) // bodyH = 13 < 16 -> bottomH = 0
+	if app.Focus().Top() != focus.AreaMain {
+		t.Fatalf("expected shrinking window below QuickPane threshold to restore Main focus, got %v", app.Focus().Top())
+	}
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+
+	// Verify Health view ('2') QuickPane also cycles Left (Evidence) -> Right (Causal Chain) via Tab.
+	app.Update(appctx.SnapshotLoadedMsg{
+		Snap: &k8s.ClusterSnapshot{},
+		Report: &diag.Report{
+			Findings: []diag.Finding{
+				{
+					Severity:   diag.SeverityCritical,
+					RuleID:     "K6D-AVAIL-001",
+					Category:   "Image Pull",
+					Kind:       k8s.KindPods,
+					Namespace:  "prod",
+					Name:       "broken-web",
+					Title:      "ImagePullBackOff",
+					RootCause:  "image not found",
+					Suggestion: "check image tag",
+					Related: []k8s.ResourceRef{
+						{Relation: "Node", Kind: k8s.KindNodes, Name: "node-1"},
+					},
+				},
+			},
+			CriticalCount: 1,
+		},
+	})
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	app.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.Focus().Top() != focus.AreaQuick || app.QuickPane().ActiveSide() != 0 {
+		t.Fatalf("Health Tab #1 expected Quick Left (Evidence), got focus=%v side=%d", app.Focus().Top(), app.QuickPane().ActiveSide())
+	}
+	hvLeft := app.View()
+	assertNoCJK(t, hvLeft)
+	if !strings.Contains(hvLeft, "EVIDENCE") {
+		t.Errorf("Health Quick Left view missing EVIDENCE badge")
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.Focus().Top() != focus.AreaQuick || app.QuickPane().ActiveSide() != 1 {
+		t.Fatalf("Health Tab #2 expected Quick Right (Causal Chain), got focus=%v side=%d", app.Focus().Top(), app.QuickPane().ActiveSide())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.Focus().Top() != focus.AreaSidebar {
+		t.Fatalf("Health Tab #3 expected Sidebar, got focus=%v", app.Focus().Top())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.Focus().Top() != focus.AreaMain {
+		t.Fatalf("Health Tab #4 expected Main, got focus=%v", app.Focus().Top())
+	}
+
+	// Verify IR view ('0') still allows Shift+Tab to cycle IR sub-tabs backwards when focused on Main.
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'0'}})
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.IRPage().ActiveTab() != pages.IRTabTimeline {
+		t.Fatalf("expected IRTabTimeline after 'l', got %v", app.IRPage().ActiveTab())
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	if app.IRPage().ActiveTab() != pages.IRTabFindings || app.Focus().Top() != focus.AreaMain {
+		t.Fatalf("expected Shift+Tab on IR main page to return to IRTabFindings, got tab=%v focus=%v", app.IRPage().ActiveTab(), app.Focus().Top())
+	}
+}

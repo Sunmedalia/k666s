@@ -181,7 +181,7 @@ BASE=https://github.com/Sunmedalia/k666s/releases/download/$VERSION
 curl -fsSLO "$BASE/k666s_${VERSION}_${PLATFORM}.tar.gz"
 curl -fsSLO "$BASE/SHA256SUMS.txt"
 
-# 校验（Linux 上可用 `sha256sum -c`）
+# 校验（Linux 上可用 `sha256sum -c --ignore-missing`）
 shasum -a 256 -c --ignore-missing SHA256SUMS.txt
 
 tar -xzf "k666s_${VERSION}_${PLATFORM}.tar.gz"
@@ -321,7 +321,7 @@ k666s ir timeline --audit-log ./audit/ --audit-only --format timesketch -o timel
 
 # 固定证据
 k666s ir collect production/suspicious-pod-abc12 --case-id INC-1042 --archive -o ./evidence/
-k666s ir verify ./evidence/suspicious-pod-abc12.tar.gz
+k666s ir verify ./evidence/<context>_production_suspicious-pod-abc12_<timestamp>.tar.gz
 
 # 隔离（可回滚；Pod 保持运行，内存与文件系统证据不丢失）
 k666s ir quarantine   production/suspicious-pod-abc12 --detach-from-services
@@ -381,7 +381,7 @@ k666s ir cleanup                                     # 清理残留探针 Pod
 | <kbd>:</kbd> | 命令面板（`:pods`、`:crds`、`:rbac`、`:ns`、`:ctx`、`:logs`、`:skin`） |
 | <kbd>j</kbd>/<kbd>k</kbd> · <kbd>g</kbd>/<kbd>G</kbd> · <kbd>PgUp</kbd>/<kbd>PgDn</kbd> | 移动 · 顶部/底部 · 翻页 |
 | <kbd>h</kbd>/<kbd>l</kbd> | 切换标签页 / 面板 |
-| <kbd>Tab</kbd> · <kbd>[</kbd> | 切换焦点 · 折叠侧边栏 |
+| <kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> · <kbd>[</kbd> | 切换焦点（主视图 / 快速预览左 / 快速预览右 / 侧边栏） · 折叠侧边栏 |
 | <kbd>n</kbd> · <kbd>c</kbd> · <kbd>r</kbd> | 命名空间 · 上下文 · 刷新 |
 | <kbd>?</kbd> · <kbd>q</kbd> · <kbd>Ctrl</kbd>+<kbd>C</kbd> | 帮助 · 返回 · 退出 |
 
@@ -394,7 +394,7 @@ k666s ir cleanup                                     # 清理残留探针 Pod
 | :--- | :--- |
 | <kbd>/</kbd> · <kbd>!</kbd> | 过滤 · 仅显示异常 |
 | <kbd>S</kbd> · <kbd>O</kbd> | 排序模式 · 反转顺序 |
-| <kbd>Space</kbd> · <kbd>Enter</kbd>/<kbd>d</kbd> · <kbd>y</kbd> | 快速预览 · 详情 · YAML |
+| <kbd>Space</kbd> · <kbd>Enter</kbd>/<kbd>d</kbd> · <kbd>y</kbd> | 快速预览（<kbd>Tab</kbd> 或 <kbd>h</kbd>/<kbd>l</kbd> 切换面板） · 详情 · YAML |
 | <kbd>l</kbd>/<kbd>L</kbd> | 查看所选资源日志 |
 | <kbd>x</kbd> · <kbd>s</kbd> · <kbd>R</kbd> · <kbd>o</kbd> | exec 终端 · 扩缩容 · 滚动重启 · 封锁/解封节点 |
 | <kbd>Ctrl</kbd>+<kbd>D</kbd> | 删除（需确认） |
@@ -441,7 +441,7 @@ k666s 开箱即用，无需配置。可选配置文件位于 `$XDG_CONFIG_HOME/k
 ~/.config/k666s/
 ├── config.yaml        # 皮肤、Watch/刷新、日志缓冲上限
 ├── views.yaml         # 各资源的列与默认排序
-├── plugins.yaml       # 绑定快捷键的外部命令（--readonly 下禁用）
+├── plugins.yaml       # 绑定快捷键的外部命令（--readonly 下禁用写插件）
 ├── skins/<name>.yaml  # 自定义配色
 ├── diag.yaml          # doctor 豁免（或项目内 ./.k666s-diag.yaml）
 └── ir.yaml            # 自定义 IR 规则、豁免、镜像仓库 / 探针镜像
@@ -466,8 +466,8 @@ logs:
 
 k666s 的设计目标就是可以放心对着生产集群使用。
 
-- **`--readonly` 在客户端层强制生效**，不只是隐藏按钮：TUI 操作、插件和会写集群的 CLI 命令都会被拒绝。
-- **从不读取 Secret 的值。** RBAC、诊断与取证只采集 Secret 元数据（证书仅读取 TLS 过期时间）。
+- **`--readonly` 在客户端层强制生效**，不只是隐藏按钮：TUI 操作、写插件和会写集群的 CLI 命令都会被拒绝。
+- **报告与证据包从不落盘 Secret 明文。** RBAC 与诊断仅采集元数据（诊断对 `kubernetes.io/tls` 读取证书过期时间）；`ir collect` 仅在内存中对引用的 Secret 键值计算哈希而不写入原始值（TUI 仅在主动查看 Secret 详情时读取）。
 - **所有写集群的行为都需显式开启**：`--deep-node`、`--ephemeral-fallback`、`--include-fs-diff`、`quarantine`、`suspend`。探针 Pod 带有 `k666s.io/ir-probe=true` 标签并自动删除（也可用 `ir cleanup` 清理）。
 - **隔离可回滚。** `quarantine` 保持 Pod 运行，保留内存与文件系统证据；`unquarantine` 恢复标签并删除隔离策略。
 - **关键控制项无法被静音。** `K6S-RBAC-001`/`K6S-RBAC-002` 等红线规则为 `NonSuppressible`。

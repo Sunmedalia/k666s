@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"k666s/internal/diag"
 	"k666s/internal/k8s"
 	"k666s/internal/tui/appctx"
+	"k666s/internal/tui/keys"
 	"k666s/internal/tui/styles"
 )
 
@@ -45,6 +47,13 @@ func NewQuickPane(ctx *appctx.Context) *QuickPane {
 func (qp *QuickPane) Init() tea.Cmd       { return nil }
 func (qp *QuickPane) IsOpen() bool        { return qp.open }
 func (qp *QuickPane) ActiveSide() int     { return qp.activeSide }
+func (qp *QuickPane) SetActiveSide(side int) {
+	if side != 1 {
+		qp.activeSide = 0
+		return
+	}
+	qp.activeSide = 1
+}
 func (qp *QuickPane) RelCursor() int      { return qp.relCursor }
 func (qp *QuickPane) Detail() *k8s.ResourceDetail { return qp.detail }
 func (qp *QuickPane) Finding() *diag.Finding      { return qp.finding }
@@ -224,8 +233,10 @@ func (qp *QuickPane) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return qp, nil
 	case "G":
-		if qp.activeSide == 1 && len(qp.effectiveRelations()) > 0 {
-			qp.relCursor = len(qp.effectiveRelations()) - 1
+		if qp.activeSide == 1 {
+			if n := len(qp.effectiveRelations()); n > 0 {
+				qp.relCursor = n - 1
+			}
 		} else {
 			qp.leftVP.GotoBottom()
 		}
@@ -264,6 +275,37 @@ func (qp *QuickPane) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return qp, nil
 	}
+}
+
+// HelpBindings returns contextual footer key hints for the currently focused QuickPane block.
+func (qp *QuickPane) HelpBindings() []key.Binding {
+	if qp.activeSide == 1 {
+		return []key.Binding{
+			keys.Hint("j/k", "Select"),
+			keys.Hint("Enter", "Jump"),
+			keys.Hint("Tab", "NextPane"),
+			keys.Hint("Shift+Tab", "PrevPane"),
+			keys.Hint("h/<-", "LeftPane"),
+			keys.Hint("d", "Details"),
+			keys.Hint("y", "YAML"),
+			keys.Hint("Space/Esc", "Close"),
+		}
+	}
+	h := []key.Binding{
+		keys.Hint("j/k", "Scroll"),
+		keys.Hint("Tab", "Relations"),
+		keys.Hint("Shift+Tab", "Main"),
+		keys.Hint("l/->", "Relations"),
+		keys.Hint("Enter/d", "Details"),
+	}
+	if qp.detail != nil && qp.detail.Kind.SupportsLogs() {
+		h = append(h, keys.Hint("L", "Logs"))
+	}
+	h = append(h,
+		keys.Hint("y", "YAML"),
+		keys.Hint("Space/Esc", "Close"),
+	)
+	return h
 }
 
 func (qp *QuickPane) rebuildLeft(leftW int) {
@@ -328,12 +370,30 @@ func (qp *QuickPane) View() string {
 		qp.rebuildLeft(leftW)
 	}
 
+	leftBadge := "CMD/IMAGE"
+	if qp.finding != nil {
+		leftBadge = "EVIDENCE"
+	} else if qp.detail != nil && len(qp.detail.Containers) == 0 {
+		leftBadge = "CONFIG"
+	} else if qp.targetKind == k8s.KindIngresses {
+		leftBadge = "CONFIG"
+	}
+
 	hint := styles.Muted.Render("Tab:Focus  Space:Close")
 	if qp.focused {
+		badge := leftBadge
+		detailHint := "j/k:Scroll  Tab/->:Relations  Space:Close"
+		shortHint := "Tab:Relations"
 		if qp.activeSide == 1 {
-			hint = styles.PillOn.Render("RELATIONS") + " " + styles.Muted.Render("Up/Dn:Pick  Enter:Jump  <-:Left  Space:Close")
+			badge = "RELATIONS"
+			detailHint = "j/k:Pick  Enter:Jump  Tab:Next  Space:Close"
+			shortHint = "Tab:Next"
+		}
+		fullHint := styles.PillOn.Render(badge) + " " + styles.Muted.Render(detailHint)
+		if lipgloss.Width(titleLeft)+lipgloss.Width(fullHint)+2 <= innerW {
+			hint = fullHint
 		} else {
-			hint = styles.PillOn.Render("CMD/IMAGE") + " " + styles.Muted.Render("Up/Dn:Scroll  ->:Relations  Space:Close")
+			hint = styles.PillOn.Render(badge) + " " + styles.Muted.Render(shortHint)
 		}
 	}
 	topBar := styles.JoinLeftRight(titleLeft, hint, innerW)
@@ -359,25 +419,35 @@ func (qp *QuickPane) View() string {
 		rightTitle = fmt.Sprintf("Causal Chain & Relations (%d)", rightCount)
 	}
 
+	leftFocused := qp.focused && qp.activeSide == 0
+	rightFocused := qp.focused && qp.activeSide == 1
 	leftHdrStyle := styles.SubTitle
 	rightHdrStyle := styles.SubTitle
-	if qp.focused && qp.activeSide == 0 {
+	leftRuleStyle := styles.Muted
+	rightRuleStyle := styles.Muted
+	leftPctStyle := styles.Muted
+	rightBadgeStyle := styles.Muted
+	if leftFocused {
 		leftHdrStyle = styles.TabActive
-	} else if qp.focused && qp.activeSide == 1 {
+		leftRuleStyle = lipgloss.NewStyle().Foreground(styles.ColorPrimary)
+		leftPctStyle = styles.KeyHint
+	} else if rightFocused {
 		rightHdrStyle = styles.TabActive
+		rightRuleStyle = lipgloss.NewStyle().Foreground(styles.ColorPrimary)
+		rightBadgeStyle = styles.KeyHint
 	}
-	leftPct := styles.Muted.Render(fmt.Sprintf("%3.0f%%", qp.leftVP.ScrollPercent()*100))
-	rightBadge := styles.Muted.Render("Enter:Jump")
+	leftPct := leftPctStyle.Render(fmt.Sprintf("%3.0f%%", qp.leftVP.ScrollPercent()*100))
+	rightBadge := rightBadgeStyle.Render("Enter:Jump")
 	if rightCount > 0 {
-		rightBadge = styles.Muted.Render(fmt.Sprintf("%d/%d Enter:Jump", qp.relCursor+1, rightCount))
+		rightBadge = rightBadgeStyle.Render(fmt.Sprintf("%d/%d Enter:Jump", qp.relCursor+1, rightCount))
 	}
 
 	leftSub := styles.JoinLeftRight(leftHdrStyle.Render(" "+leftTitle+" "), leftPct, leftW)
 	rightSub := styles.JoinLeftRight(rightHdrStyle.Render(" "+rightTitle+" "), rightBadge, rightW)
 
-	leftCol := leftSub + "\n" + styles.Muted.Render(strings.Repeat("─", leftW)) + "\n" + qp.leftVP.View()
-	rightBody := qp.renderRightRelations(rightW, vpH, qp.focused && qp.activeSide == 1)
-	rightCol := rightSub + "\n" + styles.Muted.Render(strings.Repeat("─", rightW)) + "\n" + rightBody
+	leftCol := leftSub + "\n" + leftRuleStyle.Render(strings.Repeat("─", leftW)) + "\n" + qp.leftVP.View()
+	rightBody := qp.renderRightRelations(rightW, vpH, rightFocused)
+	rightCol := rightSub + "\n" + rightRuleStyle.Render(strings.Repeat("─", rightW)) + "\n" + rightBody
 
 	divLines := make([]string, vpH+2)
 	for i := range divLines {
