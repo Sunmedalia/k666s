@@ -17,6 +17,7 @@ type Global struct {
 	Refresh        key.Binding
 	ToggleSidebar  key.Binding
 	FocusCycle     key.Binding
+	FocusCyclePrev key.Binding
 	CommandPalette key.Binding
 	NavOverview    key.Binding
 	NavHealth      key.Binding
@@ -41,6 +42,7 @@ func DefaultGlobal() Global {
 		Refresh:        key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "Refresh")),
 		ToggleSidebar:  key.NewBinding(key.WithKeys("["), key.WithHelp("[", "Sidebar")),
 		FocusCycle:     key.NewBinding(key.WithKeys("tab"), key.WithHelp("Tab", "Focus")),
+		FocusCyclePrev: key.NewBinding(key.WithKeys("shift+tab"), key.WithHelp("Shift+Tab", "Prev Focus")),
 		CommandPalette: key.NewBinding(key.WithKeys(":"), key.WithHelp(":", "Command")),
 		NavOverview:    key.NewBinding(key.WithKeys("1"), key.WithHelp("1", "Overview")),
 		NavHealth:      key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "Health")),
@@ -86,7 +88,7 @@ func RenderBindings(bindings []key.Binding, maxWidth int) string {
 const FullHelpText = `GLOBAL NAVIGATION (VIM hjkl = Left / Down / Up / Right)
   h / l or <- ->  Switch Tabs (Detail & IR), switch Split Panes (Quick Inspect), or Sidebar<->Main
   j / k or Up/Dn  Move cursor / scroll (circular wrap-around)
-  Tab / [         Switch focus (Main/Quick/Sidebar) / Collapse sidebar
+  Tab / Shift+Tab Cycle focus (Main / Quick Left / Quick Right / Sidebar); [ collapses sidebar
   PgUp / PgDn     Fast scroll; g = top, G = bottom
   1 ~ 9, 0        Quick jump:
                   1 Overview | 2 Health | 0 IR Hunt | 3 Pods | 4 Deploy | 5 Svc | 6 CM | 7 Nodes | 8 Events | 9 SA
@@ -107,7 +109,7 @@ TABLE FILTERING & SORTING
   /               Live keyword filter (Enter confirm, Esc clear)
   !               Toggle abnormal-only resources
   S / O           Sort Mode (<-/-> or h/l pick column, Space sort/flip) / Flip ASC-DESC
-  Space           Toggle bottom split Quick Inspect (h/l switch Left/Right, Enter jump Relation)
+  Space           Toggle bottom split Quick Inspect (Tab or h/l switch Left/Right, Enter jump)
   Enter / d       Open structured detail inspector (h/l switch tabs, L for Logs)
   l / L / y       Jump straight to Logs / Highlighted YAML
 

@@ -255,7 +255,7 @@ Press `?` anywhere inside `k666s` to open the live shortcut overlay.
 | `:` | Open fuzzy Command Palette (`:pods`, `:crds`, `:rbac`, `:ns`, `:ctx`, `:logs`, `:skin`) |
 | `h` / `l` or `←` / `→` | Switch tabs (Detail, Health, RBAC, IR), switch Quick Inspect panes, or Sidebar ↔ Main |
 | `j` / `k` or `↑` / `↓` | Move cursor / scroll (circular wrap-around); `g` top, `G` bottom, `PgUp`/`PgDn` page |
-| `Tab` / `[` | Cycle focus (Main / Quick Inspect / Sidebar) / Collapse sidebar |
+| `Tab` / `Shift+Tab` / `[` | Cycle focus (Main / Quick Left / Quick Right / Sidebar) / Collapse sidebar |
 | `n` / `c` / `r` | Switch Namespace / Switch Context / Force refresh |
 | `?` / `q` / `Ctrl+C` | Help modal / Back or Quit |
 
@@ -268,7 +268,7 @@ Press `?` anywhere inside `k666s` to open the live shortcut overlay.
 | :--- | :--- |
 | `/` / `!` | Live keyword filter / Toggle abnormal-only resources |
 | `S` / `O` | Column Sort Mode (`h`/`l` pick column, `Space` sort/flip) / Flip ASC ↔ DESC |
-| `Space` | Toggle bottom split Quick Inspect (`h`/`l` switch panes, `Enter` jump relation) |
+| `Space` | Toggle bottom split Quick Inspect (`Tab` or `h`/`l` switch panes, `Enter` jump relation) |
 | `Enter` / `d` / `y` | Structured Detail Inspector / Syntax-highlighted YAML |
 | `l` / `L` | Jump straight to Stern-grade aggregated Logs |
 | `x` / `s` / `R` / `o` | Pod Shell (`exec`) / Scale replicas / Rollout Restart / Node Cordon |
